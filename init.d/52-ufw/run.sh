@@ -19,12 +19,10 @@
 #
 #   4. Enables ufw non-interactively after staging the SSH allow rule.
 #
-# IMPORTANT: Do NOT add rules for ports 80, 443, or 3478/udp here.
-# Docker CE (with "iptables": true in daemon.json) inserts DNAT rules into
-# the kernel's nat PREROUTING chain, which fires BEFORE ufw's INPUT chain.
-# Any ufw rules for Docker-published ports are silently bypassed and create
-# false confidence. Access control for those ports must be enforced at the
-# application layer (Caddy for 80/443, NetBird for 3478).
+# Docker DNAT normally takes the FORWARD path, not host INPUT. IPv6 host
+# listeners/userland proxies can instead take INPUT. Do not add INPUT rules
+# merely to duplicate native Docker publications: they do not secure FORWARD.
+# Keep Caddy site authorization and verify ban enforcement on the actual path.
 #
 # Run as root (sudo ./init.sh 52-ufw).
 
@@ -80,13 +78,6 @@ ufw default allow outgoing
 ufw allow 22/tcp comment 'SSH'
 ufw deny 5355/tcp comment 'Block LLMNR (systemd-resolved, host-only)'
 ufw deny 5355/udp comment 'Block LLMNR (systemd-resolved, host-only)'
-
-# IMPORTANT: Do NOT add rules for ports 80, 443, or 3478/udp here.
-# Docker CE (with "iptables": true in daemon.json) inserts DNAT rules into
-# the kernel's nat PREROUTING chain, which fires BEFORE ufw's INPUT chain.
-# Any ufw rules for Docker-published ports are silently bypassed and create
-# false confidence. Access control for those ports must be enforced at the
-# application layer (Caddy for 80/443, NetBird for 3478).
 
 # ---------------------------------------------------------------------------
 # Step 4: Show staged rules.

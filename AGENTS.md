@@ -226,7 +226,7 @@ a missing/non-numeric `--from` operand.
 ## Testing
 
 No general automated test suite exists; individual steps may carry focused
-static checks. Verify provisioning behavior on a disposable VM. Every step
+static checks. Verify provisioning behavior on a disposable VM, unless a bypass is authorized by the operator. Every step
 must be safe to re-run. The operator manually tests both selectors:
 
 ```bash

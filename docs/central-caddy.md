@@ -403,12 +403,8 @@ cscli bouncers list          # is caddy-edge registered?
   `fd42:1724:0:1::1`). Snippets may reference the IPv4 gateway; host-trusting
   gates such as ci-dashboard's mesh gate whitelist `172.24.0.1/32`.
   An existing IPv4-only network fails provisioning instead of being removed.
-  Inventory `docker network inspect edge --format '{{json .Containers}}'`,
-  stop unexpected attached apps first, then run
-  `bash ./user/init.d/60-caddy/migrate-edge-ipv6.sh` as the deploy user from the
-  bootstrap checkout. It stops/recreates the expected Caddy and NetBird
-  containers, preserves volumes, and refuses other attachments. Rerun
-  `./user/init.sh 60-caddy` afterward for full provisioning checks.
+   Bootstrap creates new edge networks dual-stack from the beginning; it does
+   not provide migration or rollback for existing incompatible networks.
 - **Admin API: unix socket only** (`/run/caddy-admin.sock` inside the container),
   reached via `docker exec caddy curl --unix-socket …`. No TCP admin surface.
   Authorization = docker group membership (deploy user).

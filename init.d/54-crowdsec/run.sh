@@ -1,6 +1,66 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
+. "$(dirname "$0")/../lib/ban-policy.sh"
+STEP_DIR="$(dirname "$0")"
+BOUNCER_CONFIG=/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml
+
+configure_bouncer_ban_policy() {
+  local template="$STEP_DIR/firewall-bouncer.yaml.local"
+  BOUNCER_BAN_CHAINS=(INPUT FORWARD)
+  if iptables -w -S DOCKER-USER >/dev/null 2>&1 || ip6tables -w -S DOCKER-USER >/dev/null 2>&1; then
+    require_docker_ban_chains
+    BOUNCER_BAN_CHAINS+=(DOCKER-USER)
+  else
+    template="$STEP_DIR/firewall-bouncer-host.yaml.local"
+  fi
+  # Parse YAML without invoking the bouncer: its -t flag initializes/cleans up
+  # real firewall state. Never print parser errors containing config/credentials.
+  python3 - "$BOUNCER_CONFIG" "$template" <<'PY'
+import sys
+
+import yaml
+
+try:
+    for path in sys.argv[1:]:
+        with open(path, encoding="utf-8") as source:
+            if not isinstance(yaml.safe_load(source), dict):
+                raise ValueError("expected mapping")
+except (OSError, ValueError, yaml.YAMLError):
+    sys.exit("ERROR: invalid bouncer YAML; inspect locally without publishing secrets.")
+PY
+  install_ban_policy "$template" "$BOUNCER_CONFIG.local"
+}
+
+verify_bouncer_ban_jumps() {
+  local binary chain attempt present
+  # A simple-type unit can report active before the bouncer creates its jumps.
+  for ((attempt=0; attempt<10; attempt++)); do
+    present=true
+    for binary in iptables ip6tables; do
+      for chain in "${BOUNCER_BAN_CHAINS[@]}"; do
+        "$binary" -w -C "$chain" -j CROWDSEC_CHAIN >/dev/null 2>&1 || present=false
+      done
+    done
+    [[ "$present" == true ]] && return 0
+    sleep 1
+  done
+  echo 'ERROR: missing CrowdSec ban jump; inspect bouncer locally and retain the migration gate.' >&2
+  return 1
+}
+
+# Operator-only targeted application leaves apt, LAPI, UFW and acquisition alone.
+if [[ "${1:-}" == --ban-policy-only && $# == 1 ]]; then
+  systemctl is-active --quiet crowdsec-firewall-bouncer || { echo 'ERROR: bouncer must already be active.' >&2; exit 1; }
+  ufw status | grep -q 'Status: active' || { echo 'ERROR: active UFW is required.' >&2; exit 1; }
+  configure_bouncer_ban_policy
+  if [[ "$BAN_POLICY_CHANGED" == true ]]; then systemctl restart crowdsec-firewall-bouncer; fi
+  systemctl is-active --quiet crowdsec-firewall-bouncer
+  verify_bouncer_ban_jumps
+  echo 'Bouncer ban jumps present; ordering, decision hydration and controlled bans remain operator checks.'
+  exit 0
+fi
+[[ $# == 0 ]] || { echo 'Usage: run.sh [--ban-policy-only]' >&2; exit 1; }
 . "$(dirname "$0")/../lib/user.sh"
 require_deploy_user
 
@@ -142,7 +202,8 @@ apt-get update
 
 echo ""
 echo "=== 54-crowdsec: installing packages ==="
-apt-get install -y crowdsec crowdsec-firewall-bouncer-iptables
+apt-get install -y crowdsec crowdsec-firewall-bouncer-iptables python3-yaml
+configure_bouncer_ban_policy
 
 # ---------------------------------------------------------------------------
 # Step 2b: Make the LAPI reachable from docker containers.
@@ -344,7 +405,11 @@ fi
 
 echo ""
 echo "=== 54-crowdsec: enabling crowdsec-firewall-bouncer ==="
+if [[ "$BAN_POLICY_CHANGED" == true ]] && systemctl is-active --quiet crowdsec-firewall-bouncer; then
+  systemctl restart crowdsec-firewall-bouncer
+fi
 systemctl enable --now crowdsec-firewall-bouncer
+verify_bouncer_ban_jumps
 
 # ---------------------------------------------------------------------------
 # Step 7: Post-condition assertions.

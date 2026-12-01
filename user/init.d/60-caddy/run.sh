@@ -215,9 +215,8 @@ if docker network inspect edge >/dev/null 2>&1; then
   ' >/dev/null; then
     echo "ERROR: existing edge network does not match the pinned dual-stack configuration." >&2
     echo "       Inventory attached containers: docker network inspect edge --format '{{json .Containers}}'" >&2
-    echo "       Schedule downtime for Caddy AND every attached application, disconnect/stop them," >&2
-    echo "       migrate with bash ./user/init.d/60-caddy/migrate-edge-ipv6.sh as the deploy user," >&2
-    echo "       then rerun ./user/init.sh 60-caddy." >&2
+    echo "       Bootstrap creates edge dual-stack from the beginning; existing incompatible networks are unsupported." >&2
+    echo "       No network migration is provided; provisioning leaves the existing network unchanged." >&2
     echo "       Never remove an edge network while applications are attached." >&2
     exit 1
   fi

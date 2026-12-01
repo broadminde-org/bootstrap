@@ -336,6 +336,99 @@ same way: each runner selects the file and exports it as
 that export — so root-tier gating and user-tier steps (e.g. 60-caddy's
 `public` check) never evaluate different capability sets.
 
+### Native IPv6 Ingress Policy
+
+Docker's native published-port DNAT normally uses FORWARD, not host INPUT.
+IPv6 host listeners/userland proxies can use INPUT instead. Root step `52-ufw`
+does not add HTTPS INPUT rules merely to duplicate Docker publications. Verify
+IPv4/IPv6 ban-chain ordering and enforcement on the actual traffic paths through
+the existing `53-fail2ban` and `54-crowdsec` owners; UFW INPUT bans alone do not
+prove protection of Docker DNAT. Caddy's HTTP bouncer does not protect STUN UDP.
+
+Step `53-fail2ban` keeps SSH's UFW action. Each HTTP jail keeps UFW and adds one
+DOCKER-USER DROP action, restricted to TCP on its configured `port` (bootstrap
+default 443). Port matching sees the post-DNAT container port; verify the mapping before
+changing published ports. There is no extra Fail2ban FORWARD-wide or UDP/STUN
+action. Packets accepted earlier on `wt0` bypass this Docker action, and a
+packet-source ban cannot enforce a proxy-reported client address when those
+addresses differ. Detection remains HTTP-log based. Step
+`54-crowdsec` uses the bouncer's supported `.yaml.local` overlay to select INPUT,
+FORWARD and, when both Docker ban chains exist, DOCKER-USER in both families.
+Hosts without Docker ban chains use the tracked host-only overlay; a
+single-family Docker ban chain is rejected. FORWARD covers earlier overlay accepts;
+DOCKER-USER retains a ban path if Docker later prepends its forwarding jumps.
+No existing NetBird, Docker, SSH, ICMPv6 or LAPI allowance is rewritten.
+
+The tracked templates are `53-fail2ban/forward-bans.local`,
+`54-crowdsec/firewall-bouncer.yaml.local` and
+`54-crowdsec/firewall-bouncer-host.yaml.local` under `init.d/`. Different existing
+destination files are refused rather than overwriting local values/extras, except
+step 53 can upgrade the exact previously deployed two-hook template identified
+by its pinned SHA-256. The existing destination filename is retained. Local edits
+or extras do not match that identity and are preserved for operator review.
+The primary bouncer file and its exact credentials remain unchanged. Step 54
+installs the distro `python3-yaml` parser for secret-screened YAML validation.
+Do not use the bouncer's `-t` against a live installation: version 0.0.36
+initializes and cleans up firewall state even in test mode.
+
+After disposable-host qualification (or an explicit operator-authorized bypass)
+and root-policy application/recovery
+approval, the operator can apply only these policies from the bootstrap root:
+
+```bash
+sudo bash init.d/53-fail2ban/run.sh --ban-policy-only
+sudo bash init.d/54-crowdsec/run.sh --ban-policy-only
+```
+
+These commands require the installed services and active UFW. Step 53 validates
+the installed configuration and, when changed or not active, restarts only the
+HTTP jails without `--unban`, then asserts `ufw` and `docker` actions are present
+and the obsolete `forward` action is absent. Ordinary reload in the installed
+Fail2ban 1.1.0 was reproduced discarding newly added actions. An unchanged,
+already-active policy requires no jail restart. Verify restoration of existing
+unexpired HTTP bans after a restart; SSH and the daemon are not restarted. Step 54 restarts
+only the firewall bouncer when installing its overlay; decision hydration can
+leave a transient protection gap. Neither runs apt, edits UFW defaults/LAPI,
+restarts Docker/Caddy/Management/relay, or performs network migration. Presence
+of ban jumps is not proof of ordering or enforcement: verify both families before
+Docker/overlay accepts, existing decision hydration and controlled bans from a
+test source, never the operator's source. Recheck after other firewall writers.
+
+Before application, record whether each destination was absent and identify any
+pre-existing local override. Qualify apply/rerun and recovery on a disposable
+host unless the operator explicitly waives that test under AGENTS.md. Under
+separate root recovery approval, if an originally absent destination
+now matches its exact tracked template, remove only that generated file and
+reconcile the same HTTP jails or restart the bouncer as appropriate. Never remove
+a pre-existing/local-edited file or change credentials to force recovery.
+Reverting forwarding bans restores the known enforcement gap and blocks network
+migration/relay activation until policy is safe again.
+
+Offline policy/detection checks: `python3 init.d/lib/test_ban_policy.py` (requires
+installed fail2ban and distro PyYAML); these never call a live firewall or daemon.
+
+Before migration, confirm the intended exposure of existing IPv6 publications
+and obtain site-owner authorization contracts for private sites on shared Caddy.
+Public API success or unchanged route files do not prove private-site safety.
+Required host-policy changes must be operator-applied before unsafe native
+ingress is exposed. No blanket INPUT/FORWARD accepts or competing firewall owner.
+
+Step `50-docker` already provisions IPv6, ip6tables, userland proxy and kernel
+forwarding; inspect applied settings rather than restarting the daemon merely to
+reapply them. Native STUN remains a separately approved app activation after the
+network checkpoint. Verify exact UDP publications and FORWARD/NAT counters and
+use an independent IPv6 STUN executor: UDP6-to-IPv4 proxy responses are not proof
+of native IPv6 mapped addresses. Historical host work is retained in
+`_plans/NETBIRD_DUAL_STACK_PLAN.md`; it is not a current execution queue.
+
+### Dual-Stack Edge Creation
+
+`./user/init.sh 60-caddy` creates new `edge` networks with pinned dual-stack
+IPv4/IPv6 addressing from the beginning. Existing incompatible networks are
+rejected and left unchanged. Bootstrap does not provide edge migration or
+rollback tooling. Verify firewall enforcement and application authorization on
+both address families before exposing services.
+
 ### Shared project script configuration
 
 Shared `dev` and `build` source project-root `.env` files as trusted Bash, so
