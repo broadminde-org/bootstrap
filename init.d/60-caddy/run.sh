@@ -106,6 +106,7 @@ compose() {
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "Seeding $ENV_FILE from .env.example …"
   mkdir -p "$STACK_DIR"
+  touch "$STACK_DIR/.compose-update-pending"
    install -g admins -m 0660 "$SRC_DIR/.env.example" /opt/infra/.env
   echo ""
 fi
@@ -121,6 +122,7 @@ fi
 image_changed=0
 [[ ! -e "$STACK_DIR/.image-update-pending" ]] || image_changed=1
 compose_changed=0
+[[ ! -e "$STACK_DIR/.compose-update-pending" ]] || compose_changed=1
 config_changed=0
 
 # Keep main's single version input for the builder, binary and runtime.
@@ -156,6 +158,7 @@ if cap_enabled public; then
         exit 1
       fi
       if [[ -n "$bkey" ]]; then
+        touch "$STACK_DIR/.compose-update-pending"
         # `|` delimiter: cscli keys are base64 (charset A-Za-z0-9+/=) —
         # a `/`-delimited s/// would break on most keys.
         sed -i "s|^CROWDSEC_BOUNCER_KEY=.*|CROWDSEC_BOUNCER_KEY=$bkey|" "$ENV_FILE"
@@ -196,6 +199,7 @@ docker network inspect edge >/dev/null 2>&1 || {
 edge_subnet=$(docker network inspect edge | jq -er '.[0].IPAM.Config[] | .Subnet | select(contains(":") | not)')
 caddy_edge_ipv4=$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_network(sys.argv[1])[2])' "$edge_subnet")
 if ! grep -qxF "CADDY_EDGE_IPV4=$caddy_edge_ipv4" "$ENV_FILE"; then
+  touch "$STACK_DIR/.compose-update-pending"
   if grep -q '^CADDY_EDGE_IPV4=' "$ENV_FILE"; then
     sed -i "s/^CADDY_EDGE_IPV4=.*/CADDY_EDGE_IPV4=$caddy_edge_ipv4/" "$ENV_FILE"
   else
@@ -218,11 +222,13 @@ sync_file() {
   local src="$1" dst="$2" mode="${3:-0644}" flag="${4:-}"
   if [[ ! -f "$dst" ]]; then
     [[ "$flag" != image_changed ]] || touch "$STACK_DIR/.image-update-pending"
+    [[ "$flag" != compose_changed ]] || touch "$STACK_DIR/.compose-update-pending"
     install -g admins -m "$mode" "$src" "$dst"
     [[ -n "$flag" ]] && declare -g "$flag=1"
     echo "new:  ${dst#"$STACK_DIR"/}"
   elif ! cmp -s "$src" "$dst"; then
     [[ "$flag" != image_changed ]] || touch "$STACK_DIR/.image-update-pending"
+    [[ "$flag" != compose_changed ]] || touch "$STACK_DIR/.compose-update-pending"
     install -g admins -m "$mode" "$src" "$dst"
     [[ -n "$flag" ]] && declare -g "$flag=1"
     echo "diff: ${dst#"$STACK_DIR"/}"
@@ -495,9 +501,20 @@ if [[ "$image_changed" -eq 1 ]]; then
 
   # Wipe autosave + push hash so the next start replays the global config
   # from --config (never a stale --resume) and reconcile pushes exactly once.
-  # `compose run` here is a transient, port-less utility container, not the
-  # service — the service itself is not started.
-   compose run --rm --no-deps --entrypoint rm caddy -f /config/autosave.json /config/caddy/autosave.json
+  # Do not inherit Caddy's reserved edge IP for this utility container.
+  # Resolve only the image and config volume; never print interpolated config.
+  cleanup_spec="$(compose config --format json | jq -er '
+    . as $config | [.services.caddy.volumes[] | select(.target == "/config")]
+    | if length == 1 and .[0].type == "volume" then .[0].source
+      else error("autosave cleanup requires one named /config volume") end
+    | . as $source | [$config.services.caddy.image, $config.volumes[$source].name]
+    | if all(.[]; type == "string" and length > 0) then @tsv
+      else error("autosave cleanup image or volume missing") end
+  ')"
+  read -r cleanup_image cleanup_volume <<< "$cleanup_spec"
+  docker run --rm --pull=never --network none \
+    --mount "type=volume,src=$cleanup_volume,dst=/config" --entrypoint rm \
+    "$cleanup_image" -f /config/autosave.json /config/caddy/autosave.json
   rm -f "$STACK_DIR/.last-pushed.sha256"
 fi
 
@@ -612,7 +629,7 @@ if [[ "$was_running" -eq 1 ]]; then
       any($ports[$port][]?; .HostIp == "::" and .HostPort == ($port | split("/")[0])))
   ' >/dev/null || { echo "ERROR: missing Caddy IPv6 publication" >&2; exit 1; }
   curl -6 -sS --noproxy '*' --max-time 5 -o /dev/null 'http://[::1]/'
-  curl -6 -sS --noproxy '*' --max-time 5 --connect-only 'http://[::1]:443/'
+  timeout 5 bash -c ':</dev/tcp/::1/443'
   if [[ -n "$wildcards" ]]; then
     read -ra wildcard_labels <<< "$wildcards"
     base_domain="$(get_caddy_conf base_domain "")"
@@ -646,6 +663,10 @@ fi
 
 central_json "$was_running"
 rm -f "$STACK_DIR/.image-update-pending"
+# A stopped stack has not applied its pending service/environment changes.
+if [[ "$was_running" -eq 1 ]]; then
+  rm -f "$STACK_DIR/.compose-update-pending"
+fi
 
 echo ""
 echo "60-caddy complete."

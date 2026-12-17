@@ -15,6 +15,37 @@ SPEC.loader.exec_module(CONTEXT)
 
 
 class ContextTests(unittest.TestCase):
+    def test_ipv6_tcp_readiness_uses_supported_command_and_propagates_failure(self) -> None:
+        source = (STEP / "run.sh").read_text()
+        start = source.index("  curl -6 -sS --noproxy")
+        probe = source[start:source.index('  if [[ -n "$wildcards" ]]', start)]
+        probe = probe.splitlines()[1]
+        # Parse curl options with the real CLI, but never perform a transfer.
+        # Mock only the TCP open; execute the real timeout on a harmless command.
+        mocks = r'''
+curl() { command curl -q "$@" --help >/dev/null; }
+timeout() {
+  [[ "$#" -eq 4 && "$1" == 5 && "$2" == bash && "$3" == -c &&
+     "$4" == ':</dev/tcp/::1/443' ]] || return 99
+  command timeout "$1" bash -c 'exit "$PROBE_STATUS"'
+}
+'''
+        for status in (0, 1, 124):
+            with self.subTest(status=status):
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + mocks + probe],
+                    env={**os.environ, "PROBE_STATUS": str(status)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+        legacy = subprocess.run(
+            ["bash", "-c", mocks +
+             "curl -6 -sS --noproxy '*' --max-time 5 --connect-only 'http://[::1]:443/'"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertIn("--connect-only", legacy.stderr)
+
     def test_linux_discovery_retains_portal_and_wildcard_configuration(self) -> None:
         result = CONTEXT.discovery(Path("/fixture/home"), True, "fixture-host",
                                    "example.invalid", "image", "* dev host")

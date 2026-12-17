@@ -331,6 +331,8 @@ class SecurityProvisioningTests(unittest.TestCase):
             'crowdsec() { printf "validate\\n"; return "${VALIDATION:-0}"; }\n'
             'systemctl() { printf "systemctl %s\\n" "$*"; }\n'
             'cscli() { :; }\n'
+            'configure_bouncer_ban_policy() { :; }\n'
+            'verify_bouncer_ban_jumps() { :; }\n'
         )
         config.write_text("    listen_uri: 127.0.0.1:8080\n")
         result = self.shell(mocks + body, CONFIG_YAML=str(config))
@@ -466,10 +468,12 @@ class SecurityProvisioningTests(unittest.TestCase):
         mocks = ('compose_changed=0\ndocker() { [[ "$1 $2 $3" == "network inspect edge" ]] || return 99; '
                  '[[ "${MISSING_EDGE:-0}" != 1 ]] || return 1; '
                  'printf \'[{"IPAM":{"Config":[{"Subnet":"10.40.0.0/24"}]}}]\'; }\n')
-        result = self.shell(mocks + body, ENV_FILE=str(envfile))
+        result = self.shell(mocks + body, ENV_FILE=str(envfile), STACK_DIR=str(self.work))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(envfile.read_text(), "CADDY_EDGE_IPV4=10.40.0.2\n")
-        self.assertNotEqual(self.shell(mocks + body, ENV_FILE=str(envfile), MISSING_EDGE="1").returncode, 0)
+        self.assertTrue((self.work / ".compose-update-pending").is_file())
+        self.assertNotEqual(self.shell(mocks + body, ENV_FILE=str(envfile),
+                                      STACK_DIR=str(self.work), MISSING_EDGE="1").returncode, 0)
 
     def test_log_path_rejects_relative_and_multiline(self) -> None:
         script = f'. "{ROOT}/init.d/lib/caddy-log.sh"\nresolve_caddy_log result'
