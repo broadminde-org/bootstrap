@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+  printf 'Error: bootstrap requires Bash 4.3 or newer; invoke Homebrew Bash on macOS.\n' >&2
+  exit 2
+fi
+PATH="$(dirname "$BASH"):$PATH"
+export PATH
+
 # init.sh — bootstrap project initialization runner
 #
 # Runs all scripts in init.d/ in numeric order.
@@ -209,7 +216,16 @@ for num in "${sorted_nums[@]}"; do
     run_script="run.sh"
   fi
 
-  if ! step_requires_caps "$path"; then
+  if step_requires_caps "$path"; then
+    :
+  else
+    admission_status=$?
+    if [[ "$admission_status" -ne 1 ]]; then
+      echo "--> $name  (FAILED — capability admission error)" >&2
+      (( failed++ )) || true
+      failed_names+=("$name")
+      continue
+    fi
     echo "--> $name  (skipped — capability not enabled)"
     echo ""
     continue
@@ -218,7 +234,7 @@ for num in "${sorted_nums[@]}"; do
   echo "==> Running $name"
   if [[ -n "$run_script" ]]; then
     chmod +x "$path/$run_script"
-    if (cd "$path" && "./$run_script"); then
+    if (cd "$path" && "$BASH" "./$run_script"); then
       echo "    done."
     else
       echo "    FAILED (exit $?)." >&2
@@ -227,7 +243,7 @@ for num in "${sorted_nums[@]}"; do
     fi
   else
     chmod +x "$path"
-    if "$path"; then
+    if "$BASH" "$path"; then
       echo "    done."
     else
       echo "    FAILED (exit $?)." >&2

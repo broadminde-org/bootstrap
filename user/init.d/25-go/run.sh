@@ -13,9 +13,14 @@
 set -euo pipefail
 
 # shellcheck source=../lib/common.sh
+# shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 # shellcheck source=../lib/os.sh
+# shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/os.sh"
+# shellcheck source=../12-bashrc/managed-rc.sh
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/../12-bashrc/managed-rc.sh"
 
 # Resolve the Go version pin to a full major.minor.patch version.
 #
@@ -143,6 +148,12 @@ install_go() {
 # .bash_profile for Go env, and .bashrc/.zshrc are never written here).
 write_go_shell_env() {
   echo "--- Writing Go shell environment for $(whoami)"
+  local private
+  private="$(export GOROOT="$HOME/.local/go" GOTOOLCHAIN=local; "$GO_BIN" env GOPRIVATE)"
+  case ",$private," in
+    *,github.com/broadminde-org/\*,*) ;;
+    *) private="${private:+$private,}github.com/broadminde-org/*" ;;
+  esac
 
   # Build the marker block. $HOME / $PATH are intentionally literal — they
   # must only expand when .profile is sourced by the user's shell.
@@ -152,7 +163,6 @@ export GOROOT="$HOME/.local/go"
 export GOPATH="$HOME/go"
 export GOPROXY="https://proxy.golang.org,direct"
 export GOSUMDB="sum.golang.org"
-export GOPRIVATE="github.com/broadminde-org/*"
 # Strip any prior Go paths from PATH to keep this block idempotent
 case ":$PATH:" in
   *":$HOME/.local/go/bin:"*) ;;
@@ -164,6 +174,9 @@ case ":$PATH:" in
 esac
 export PATH
 # --- End Go environment ---'
+  # Bash/zsh-safe quoting preserves custom patterns without evaluating them.
+  printf -v private '%q' "$private"
+  go_block="${go_block/\# Strip/export GOPRIVATE=$private$'\n'# Strip}"
 
   # Target login-shell rc files: .profile everywhere, .zprofile on macOS.
   local -a rc_files=("$HOME/.profile")
@@ -173,25 +186,11 @@ export PATH
 
   local rc_file
   for rc_file in "${rc_files[@]}"; do
-    # Ensure the file exists
-    [ -f "$rc_file" ] || : > "$rc_file"
-
-    # 1. Delete any prior marker-bounded block (sed_i: BSD/GNU-portable -i)
-    sed_i '/^# --- Go environment ---$/,/^# --- End Go environment ---$/d' "$rc_file"
-    sed_i '\|^# --- Go environment (managed by |,\|^# --- End Go environment ---$|d' "$rc_file"
-
-    # 2. Normalize trailing newlines
-    if [ -s "$rc_file" ] && command -v perl >/dev/null 2>&1; then
-      perl -i -pe 'BEGIN{$/=undef} s/\n+\z/\n/' "$rc_file"
-    fi
-
-    # 3. Ensure the file ends with a newline
-    if [ -s "$rc_file" ] && [ "$(tail -c1 "$rc_file" 2>/dev/null | wc -l | tr -d ' ')" = "0" ]; then
-      printf '\n' >> "$rc_file"
-    fi
-
-    # 4. Append the fresh marker block
-    printf '\n%s\n' "$go_block" >> "$rc_file"
+    local begin='# --- Go environment (managed by user/init.d/25-go/run.sh) ---'
+    local end='# --- End Go environment ---'
+    local content="${go_block#*$'\n'}"
+    content="${content%$'\n'*}"
+    managed_rc_block "$rc_file" "$begin" "$end" "$content" '# --- Go environment ---'
     echo "Wrote Go environment block to $rc_file"
   done
 }
@@ -262,20 +261,22 @@ prune_orphan_gotoolchains() {
 # entries, never wholesale-overwritten.
 persist_go_env() {
   echo "--- Persisting go env"
-  mkdir -p "$HOME/.config/go"
-
-  # Remove any stale GOROOT written by Go's toolchain auto-management.
-  local go_env_file="$HOME/.config/go/env"
-  if [ -f "$go_env_file" ]; then
-    sed_i '/^GOROOT=/d' "$go_env_file"
-  fi
-
   local go_env=(
     env
     "HOME=$HOME"
+    "GOTOOLCHAIN=local"
     "PATH=${HOME}/.local/go/bin:${HOME}/go/bin:/usr/bin:/bin"
     "${GO_BIN}"
   )
+
+  # Go owns platform/XDG/GOENV resolution; never guess its config path.
+  local go_env_file
+  go_env_file="$("${go_env[@]}" env GOENV)"
+  if [[ "$go_env_file" == off || -z "$go_env_file" ]]; then
+    echo "ERROR: Go environment persistence is disabled." >&2
+    return 1
+  fi
+  "${go_env[@]}" env -u GOROOT
 
   # Merge github.com/broadminde-org/* into the existing GOPRIVATE.
   local current merged

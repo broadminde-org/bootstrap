@@ -8,42 +8,29 @@ set -uo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/maintain-common.sh"
 
-# Match only LSP binaries by executable name. Anchored patterns prevent
-# matching anything that merely mentions "gopls" in its argv.
-LSP_PATTERNS=(
-  'bin/gopls( |$)'
-  'bin/typescript-language-server( |$)'
-  '/tsserver( |$)'
-  'bin/svelte-language-server( |$)'
-  'bin/pyright( |$)'
-  'bin/pyright-langserver( |$)'
-  # VSCodium built-in language servers
-  '/jsonServerMain( |$)'
-  '/cssServerMain( |$)'
-  '/htmlServerMain( |$)'
-  '/markdownServerMain( |$)'
-)
-
+# Shared discovery scopes by user and executable/script position, not argv mentions.
+processes="$(lsp_processes)" || exit 1
+declare -A signaled=()
 killed=0
-for pat in "${LSP_PATTERNS[@]}"; do
-  # pgrep -f -a prints "PID command" — filter and act per-pid for safety.
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    pid="${line%% *}"
-    if [[ "$pid" =~ ^[0-9]+$ ]]; then
-      log_info "killing pid=$pid ($pat)"
-      run_cmd kill -TERM "$pid" 2>/dev/null || true
-      killed=$((killed + 1))
-    fi
-  done < <(pgrep -fa "$pat" 2>/dev/null || true)
-done
+while read -r pid rss command; do
+  [[ "$pid" =~ ^[0-9]+$ && "$rss" =~ ^[0-9]+$ ]] || continue
+  log_info "signaling LSP pid=$pid"
+  run_cmd kill -TERM "$pid" || exit 1
+  signaled["$pid"]="$command"
+  killed=$((killed + 1))
+done <<< "$processes"
 
 # Grace period then SIGKILL stragglers
 if [[ $killed -gt 0 && "${DRY_RUN:-0}" != "1" ]]; then
   sleep 1
-  for pat in "${LSP_PATTERNS[@]}"; do
-    pkill -KILL -f "$pat" 2>/dev/null || true
-  done
+  processes="$(lsp_processes)" || exit 1
+  while read -r pid rss command; do
+    [[ "$pid" =~ ^[0-9]+$ && "$rss" =~ ^[0-9]+$ ]] || continue
+    # Never widen escalation to newly started processes or changed commands.
+    if [[ -n "${signaled[$pid]:-}" && "${signaled[$pid]}" == "$command" ]]; then
+      run_cmd kill -KILL "$pid" || exit 1
+    fi
+  done <<< "$processes"
 fi
 
 if [[ $killed -eq 0 ]]; then

@@ -40,11 +40,19 @@ BOOTSTRAP_USER="${BOOTSTRAP_USER:-$(env_file_value BOOTSTRAP_USER || true)}"
 BOOTSTRAP_PASSWORD="${BOOTSTRAP_PASSWORD:-$(env_file_value BOOTSTRAP_PASSWORD || true)}"
 BOOTSTRAP_SSH_PUBKEY="${BOOTSTRAP_SSH_PUBKEY:-$(env_file_value BOOTSTRAP_SSH_PUBKEY || true)}"
 
-# Skip creation only when a real non-root human invoked sudo and no
-# different deploy user was requested — that account IS the deploy user.
-if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${SUDO_USER}" != "${BOOTSTRAP_USER}" ]]; then
-  echo "==> Running via sudo from '${SUDO_USER}' — that account is the deploy user; skipping creation."
-  exit 0
+# Skip creation only when a real non-root human invoked sudo, no different
+# deploy user was requested, AND no credentials were supplied — that
+# account IS the deploy user and there is nothing to reconcile.
+# Explicit BOOTSTRAP_PASSWORD / BOOTSTRAP_SSH_PUBKEY for the sudo user
+# fall through to the reconciliation path below so they are applied.
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && ( -z "$BOOTSTRAP_USER" || "$SUDO_USER" == "$BOOTSTRAP_USER" ) ]]; then
+  if [[ -z "${BOOTSTRAP_PASSWORD:-}" && -z "${BOOTSTRAP_SSH_PUBKEY:-}" ]]; then
+    echo "==> Running via sudo from '${SUDO_USER}' — that account is the deploy user; skipping creation."
+    exit 0
+  fi
+  # Credentials supplied for the sudo-invoking account: default the deploy
+  # user to it and reconcile (sudo group, password, SSH key) below.
+  BOOTSTRAP_USER="${BOOTSTRAP_USER:-$SUDO_USER}"
 fi
 
 if [[ -z "${BOOTSTRAP_USER:-}" && -t 0 ]]; then

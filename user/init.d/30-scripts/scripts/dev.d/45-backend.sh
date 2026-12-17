@@ -27,11 +27,7 @@ case "${1:-up}" in
     echo "$BACKEND_PORT" > "$BACKEND_PORT_FILE"
 
     log "Starting backend (DEV_BACKEND_CMD)..."
-    (
-      cd "$PROJECT_DIR"
-      setsid bash -c "$DEV_BACKEND_CMD" >> "${DEV_DIR}/backend.log" 2>&1 </dev/null &
-      record_pid "${DEV_DIR}/backend.pid" $!
-    )
+    launch_backend "$PROJECT_DIR" "${DEV_DIR}/backend.pid" "${DEV_DIR}/backend.log" bash -c "$DEV_BACKEND_CMD"
     backend_pid=$(cat "${DEV_DIR}/backend.pid" 2>/dev/null || echo "")
 
     wait_for_healthz "$BACKEND_PORT" "$backend_pid" 60 "Backend" "${DEV_HEALTH_PATH:-/healthz}"

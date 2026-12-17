@@ -56,6 +56,7 @@ assert_policy() {
 }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/kilo-policy.XXXXXX")"
+tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home"
 mkdir -p "$HOME/.config/kilo" "$tmp/bin"

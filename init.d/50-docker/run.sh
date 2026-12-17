@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
+. "$(dirname "$0")/../lib/user.sh"
+require_deploy_user
 
 # 50-docker — Install Docker CE (engine + CLI + Compose plugin) and
 # configure the daemon for dual-stack (IPv4 + IPv6) operation.
@@ -113,10 +115,8 @@ apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--fo
 # without sudo. The docker group is created by the docker-ce package
 # above. We own group membership here rather than in 20-groups so that
 # the docker group is only granted when Docker is actually installed.
-if [[ -n "${SUDO_USER:-}" ]]; then
-  usermod -aG docker "$SUDO_USER"
-  echo "Added $SUDO_USER to docker group"
-fi
+usermod -aG docker "$DEPLOY_USER"
+echo "Added $DEPLOY_USER to docker group"
 
 # Write daemon.json by MERGING into the existing file: this step owns
 # only the keys it sets, so app-added keys (e.g. extra "hosts" entries

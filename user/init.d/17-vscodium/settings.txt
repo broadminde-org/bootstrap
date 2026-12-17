@@ -1,0 +1,8 @@
+macos path:
+$userprofile/Library/Application Support/VSCodium/user/settings.json
+
+{
+  "files.simpleDialog.enable": true
+}
+
+"workbench.panel.defaultLocation": "right"

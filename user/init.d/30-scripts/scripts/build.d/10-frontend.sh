@@ -14,7 +14,7 @@ STEP_NAME="10-frontend"
 STEP_LABEL="Frontend build"
 
 step_event "step_start" "$STEP_NAME" "$STEP_LABEL"
-start_ms=$(date +%s%3N)
+start_ms=$(build_time_ms)
 
 app_dir="${BUILD_HOOK_PROJECT_DIR}"
 frontend_dir="${app_dir}/frontend"
@@ -66,7 +66,7 @@ if [[ ! -d "${npm_dir}/node_modules" ]]; then
     append_log ""
     append_log "**Frontend: FAILED** — npm ci failed (exit ${_npm_ci_rc})"
     fail "[${BUILD_HOOK_APP}] npm ci failed (exit ${_npm_ci_rc})"
-    elapsed=$(( $(date +%s%3N) - start_ms ))
+    elapsed=$(( $(build_time_ms) - start_ms ))
     step_event "step_fail" "$STEP_NAME" "$STEP_LABEL" "$elapsed" "npm ci failed"
     exit 1
   fi
@@ -101,17 +101,17 @@ if [[ $_npm_rc -eq 0 ]]; then
     frontend_build_dir="${frontend_dir}/dist"
   fi
   if [[ -n "${frontend_build_dir}" ]]; then
-    cp -r "${frontend_build_dir}/." "${static_dir}/built/"
+    cp -R "${frontend_build_dir}/." "${static_dir}/built/"
     mkdir -p "${BUILD_HOOK_DIST_DIR}/frontend"
     rm -rf "${BUILD_HOOK_DIST_DIR}/frontend"/*
-    cp -r "${frontend_build_dir}/." "${BUILD_HOOK_DIST_DIR}/frontend/"
+    cp -R "${frontend_build_dir}/." "${BUILD_HOOK_DIST_DIR}/frontend/"
   fi
 
   ok "[${BUILD_HOOK_APP}] Frontend built"
   append_log ""
   append_log "**Frontend: SUCCESS**"
 
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( $(build_time_ms) - start_ms ))
   step_event "step_ok" "$STEP_NAME" "$STEP_LABEL" "$elapsed"
   exit 0
 else
@@ -120,7 +120,7 @@ else
   append_log "**Frontend: FAILED** — npm build failed"
   fail "[${BUILD_HOOK_APP}] Frontend build failed"
 
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( $(build_time_ms) - start_ms ))
   step_event "step_fail" "$STEP_NAME" "$STEP_LABEL" "$elapsed" "npm build failed"
   exit 1
 fi

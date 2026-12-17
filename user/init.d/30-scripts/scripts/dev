@@ -9,7 +9,7 @@ set -euo pipefail
 #   dev up           Create/reconcile infra + backend + Vite
 #   dev start        Start existing infra + backend + Vite
 #   dev stop         Stop infra + backend + Vite, preserving containers
-#   dev down         Stop and remove the Compose environment
+#   dev down         Stop dev processes and remove opted-in infra containers
 #   dev log [svc]    Tail logs: backend, vite, infra, or all (default)
 #
 # Run from the project root ($PWD — no discovery). Requires at least one of:
@@ -99,6 +99,7 @@ show_status() {
   # containers (e.g. mcp4all) are not part of the dev environment — showing
   # them as "stopped" here would be noise, so they are not listed at all.
   read -ra infra_svcs <<< "${DEV_INFRA_SERVICES:-}"
+  if has_compose && [[ ${#infra_svcs[@]} -gt 0 ]]; then compose_preflight || return 1; fi
 
   echo "${DETECTED_APP} dev environment"
   echo "${DETECTED_APP} dev environment" | sed 's/./-/g'
@@ -106,7 +107,7 @@ show_status() {
   if has_compose && [[ ${#infra_svcs[@]} -gt 0 ]]; then
     for svc in "${infra_svcs[@]}"; do
       svc_json=$(compose_cmd ps "$svc" --format json 2>/dev/null || true)
-      if echo "$svc_json" | grep -q '"healthy"\|"running"'; then
+      if grep -q '"healthy"\|"running"' <<< "$svc_json"; then
         infra_up=true
       fi
     done
@@ -134,9 +135,9 @@ show_status() {
   if has_compose && [[ ${#infra_svcs[@]} -gt 0 ]]; then
     for svc in "${infra_svcs[@]}"; do
       svc_json=$(compose_cmd ps "$svc" --format json 2>/dev/null || true)
-      if echo "$svc_json" | grep -q '"healthy"'; then
+      if grep -q '"healthy"' <<< "$svc_json"; then
         printf '  %-10s ✓ running (healthy)\n' "$svc"
-      elif echo "$svc_json" | grep -q '"running"'; then
+      elif grep -q '"running"' <<< "$svc_json"; then
         printf '  %-10s ● running (starting)\n' "$svc"
       else
         printf '  %-10s ✗ stopped\n' "$svc"
@@ -156,7 +157,7 @@ show_status() {
   echo "  dev up         Start everything"
   echo "  dev start      Resume existing containers and processes"
   echo "  dev stop       Stop everything without removing containers"
-  echo "  dev down       Stop and remove the Compose environment"
+  echo "  dev down       Stop dev processes and remove opted-in infra containers"
   echo "  dev log [svc]  Tail logs (backend, vite, infra, all)"
   echo ""
 }
@@ -217,30 +218,32 @@ dev_stop() {
   if [[ -f "$BACKEND_PORT_FILE" ]]; then backend_port="$(cat "$BACKEND_PORT_FILE")"; fi
   if [[ -f "$FRONTEND_PORT_FILE" ]]; then vite_port="$(cat "$FRONTEND_PORT_FILE")"; fi
 
-  local step
+  local step failed=0
   for step in 50-vite 45-backend 42-uv 40-air; do
-    bash "$DEVD_DIR/${step}.sh" down || true
-  done
-  bash "$DEVD_DIR/10-infra.sh" stop || true
-
-  # Fallback: kill user-owned processes still holding the ports.
-  local port pids
-  for port in "$backend_port" "$vite_port"; do
-    if [[ -n "$port" && "$port" =~ ^[0-9]+$ ]]; then
-      pids=$(own_port_pids "$port")
-      if [[ -n "$pids" ]]; then
-        echo "$pids" | xargs kill 2>/dev/null || true
-      fi
+    if ! bash "$DEVD_DIR/${step}.sh" down; then
+      fail "Step ${step} teardown failed"
+      failed=1
     fi
   done
+  if ! bash "$DEVD_DIR/10-infra.sh" stop; then failed=1; fi
 
+  local port pids
+  for port in "$backend_port" "$vite_port"; do
+    pids=$(own_port_pids "$port")
+    [[ -z "$pids" ]] || warn "Port $port still has user-owned listeners; leaving unverified processes untouched."
+  done
+
+  if [[ "$failed" -ne 0 ]]; then
+    fail "Dev teardown incomplete; inspect diagnostics and retained process receipts"
+    return 1
+  fi
   ok "Dev environment stopped"
 }
 
 # --- Down ---
 dev_down() {
-  dev_stop
-  bash "$DEVD_DIR/10-infra.sh" down || true
+  dev_stop || return $?
+  bash "$DEVD_DIR/10-infra.sh" down || return $?
   ok "Dev environment removed"
 }
 

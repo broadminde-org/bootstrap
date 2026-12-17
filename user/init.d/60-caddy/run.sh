@@ -27,6 +27,13 @@ STACK_DIR="$HOME/infra/caddy"
 EDGE_DIR="$HOME/infra/edge"
 SRC_DIR="$(dirname "$0")/stack"
 
+# Refuse symlink ancestors before creating private credentials or retry state.
+dest="$STACK_DIR"
+while [[ "$dest" != / ]]; do
+  [[ ! -L "$dest" ]] || { echo "ERROR: unsafe Caddy destination: $dest" >&2; exit 1; }
+  dest="$(dirname "$dest")"
+done
+
 echo "=== 60-caddy: provisioning central Caddy ==="
 
 # ---------------------------------------------------------------------------
@@ -89,6 +96,22 @@ fi
 image_changed=0
 compose_changed=0
 config_changed=0
+mkdir -p "$STACK_DIR"
+for flag in image_changed compose_changed config_changed; do
+  pending="$STACK_DIR/.pending-$flag"
+  [[ ! -L "$pending" && ( ! -e "$pending" || -f "$pending" ) ]] || { echo "ERROR: unsafe pending state" >&2; exit 1; }
+  if [[ -f "$pending" ]]; then declare "$flag=1"; fi
+done
+# .built-image.sha256 records the Dockerfile hash of the last successful
+# image build (see Step 8). Same symlink guard as the pending markers: a
+# symlinked state file must fail loudly, never be written through.
+BUILT_IMAGE_HASH_FILE="$STACK_DIR/.built-image.sha256"
+[[ ! -L "$BUILT_IMAGE_HASH_FILE" && ( ! -e "$BUILT_IMAGE_HASH_FILE" || -f "$BUILT_IMAGE_HASH_FILE" ) ]] || { echo "ERROR: unsafe pending state" >&2; exit 1; }
+mark_change() {
+  local flag="$1"
+  (umask 077; : > "$STACK_DIR/.pending-$flag")
+  declare -g "$flag=1"
+}
 
 if cap_enabled public; then
   if grep -q '^CROWDSEC_BOUNCER_KEY=$' "$STACK_DIR/.env" 2>/dev/null; then
@@ -107,6 +130,7 @@ if cap_enabled public; then
       if [[ -n "$bkey" ]]; then
         # `|` delimiter: cscli keys are base64 (charset A-Za-z0-9+/=) —
         # a `/`-delimited s/// would break on most keys.
+        mark_change compose_changed
         sed -i "s|^CROWDSEC_BOUNCER_KEY=.*|CROWDSEC_BOUNCER_KEY=$bkey|" "$STACK_DIR/.env"
         # The bouncer key reaches the container via environment (compose.yaml:23)
         # — a container-env change only applies on recreate, so mark the compose
@@ -160,10 +184,12 @@ fi
 sync_file() {
   local src="$1" dst="$2" mode="${3:-0644}" flag="${4:-}"
   if [[ ! -f "$dst" ]]; then
+    [[ -z "$flag" ]] || mark_change "$flag"
     install -m "$mode" "$src" "$dst"
     [[ -n "$flag" ]] && declare -g "$flag=1"
     echo "new:  ${dst#"$STACK_DIR"/}"
   elif ! cmp -s "$src" "$dst"; then
+    [[ -z "$flag" ]] || mark_change "$flag"
     install -m "$mode" "$src" "$dst"
     [[ -n "$flag" ]] && declare -g "$flag=1"
     echo "diff: ${dst#"$STACK_DIR"/}"
@@ -182,9 +208,14 @@ sync_file "$SRC_DIR/bin/acmedns-register" "$STACK_DIR/bin/acmedns-register"  075
 sync_file "$SRC_DIR/.dockerignore"        "$STACK_DIR/.dockerignore"
 
 # acmedns.json: seed as empty object if absent (compose volume mount needs a file).
-if [[ ! -f "$STACK_DIR/acmedns.json" ]]; then
-  echo '{}' > "$STACK_DIR/acmedns.json"
-  chmod 0644 "$STACK_DIR/acmedns.json"
+[[ ! -L "$STACK_DIR/acmedns.json" && ( ! -e "$STACK_DIR/acmedns.json" || -f "$STACK_DIR/acmedns.json" ) ]] || { echo "ERROR: unsafe ACME credential destination" >&2; exit 1; }
+if [[ ! -e "$STACK_DIR/acmedns.json" ]]; then
+  cred_tmp="$(umask 077; mktemp "$STACK_DIR/.acmedns.XXXXXX")"
+  printf '{}\n' > "$cred_tmp"
+  if ! ln "$cred_tmp" "$STACK_DIR/acmedns.json"; then rm -f "$cred_tmp"; exit 1; fi
+  rm -f "$cred_tmp"
+else
+  chmod 0600 "$STACK_DIR/acmedns.json"
 fi
 
 # ---------------------------------------------------------------------------
@@ -247,6 +278,7 @@ fi
 rendered="$(echo "$template_text" | ACME_EMAIL="$ACME_EMAIL" CROWDSEC_API_URL="$CROWDSEC_API_URL" envsubst '${ACME_EMAIL} ${CROWDSEC_API_URL}')"
 
 if [[ ! -f "$STACK_DIR/Caddyfile" ]] || [[ "$(cat "$STACK_DIR/Caddyfile")" != "$rendered" ]]; then
+  mark_change config_changed
   echo "$rendered" > "$STACK_DIR/Caddyfile"
   chmod 0644 "$STACK_DIR/Caddyfile"
   config_changed=1
@@ -296,6 +328,7 @@ else
       # shellcheck disable=SC2016  # envsubst takes a literal variable-name list
       rendered="$(ZONE_FQDN="$zone_fqdn" envsubst '$ZONE_FQDN' < "$SRC_DIR/wildcard.caddy.tmpl")"
       if [[ ! -f "$dest" ]] || [[ "$(cat "$dest")" != "$rendered" ]]; then
+        mark_change config_changed
         echo "$rendered" > "$dest"
         chmod 0644 "$dest"
         echo "Rendered wildcard zone: *.$zone_fqdn"
@@ -318,6 +351,7 @@ else
           [[ "$a" == "$label" ]] && { found=1; break; }
         done
         if [[ "$found" -eq 0 ]]; then
+          mark_change config_changed
           rm "$dest"
           echo "Removed stale wildcard zone: $fname"
           config_changed=1
@@ -330,6 +364,7 @@ fi
 if [[ -z "$wildcards" ]]; then
   for dest in "$STACK_DIR/routes.d/"*-wildcard.caddy; do
     [[ -f "$dest" ]] || continue
+    mark_change config_changed
     rm "$dest"
     echo "Removed stale wildcard zone: ${dest##*/}"
     config_changed=1
@@ -432,16 +467,42 @@ wait_healthy() {
   echo "Caddy is healthy"
 }
 
-if [[ "$image_changed" -eq 1 ]]; then
-  echo "Dockerfile changed — rebuilding image …"
-  compose build
+# sha256_of FILE — compute a hex digest, portable: sha256sum on Linux,
+# shasum -a 256 on macOS (same fallback convention as lib/os.sh
+# sha256_verify; that helper only verifies, it does not compute).
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
 
-  # Wipe autosave + push hash so the next start replays the global config
-  # from --config (never a stale --resume) and reconcile pushes exactly once.
-  # `compose run` here is a transient, port-less utility container, not the
-  # service — the service itself is not started.
-  compose run --rm --no-deps --entrypoint rm caddy -f /config/autosave.json 2>/dev/null || true
-  rm -f "$STACK_DIR/.last-pushed.sha256"
+if [[ "$image_changed" -eq 1 ]]; then
+  # Build idempotently: image_changed also signals "activation pending"
+  # (recreate when running, operator message when stopped), and its marker
+  # is cleared only once changes are applied to a running container. While
+  # caddy is stopped the marker therefore persists across runs — gate the
+  # actual build on the recorded built-image hash so a stopped caddy does
+  # not rebuild an unchanged image on every provision. A build failure
+  # exits (set -e) before the hash write, so the next run rebuilds.
+  dockerfile_hash="$(sha256_of "$STACK_DIR/Dockerfile")"
+  built_hash=""
+  [[ -f "$BUILT_IMAGE_HASH_FILE" ]] && built_hash="$(cat "$BUILT_IMAGE_HASH_FILE")"
+  if [[ "$built_hash" != "$dockerfile_hash" ]]; then
+    echo "Dockerfile changed — rebuilding image …"
+    compose build
+
+    # Wipe autosave + push hash so the next start replays the global config
+    # from --config (never a stale --resume) and reconcile pushes exactly once.
+    # `compose run` here is a transient, port-less utility container, not the
+    # service — the service itself is not started.
+    compose run --rm --no-deps --entrypoint rm caddy -f /config/autosave.json 2>/dev/null || true
+    rm -f "$STACK_DIR/.last-pushed.sha256"
+    (umask 077; printf '%s\n' "$dockerfile_hash" > "$BUILT_IMAGE_HASH_FILE")
+  else
+    echo "Image already built for this Dockerfile — skipping rebuild."
+  fi
 fi
 
 # Sample running state only AFTER any build, which can take minutes: an
@@ -449,7 +510,7 @@ fi
 # NEVER start a stopped container. was_running also gates every apply path
 # and the post-condition checks below.
 was_running=0
-docker ps -q --filter 'name=^caddy$' 2>/dev/null | grep -q . && was_running=1
+docker ps -q --filter 'name=^caddy$' 2>/dev/null | grep . >/dev/null && was_running=1
 
 if [[ "$was_running" -eq 1 ]]; then
   if [[ "$image_changed" -eq 1 || "$compose_changed" -eq 1 ]]; then
@@ -566,4 +627,7 @@ if [[ "$image_changed" -eq 1 || "$compose_changed" -eq 1 || "$config_changed" -e
 fi
 
 echo ""
+if [[ "$was_running" -eq 1 ]]; then
+  rm -f "$STACK_DIR/.pending-image_changed" "$STACK_DIR/.pending-compose_changed" "$STACK_DIR/.pending-config_changed"
+fi
 echo "60-caddy complete."

@@ -13,6 +13,7 @@ set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 # shellcheck source=../lib/os.sh
+# shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/os.sh"
 
 umask 077
@@ -44,8 +45,9 @@ if [[ -z "$PACKAGES_TOKEN" && -f "$REPO_ROOT/.env" ]]; then
   # migrates the token to $PACKAGES_TOKEN_FILE and removes this entry.
   # Parse the single key — sourcing .env would execute arbitrary shell
   # and trip on unset-variable references under set -u.
-  PACKAGES_TOKEN="$(grep -E '^BROADMINDE_PACKAGES_TOKEN=' "$REPO_ROOT/.env" \
-    | head -n 1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//')"
+  PACKAGES_TOKEN="$(awk '/^BROADMINDE_PACKAGES_TOKEN=/ {
+    sub(/^[^=]*=/, ""); sub(/^"/, ""); sub(/"$/, ""); print; exit
+  }' "$REPO_ROOT/.env")"
   if [[ -n "$PACKAGES_TOKEN" ]]; then
     echo "NOTE: using legacy bootstrap/.env token; run 'github-access packages' to migrate it to ~/.config/gh/."
   fi

@@ -2,7 +2,8 @@
 
 ## System Overview
 
-Bootstrap is a two-tier provisioning system for fresh Debian/Ubuntu cloud VPSes.
+Bootstrap is a two-tier provisioning system for Debian/Ubuntu cloud VPSes and
+opt-in Colima-backed macOS development hosts.
 The root tier (`init.sh`) provisions the host: apt, baseline packages, the deploy
 user and groups, Docker, SSH and firewall hardening, optional virtualization and
 IPS tooling, mDNS, and a dedicated Woodpecker local-backend account. The user
@@ -18,16 +19,25 @@ unrecognized argument is a hard error), and skip disabled steps. A step-local
 Steps without `.requires` always run. The root and user runners resolve the same
 configuration, preferring `<hostname>.conf.yml` over `bootstrap.conf.yml`, and
 export the selected path as `BOOTSTRAP_CONFIG_FILE`.
+Malformed or unreadable config aborts before steps. Requirements admission has
+three outcomes: enabled, disabled, and error. Both runners collect admission
+errors as failures rather than reporting a successful skip. The parser supports
+two-space scalar entries and quoted/plain values, rejecting duplicates and
+ambiguous unsupported forms.
 
 ### macOS (Darwin)
 
 The root runner dispatches on `uname -s`: on Darwin a directory step runs only
 when it carries a `run.macos.sh` sibling (preferred over `run.sh`); every other
-step is skipped, so the macOS root tier is intentionally tiny (currently only
-`05-packages`, via Homebrew, with gh folded in). The user tier needs no runner
+step is skipped, so the macOS root tier is intentionally tiny (`05-packages`,
+with gh folded in, and gated `50-docker` for Docker CLI/Compose/Colima). The user tier needs no runner
 change — steps dual-path in-step via `user/init.d/lib/os.sh`
 (`BOOTSTRAP_OS`, `sed_i`, `sha256_verify`, `run_with_timeout`), writing zsh rc
 files (`.zshrc`/`.zprofile`) where the default shell is zsh.
+Both runners require Bash 4.3 or newer and dispatch child scripts using the
+selected interpreter, including the Homebrew root-to-user handoff. The manual
+operator prerequisite commands are documented in README; no agent executes
+privilege escalation.
 
 ## Tier Model
 
@@ -75,7 +85,7 @@ flowchart LR
         U1["10 llmdocs"] --> U2["12 bashrc"] --> U3["15 direnv"] --> U4["20 Python"]
         U4 --> U5["25 Go"] --> U6["30 scripts"] --> U7["35 Node"] --> U8["36 Kilo"]
         U8 --> U9["37 Kilo settings"] --> U10["38 Woodpecker CLI"] --> U11["40 npx skills"]
-        U11 --> U12["60 Caddy"] --> U13["97 gh auth instructions"] --> U14["98 npm shared"] --> U15["99 Go shared"]
+        U11 --> UD["50 Docker plugins"] --> U12["60 Caddy"] --> U13["97 gh auth instructions"] --> U14["98 npm shared"] --> U15["99 Go shared"]
     end
     Root -->|"log in as deploy user"| User
     User --> Apps["App repos / Woodpecker jobs"]
@@ -90,7 +100,7 @@ pins default to `latest`.
 
 | Capability | Gated steps |
 |---|---|
-| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `user/init.d/60-caddy` |
+| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `user/init.d/50-docker-plugins`, `user/init.d/60-caddy` |
 | `caddy` | `user/init.d/60-caddy` (also requires `docker`) |
 | `kvm` | `init.d/57-kvm` |
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
@@ -100,8 +110,8 @@ pins default to `latest`.
 Steps that act on the deploy account (`20-groups`, `30-passwordless-sudo`,
 `40-profile`, `51-ssh-hardening`, `55-lazydocker`, `56-ssh-client`, `57-kvm`)
 resolve that account through `init.d/lib/user.sh`'s `require_deploy_user`:
-`BOOTSTRAP_USER` first, then `SUDO_USER`; empty, `root`, an invalid account
-name, or a nonexistent user is a hard error.
+`BOOTSTRAP_USER` from the environment, then parsed repo `.env`, then `SUDO_USER`;
+empty, `root`, an invalid account name, or a nonexistent user is a hard error.
 
 The example configuration also contains `versions:` pins for `uv`, `python`,
 `kilo`, `go`, and `node`; `skills.agents` for explicit `npx skills` targets;
@@ -116,13 +126,13 @@ and `caddy.base_domain` plus `caddy.wildcards` for wildcard zone rendering.
 | `06-playwright-deps` | Installs distro-specific shared libraries required by Chromium, Firefox, and WebKit. Unknown distros are skipped with instructions. Requires `dev`. |
 | `10-create-deploy-user` | Creates the configured non-root deploy user, home, shell, and sudo membership; applies the bootstrap password and/or enrolls `BOOTSTRAP_SSH_PUBKEY` into `authorized_keys`. Parameters come from the environment or a parsed repo-root `.env`. |
 | `20-groups` | Adds the resolved deploy user to groups listed in `groups.txt`: `adm`, `docker`, `sudo`, and `systemd-journal`. |
-| `30-passwordless-sudo` | Manages a validated (temp-file + `visudo -cf` before install) sudoers drop-in with verb-scoped systemctl entries, the exact cscli bouncer commands, and the root-owned maintenance wrappers it installs to `/usr/local/sbin/`. |
+| `30-passwordless-sudo` | Manages a validated (temp-file + `visudo -cf` before install) sudoers drop-in, exact cscli bouncer commands, and root-owned maintenance wrappers. Existing wildcard systemctl arguments are not an exact-unit security boundary; narrowing them requires approved units/verbs or an explicit root-equivalence decision. |
 | `40-profile` | Adds the marker-guarded PATH block for `~/.local/bin` and `~/.kilo/bin` to the deploy user’s `~/.profile`. |
 | `45-woodpecker-local` | Creates the unprivileged `woodpecker` service account and home, then runs selected user-tier toolchain steps for that account; installs a SHA256-verified `plugin-git`. Requires `woodpecker`. |
-| `50-docker` | Installs Docker CE, Compose/buildx plugins, and merges dual-stack IPv4/IPv6 daemon settings into `daemon.json` (app-added keys survive re-runs; fingerprint-pinned GPG key). Requires `docker`. |
+| `50-docker` | Linux installs Docker CE, Compose/buildx plugins, and merges dual-stack IPv4/IPv6 daemon settings into `daemon.json` (app-added keys survive re-runs; fingerprint-pinned GPG key). Darwin installs Homebrew Docker CLI/Compose/Colima without starting the runtime. Requires `docker`. |
 | `51-ssh-hardening` | Applies sshd hardening via `00-bootstrap-*.conf` drop-ins that sort before cloud-init's, validates with `sshd -t` before reload, asserts effective values via `sshd -T`, and refuses to disable root login without a working non-root login path. |
 | `52-ufw` | Installs ufw, disables LLMNR, stages deny-incoming/allow-outgoing plus SSH (from `.env`'s `MGMT_SSH_CIDR`) and LLMNR rules, and enables ufw non-interactively once the SSH rule is verified staged. |
-| `53-fail2ban` | Installs fail2ban and manages SSH, Caddy-auth, and NetBird-installer jails and filters. |
+| `53-fail2ban` | Requires active ufw, validates staged SSH/Caddy jails and filters before activation, selects file/journal SSH ingestion, gates Caddy jails on available JSON logs, and persists activation recovery. Actual bans/log matching require operator qualification. |
 | `54-crowdsec` | Installs CrowdSec and its firewall bouncer, collections, Caddy log acquisition, LAPI configuration, and the Docker-bridge ufw rule. Requires `public`. |
 | `55-lazydocker` | Downloads and SHA256-verifies the pinned lazydocker release into the deploy user’s `~/.local/bin/`. Requires `docker`. |
 | `56-ssh-client` | Manages deploy-user SSH defaults, `hosts.d` inclusion, and stale ControlMaster cleanup. |
@@ -148,13 +158,14 @@ and `caddy.base_domain` plus `caddy.wildcards` for wildcard zone rendering.
 | `37-kilo-settings` | Deploys canonical agents/commands/rules and default/selected optional skills with private per-file receipts, preserving destination-only extras and retaining deselected optionals without refresh. Retires explicit unchanged receipt-owned files only. Preflights roots/manifests/selection/state. Seeds absent JSON/ignore files; reports local differences without live values. Migrates ordered managed Bash/seeded-MCP denials with JSONC-only rollback. No scratch/timer provisioning. Source edits require separately approved rollout and fresh-session discovery; full rollout remains nontransactional. |
 | `38-woodpecker-cli` | Installs the pinned Woodpecker CLI into `~/.local/bin/`. |
 | `40-npx-skills` | Installs the configured general, frontend, and UI engineering skills through `npx skills` for explicit agents. |
+| `50-docker-plugins` | Darwin-only Docker CLI plugin discovery using the discovered Homebrew prefix. Preserves JSON keys/plugin directories/modes; rejects unsafe destinations. Requires `docker`; never starts Colima or changes context. Linux is unchanged. |
 | `60-caddy` | Provisions `~/infra/caddy`, the `edge` network, central Caddy files, wildcard snippets, `caddy-route`, and the central-caddy skill. Requires `docker` and `caddy`; never starts a stopped stack. |
 | `97-gh-auth-instructions` | Points operators to the interactive `~/scripts/bootstrap-access` walk (and the underlying `github-access` helper); does not authenticate or modify credentials. |
 | `98-npm-shared` | Requires `dev`; configures and verifies GitHub Packages npm auth for `@broadminde-org/*` when a packages token is present. |
 | `99-go-shared` | Requires `dev`; creates dedicated read-only GitHub deploy keys, registers them through `gh api` when authenticated and authorized, manages known-host files, SSH aliases, Git URL rewrites, and verifies both shared repositories. |
 
-**User-tier step count: 15** (10, 12, 15, 20, 25, 30, 35, 36, 37, 38, 40,
-60, 97, 98, 99).
+**User-tier step count: 16** (10, 12, 15, 20, 25, 30, 35, 36, 37, 38, 40,
+50, 60, 97, 98, 99).
 
 Step 37 configures `~/.config/kilo/rules/*.md` as always-on instructions.
 `execution-focus.md` favors the smallest safe authorized integrated result,

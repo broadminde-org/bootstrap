@@ -15,6 +15,7 @@ set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
 # shellcheck source=../lib/os.sh
+# shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/os.sh"
 
 readonly SSH_DIR="$HOME/.ssh"
@@ -45,7 +46,7 @@ ensure_ssh_include() {
   fi
   # Idempotency: match the Include in its bare (`Include path`), `=`,
   # or space-around forms, with or without a tilde expansion.
-  if [[ -f "$config" ]] && grep -qE '^[[:space:]]*Include[[:space:]]*=?[[:space:]]*(~/)?\.ssh/hosts\.d/\*' "$config"; then
+  if [[ -f "$config" ]] && [[ "$(head -n 1 "$config")" == 'Include ~/.ssh/hosts.d/*' ]]; then
     return 0
   fi
   local tmp prev_mode="600"
@@ -56,7 +57,7 @@ ensure_ssh_include() {
   {
     printf 'Include ~/.ssh/hosts.d/*\n'
     if [[ -f "$config" ]]; then
-      printf '\n'
+      printf '\nHost *\n'
       cat "$config"
     fi
   } > "$tmp"
@@ -102,7 +103,7 @@ register_deploy_key_with_gh() {
   command -v gh >/dev/null 2>&1 || return 1
   gh auth status --hostname github.com >/dev/null 2>&1 || return 1
 
-  public_key="$(<"${key_path}.pub")"
+  public_key="$(awk 'NR == 1 { print $1 " " $2 }' "${key_path}.pub")"
   title="$key_name@$(hostname)"
 
   if ! keys_json="$(gh api "repos/$repo/keys" --paginate)"; then
@@ -111,16 +112,19 @@ register_deploy_key_with_gh() {
   fi
 
   existing_title="$(jq -rs --arg key "$public_key" \
-    'flatten | map(select(.key == $key)) | .[0].title // empty' <<<"$keys_json")"
+    'flatten | map(select((.key | gsub("\\s+"; " ") | split(" ") | map(select(length > 0)) | .[0:2] | join(" ")) == $key)) | .[0].title // empty' <<<"$keys_json")" || return 1
   existing_read_only="$(jq -rs --arg key "$public_key" \
-    'flatten | map(select(.key == $key)) | .[0].read_only // empty' <<<"$keys_json")"
+    'flatten | map(select((.key | gsub("\\s+"; " ") | split(" ") | map(select(length > 0)) | .[0:2] | join(" ")) == $key)) | if length == 0 then "" else .[0].read_only | tostring end' <<<"$keys_json")" || return 1
 
-  if [[ -n "$existing_title" ]]; then
+  if [[ -n "$existing_read_only" ]]; then
     if [[ "$existing_read_only" == "true" ]]; then
       echo "Deploy key for $repo is already registered read-only (title: $existing_title)."
-    else
+    elif [[ "$existing_read_only" == "false" ]]; then
       echo "ERROR: deploy key for $repo is already registered but is not read-only (title: $existing_title)." >&2
       echo "Change it to read-only at https://github.com/$repo/settings/keys." >&2
+      return 2
+    else
+      echo "Deploy-key permission for $repo is unavailable; confirm read-only registration manually." >&2
       return 1
     fi
     return 0
@@ -171,7 +175,14 @@ EOF
   chmod 644 "$host_config"
 
   # The drop-in only takes effect if ~/.ssh/config loads ~/.ssh/hosts.d/*.
-  if ! ssh -G "$alias" 2>/dev/null | grep -qx 'hostname github.com'; then
+  local effective
+  effective="$(ssh -G "$alias" 2>/dev/null)" || return 1
+  if ! grep -qx 'hostname github.com' <<<"$effective" || \
+     ! grep -qx 'user git' <<<"$effective" || \
+     ! grep -qx 'identitiesonly yes' <<<"$effective" || \
+     ! grep -qxF "identityfile $key_path" <<<"$effective" || \
+     [[ "$(grep -c '^identityfile ' <<<"$effective")" != 1 ]] || \
+     ! grep -qxF "userknownhostsfile $known_hosts" <<<"$effective"; then
     echo "ERROR: the $alias SSH alias is not active." >&2
     echo "Ensure ~/.ssh/config contains 'Include ~/.ssh/hosts.d/*'" >&2
     echo "(re-run the root-tier 56-ssh-client step to add it)." >&2
@@ -181,17 +192,25 @@ EOF
   # Keep this rewrite exact to one repository. It wins over any broader
   # organization rewrite by longest-match precedence.
   git config --global url."git@$alias:$repo".insteadOf "https://github.com/$repo"
-  git config --global --get "url.git@$alias:$repo.insteadof" \
-    | grep -qxF "https://github.com/$repo" || {
+  local rewrite
+  rewrite="$(git config --global --get "url.git@$alias:$repo.insteadof")" || return 1
+  grep -qxF "https://github.com/$repo" <<<"$rewrite" || {
     echo "ERROR: failed to install the Git URL rewrite for $repo" >&2
     exit 1
   }
 
   if command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
-    register_deploy_key_with_gh "$repo" "$key_name" "$key_path" || true
+    local registration_status=0
+    register_deploy_key_with_gh "$repo" "$key_name" "$key_path" || registration_status=$?
+    [[ "$registration_status" != 2 ]] || return 1
+    if [[ "$registration_status" == 1 ]]; then
+      echo "Read-only deploy-key permission is unverified; manual confirmation is required." >&2
+    fi
+  else
+    echo "Read-only deploy-key permission is unverified; manual confirmation is required." >&2
   fi
 
-  echo "Verifying read-only access to $repo"
+  echo "Verifying read access to $repo (not write-permission evidence)"
   local verified=1
   local attempt
   for attempt in 1 2 3; do

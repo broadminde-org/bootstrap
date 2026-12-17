@@ -11,7 +11,11 @@
 set -euo pipefail
 
 # shellcheck source=../lib/common.sh
+# shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+# shellcheck source=../12-bashrc/managed-rc.sh
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/../12-bashrc/managed-rc.sh"
 
 # Resolve the node version pin to a full major.minor.patch version.
 #
@@ -86,16 +90,26 @@ install_node() {
   # (avoids install.sh's git auto-detection and SSH config issues).
   # Pinned to the v0.40.4 COMMIT, not the tag — a git tag is mutable and
   # could be re-pointed at hostile content.
-  if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+  if [[ ! -s "$NVM_DIR/nvm.sh" || ! -s "$NVM_DIR/nvm-exec" || ! -x "$NVM_DIR/nvm-exec" || ! -s "$NVM_DIR/bash_completion" ]]; then
     echo "Installing nvm..."
     mkdir -p "$NVM_DIR"
     NVM_COMMIT="62387b8f92aa012d48202747fd75c40850e5e261"  # v0.40.4
-    curl -fLo "$NVM_DIR/nvm.sh" --retry 3 "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_COMMIT}/nvm.sh"
-    curl -fLo "$NVM_DIR/nvm-exec" --retry 3 "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_COMMIT}/nvm-exec"
-    curl -fLo "$NVM_DIR/bash_completion" --retry 3 "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_COMMIT}/bash_completion"
-    chmod a+x "$NVM_DIR/nvm-exec"
+    local staging file
+    staging="$(mktemp -d "$NVM_DIR/.install.XXXXXX")"
+    for file in nvm.sh nvm-exec bash_completion; do
+      if ! curl -fLo "$staging/$file" --retry 3 "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_COMMIT}/$file" || [[ ! -s "$staging/$file" ]]; then
+        rm -rf "$staging"
+        echo "ERROR: incomplete nvm download: $file" >&2
+        return 1
+      fi
+    done
+    chmod a+x "$staging/nvm-exec"
+    mv "$staging/nvm-exec" "$staging/bash_completion" "$NVM_DIR/"
+    mv "$staging/nvm.sh" "$NVM_DIR/"
+    rmdir "$staging"
   fi
 
+  # shellcheck disable=SC1091
   source "$NVM_DIR/nvm.sh" --no-use
 
   # Add nvm sourcing to .bashrc for interactive shells (and .zshrc on
@@ -109,7 +123,12 @@ install_node() {
   fi
   local rc_file
   for rc_file in "${rc_files[@]}"; do
+    if [[ -L "$rc_file" && ! -f "$rc_file" ]]; then
+      echo "ERROR: dangling nvm rc symlink: $rc_file" >&2
+      return 1
+    fi
     if ! grep -qF 'NVM_DIR' "$rc_file" 2>/dev/null; then
+      # shellcheck disable=SC2016
       printf '\n%s\n%s\n%s\n' \
         'export NVM_DIR="$HOME/.nvm"' \
         '[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm' \
@@ -120,7 +139,7 @@ install_node() {
   done
 
   # Resolve the exact pinned version
-  RESOLVED_VERSION="$(nvm version "v${EE_NODE_VERSION}" 2>/dev/null || echo "N/A")"
+  RESOLVED_VERSION="$(nvm version "v${EE_NODE_VERSION}" 2>/dev/null)" || RESOLVED_VERSION="N/A"
   if [[ "$RESOLVED_VERSION" == "v${EE_NODE_VERSION}" ]]; then
     echo "Node.js ${EE_NODE_VERSION} already installed via nvm."
   else
@@ -153,19 +172,35 @@ install_node() {
     node_bin_dir="$(dirname "$(command -v node)")"
     local zshenv="$HOME/.zshenv"
     local node_path_line="# bootstrap-managed Node.js PATH"
-    local zshenv_tmp
-    zshenv_tmp="$(mktemp "${zshenv}.bootstrap.XXXXXX")"
-    if [[ -f "$zshenv" ]]; then
-      awk -v marker="$node_path_line" '$0 != marker && $0 !~ /^export PATH="[^"]*\.nvm\/versions\/node\// { print }' \
-        "$zshenv" > "$zshenv_tmp"
+    # Migrate only the exact two-line block owned by previous versions.
+    if [[ -f "$zshenv" ]] && grep -qxF "$node_path_line" "$zshenv"; then
+      if grep -qF 'bootstrap-managed Node.js PATH ---' "$zshenv"; then
+        echo "ERROR: mixed legacy and current Node PATH markers" >&2
+        return 1
+      fi
+      local resolved="$zshenv" migrated
+      [[ ! -L "$resolved" ]] || resolved="$(realpath "$resolved")"
+      migrated="$(mktemp "${resolved}.bootstrap.XXXXXX")"
+      cp -p "$resolved" "$migrated"
+      if ! awk -v marker="$node_path_line" '
+        $0 == marker { if (seen++) exit 1; pending=1; next }
+        pending { if ($0 !~ /^export PATH="[^"\n]*\.nvm\/versions\/node\/[^"\n]*:\$PATH"$/) exit 1; pending=0; next }
+        { print } END { if (pending) exit 1 }
+      ' "$resolved" > "$migrated"; then
+        rm -f "$migrated"
+        echo "ERROR: malformed legacy Node PATH block" >&2
+        return 1
+      fi
+      mv "$migrated" "$resolved"
     fi
-    printf '\n%s\nexport PATH="%s:$PATH"\n' "$node_path_line" "$node_bin_dir" >> "$zshenv_tmp"
-    mv "$zshenv_tmp" "$zshenv"
-    chmod 0644 "$zshenv"
+    local quoted_bin
+    printf -v quoted_bin '%q' "$node_bin_dir"
+    managed_rc_block "$zshenv" '# --- BEGIN bootstrap-managed Node.js PATH ---' \
+      '# --- END bootstrap-managed Node.js PATH ---' "export PATH=$quoted_bin:\$PATH"
     echo "Published Node.js PATH to $zshenv"
   fi
 
-  echo "Node.js v$(node --version) installed."
+  echo "Node.js $(node --version) installed."
   echo "npm $(npm --version) / npx $(npx --version)"
 }
 
@@ -179,6 +214,7 @@ install_packages() {
 
   echo "--- Installing global npm packages"
 
+  # shellcheck disable=SC1091
   source "$NVM_DIR/nvm.sh" >/dev/null 2>&1
   # --delete-prefix: see install_node — keeps this step working even if a
   # stray npmrc prefix reappears.
@@ -254,6 +290,7 @@ install_node
 install_packages
 
 echo "--- Node.js summary"
+# shellcheck disable=SC1091
 source "$NVM_DIR/nvm.sh" >/dev/null 2>&1
 echo "Node.js: $(node --version)  (npx $(npx --version))"
 echo ""

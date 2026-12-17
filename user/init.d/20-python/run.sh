@@ -45,22 +45,27 @@
 # then common.sh re-exports them. If a version is still "latest",
 # resolve it to the actual latest stable release.
 resolve_latest_uv() {
-  local tag
-  tag="$(curl -fsSL --retry 3 "https://api.github.com/repos/astral-sh/uv/releases/latest" 2>/dev/null \
-    | jq -r '.tag_name // empty')"
-  if [[ -z "$tag" ]]; then
-    echo "ERROR: could not resolve the latest uv release from the GitHub API." >&2
+  local release_url
+  # The web redirect avoids GitHub's unauthenticated API rate limit.
+  if ! release_url="$(curl -fsSL --head --retry 3 --connect-timeout 10 --max-time 30 \
+    --output /dev/null --write-out '%{url_effective}' \
+    "https://github.com/astral-sh/uv/releases/latest")"; then
+    echo "ERROR: could not resolve the latest uv release from GitHub." >&2
     echo "       Pin an explicit version (versions: uv: in bootstrap.conf.yml)" >&2
-    echo "       or check connectivity to api.github.com." >&2
-    exit 1
+    echo "       or check connectivity to github.com." >&2
+    return 1
   fi
-  echo "$tag"
+  if [[ ! "$release_url" =~ ^https://github\.com/astral-sh/uv/releases/tag/([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "ERROR: GitHub did not redirect to a stable uv release tag." >&2
+    return 1
+  fi
+  echo "${BASH_REMATCH[1]}"
 }
 
 resolve_latest_python() {
   local uv_cmd
-  uv_cmd="${HOME}/.local/bin/uv"
-  if ! command -v uv >/dev/null 2>&1 && [[ ! -x "$uv_cmd" ]]; then
+  uv_cmd="${UV_CMD:-${HOME}/.local/bin/uv}"
+  if [[ ! -x "$uv_cmd" ]]; then
     uv_cmd="$(command -v uv 2>/dev/null || true)"
   fi
   if [[ -x "$uv_cmd" ]]; then
@@ -73,17 +78,14 @@ resolve_latest_python() {
       | sort -t. -k1,1n -k2,2n \
       | tail -1
   else
-    echo "3.13"
+    echo "ERROR: uv is required to resolve latest Python." >&2
+    return 1
   fi
 }
 
 if [[ "$EE_UV_VERSION" == "latest" ]]; then
   EE_UV_VERSION="$(resolve_latest_uv)"
   echo "Resolved uv latest -> ${EE_UV_VERSION}"
-fi
-if [[ "$EE_PYTHON_VERSION" == "latest" ]]; then
-  EE_PYTHON_VERSION="$(resolve_latest_python)"
-  echo "Resolved python latest -> ${EE_PYTHON_VERSION}"
 fi
 
 LOCAL_BIN="$HOME/.local/bin"
@@ -145,6 +147,15 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Python (uv-managed)
 # ---------------------------------------------------------------------------
+
+if [[ "$EE_PYTHON_VERSION" == "latest" ]]; then
+  EE_PYTHON_VERSION="$(resolve_latest_python)"
+  [[ "$EE_PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+$ ]] || {
+    echo "ERROR: uv returned no stable Python versions." >&2
+    exit 1
+  }
+  echo "Resolved python latest -> ${EE_PYTHON_VERSION}"
+fi
 
 # `uv python list --only-installed` prints installed interpreters
 # e.g. "cpython-3.14.0-<platform>-<libc>-x86_64-gnu" — note the HYPHEN

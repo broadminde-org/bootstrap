@@ -304,6 +304,7 @@ EOF
   # Phase state tracking
   local errors=""
   local frontend_failed=false
+  local generate_failed=false
   local binary_failed=false
 
   # Determine which steps to run based on flags (ee's 05-caddy and
@@ -356,6 +357,26 @@ EOF
       continue
     fi
 
+    # Skip binary/docker steps if code generation failed (refusing to ship
+    # stale generated code, same as a failed frontend or binary build)
+    if $generate_failed && [[ "$step_name" == "30-binary" || "$step_name" == "40-docker" ]]; then
+      local gen_step_label=""
+      case "$step_name" in
+        30-binary) gen_step_label="Go Binary Build" ;;
+        40-docker) gen_step_label="Docker Image Build" ;;
+      esac
+      {
+        echo "### ${gen_step_label}"
+        echo ""
+        echo "**${gen_step_label}: SKIPPED** — code generation failed (refusing to ship stale generated code)"
+        echo ""
+      } >> "$log_file"
+      local skip_ts_gen
+      skip_ts_gen="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+      echo "{\"ts\":\"${skip_ts_gen}\",\"event\":\"step_skip\",\"step\":\"${step_name}\",\"label\":\"${gen_step_label}\",\"reason\":\"code generation failed\"}" >> "$STEP_EVENTS_LOG"
+      continue
+    fi
+
     # Skip docker step if binary build failed
     if $binary_failed && [[ "$step_name" == "40-docker" ]]; then
       local docker_step_label="Docker Image Build"
@@ -376,6 +397,9 @@ EOF
       if [[ "$step_name" == "10-frontend" ]]; then
         frontend_failed=true
         errors="${errors}frontend build failed; "
+      elif [[ "$step_name" == "15-swag" || "$step_name" == "20-go-generate" ]]; then
+        generate_failed=true
+        errors="${errors}${step_name} failed; "
       elif [[ "$step_name" == "30-binary" ]]; then
         binary_failed=true
         errors="${errors}30-binary failed; "
@@ -410,7 +434,7 @@ EOF
   if [[ "$FRONTEND_ONLY" == false ]]; then
     local binary_status="SUCCESS"
     if [[ -n "$errors" ]]; then
-      if echo "$errors" | grep -q "frontend\|binary\|docker"; then
+      if echo "$errors" | grep -q "frontend\|binary\|docker\|swag\|go-generate"; then
         binary_status="FAILED"
       fi
     fi
@@ -418,7 +442,7 @@ EOF
   fi
   if [[ "$DOCKER_BUILD" == true && "$FRONTEND_ONLY" == false && "$BINARY_ONLY" == false ]]; then
     local docker_status="SUCCESS"
-    if echo "$errors" | grep -q "docker"; then
+    if echo "$errors" | grep -q "docker\|swag\|go-generate"; then
       docker_status="FAILED"
     fi
     echo "| Docker Image | $([ "$docker_status" = "FAILED" ] && echo '❌' || echo '✅') $docker_status |" >> "$log_file"

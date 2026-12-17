@@ -83,7 +83,7 @@ if [[ -z "$CURRENT_LINE" ]]; then
   cp -a "$HOSTS_FILE" "${HOSTS_FILE}.bootstrap.bak"
   printf '%s\n' "$DESIRED_LINE" >> "$HOSTS_FILE"
   echo "Added 127.0.1.1 entry: ${DESIRED_LINE} (backup: ${HOSTS_FILE}.bootstrap.bak)"
-elif echo "$CURRENT_LINE" | grep -qF "${FQDN:-${HOSTNAME}}"; then
+elif grep -qF "${FQDN:-${HOSTNAME}}" <<< "$CURRENT_LINE"; then
   echo "/etc/hosts 127.0.1.1 entry is already correct — skipping."
 else
   cp -a "$HOSTS_FILE" "${HOSTS_FILE}.bootstrap.bak"
@@ -106,14 +106,14 @@ detect_private_interfaces() {
   {
     # RFC1918 and carrier-grade NAT space indicate LAN/mesh-facing interfaces.
     ip -o -4 addr show scope global 2>/dev/null \
-      | awk '$4 ~ /^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.)/ {print $2}'
+      | awk '$4 ~ /^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.)/ {print $2}' || return 1
 
     # Unique-local IPv6 (fc00::/7) also indicates non-public scope. Ignore
     # link-local addresses — every interface has one.
     ip -o -6 addr show scope global 2>/dev/null \
-      | awk 'tolower($4) ~ /^(fc|fd)/ {print $2}'
+      | awk 'tolower($4) ~ /^(fc|fd)/ {print $2}' || return 1
   } \
-    | grep -v '^docker\|^br-\|^veth\|^virbr\|^lxc\|^cali\|^flannel\|^cni\|^tunl\|^kube\|^wg\|^tailscale' \
+    | awk '!/^(docker|br-|veth|virbr|lxc|cali|flannel|cni|tunl|kube|wg|tailscale)/' \
     | sort -u
 }
 

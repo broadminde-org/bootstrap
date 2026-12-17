@@ -41,6 +41,10 @@ wait_for_port() {
 # loop (default path /healthz); fails early if the given pid dies.
 wait_for_healthz() {
   local port="$1" pid="${2:-}" timeout="${3:-30}" label="${4:-Go backend}" path="${5:-/healthz}"
+  if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
+    fail "${label} has an invalid port; check LISTEN_ADDR or the backend port file/log"
+    return 1
+  fi
   local start
   start=$(date +%s)
   while true; do
@@ -60,77 +64,157 @@ wait_for_healthz() {
   done
 }
 
-# record_pid <pidfile> <pid> — record a started process's PID and its
-# PGID (sidecar <pidfile>.pgid) so kill_pid can later verify the PID
-# still belongs to the process we started before killing its group.
+# Capture a locale-independent start identity; reject empty/malformed ps output.
+process_start() {
+  local identity
+  local -a fields=()
+  identity=$(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null) || return 1
+  [[ "$identity" =~ ^[[:space:]]*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[[:space:]]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[[:space:]]+([1-9]|[12][0-9]|3[01])[[:space:]]+([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][[:space:]]+[0-9]{4}[[:space:]]*$ ]] || return 1
+  read -ra fields <<< "$identity"
+  printf '%s %s %s %s %s\n' "${fields[@]}"
+}
+
+process_matches() {
+  local pid="$1" expected_pgid="$2" expected_start="$3" pgid start
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$expected_pgid" == "$pid" && -n "$expected_start" ]] || return 1
+  pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
+  [[ "$pgid" == "$expected_pgid" ]] || return 1
+  start=$(process_start "$pid") || return 1
+  [[ "$start" == "$expected_start" ]]
+}
+
+# group_confirmed_absent <pid> <expected_pgid> — succeed only when the
+# recorded process group is provably gone: the receipt must pin a numeric
+# PGID identical to the leader PID (the only shape record_pid writes), no
+# process may answer a null signal on that PGID, and a full ps scan must
+# show no member. Any ambiguity fails closed.
+group_confirmed_absent() {
+  local pid="$1" expected_pgid="$2"
+  [[ "$expected_pgid" =~ ^[1-9][0-9]*$ && "$pid" == "$expected_pgid" ]] || return 1
+  ! kill -0 -- "-${expected_pgid}" 2>/dev/null || return 1
+  ! ps -A -o pgid= 2>/dev/null | tr -d '[:space:]' | grep -qx "$expected_pgid"
+}
+
+# Write the PID last so incomplete receipts can never authorize teardown.
 record_pid() {
-  local pidfile="$1" pid="$2"
+  local pidfile="$1" pid="$2" start
+  start=$(process_start "$pid") || return 1
+  process_matches "$pid" "$pid" "$start" || return 1
+  printf '%s\n' "$start" > "${pidfile}.start"
+  printf '%s\n' "$pid" > "${pidfile}.pgid"
   echo "$pid" > "$pidfile"
-  ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' > "${pidfile}.pgid" || true
+}
+
+# Bash job control supplies a dedicated process group without a new dependency.
+# Linux keeps setsid; wait for either launcher to establish its group first.
+launch_backend() {
+  local directory="$1" pidfile="$2" logfile="$3" pid pgid="" i
+  # shellcheck disable=SC2016 # Expanded only inside the supervisor shell.
+  local supervisor='set +e +m
+    trap '\''trap "" TERM; while :; do sleep 1; done'\'' TERM
+    printf "%s\n" "$$" > "$1" || exit 1
+    shift
+    "$@" &
+    child=$!
+    wait "$child"
+    exit $?'
+  shift 3
+  (
+    cd "$directory"
+    rm -f "${pidfile}.ready"
+    # Only the supervisor gets its own group. Its backend inherits that group.
+    # After TERM, retain the leader/identity until kill_pid's verified KILL.
+    if [[ "$(uname -s)" != Darwin ]] && command -v setsid >/dev/null 2>&1; then
+      setsid bash -c "$supervisor" dev-supervisor "${pidfile}.ready" "$@" >> "$logfile" 2>&1 </dev/null &
+    else
+      set -m
+      bash -c "$supervisor" dev-supervisor "${pidfile}.ready" "$@" >> "$logfile" 2>&1 </dev/null &
+    fi
+    pid=$!
+    for ((i=0; i<50; i++)); do
+      pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || true
+      [[ "$pgid" == "$pid" && -f "${pidfile}.ready" && "$(< "${pidfile}.ready")" == "$pid" ]] && break
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.02
+    done
+    if [[ "$pgid" != "$pid" || ! -f "${pidfile}.ready" || "$(< "${pidfile}.ready")" != "$pid" ]]; then
+      fail "Backend could not establish an isolated process group; see $logfile"
+      exit 1
+    fi
+    if ! record_pid "$pidfile" "$pid"; then
+      fail "Backend start identity unavailable; refusing unverified teardown (PID $pid); see $logfile"
+      exit 1
+    fi
+  )
 }
 
 # kill_pid <pidfile> <label> — kill a process recorded in a pidfile,
-# including its whole process group when it was started via setsid.
+# including its verified isolated process group.
 #
-# PID-recycle guard: when a <pidfile>.pgid sidecar exists (written by
-# record_pid at start time), the live process's PGID must match the
-# recorded one before we touch it — otherwise the recorded PID exited
-# long ago and the number now belongs to an unrelated process whose
-# entire group a `kill -9 -- -PGID` would take down.
+# Both group and start identity must match before every signal. A vanished
+# leader cannot authenticate surviving descendants, so leave them untouched.
+# Exception: when the recorded process group is CONFIRMED ABSENT (no process
+# answers on the PGID and a full ps scan shows no member), the receipts are
+# stale debris from a normal exit — clean them up so startup/teardown can
+# proceed. Any surviving group member or verification gap keeps the refusal.
 kill_pid() {
   local pidfile="$1" label="$2"
   if [[ -f "$pidfile" ]]; then
-    local pid pgid expected_pgid
+    local pid expected_pgid="" expected_start="" caller_pgid
+    caller_pgid=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d '[:space:]') || return 1
     pid=$(cat "$pidfile" 2>/dev/null || echo "")
-    if [[ -n "$pid" ]]; then
-      pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || echo "")
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
       if [[ -f "${pidfile}.pgid" ]]; then
         expected_pgid=$(cat "${pidfile}.pgid" 2>/dev/null || echo "")
-        if [[ -z "$pgid" || "$pgid" != "$expected_pgid" ]]; then
-          echo "Ignoring stale ${label} pidfile (PID ${pid} gone or recycled)"
-          pid=""
-        fi
       fi
-      if [[ -n "$pid" && -n "$pgid" && "$pgid" != "0" ]]; then
-        echo "Stopping ${label} (PID ${pid}, PGID ${pgid})..."
-        kill -- "-${pgid}" 2>/dev/null || true
+      if [[ -f "${pidfile}.start" ]]; then
+        expected_start=$(cat "${pidfile}.start" 2>/dev/null || echo "")
+      fi
+      if [[ "$pid" != "$caller_pgid" ]] && process_matches "$pid" "$expected_pgid" "$expected_start"; then
+        echo "Stopping ${label} (PID ${pid}, PGID ${expected_pgid})..."
+        kill -- "-${expected_pgid}" 2>/dev/null || true
         for _ in $(seq 1 10); do
-          kill -0 "$pid" 2>/dev/null || break
+          process_matches "$pid" "$expected_pgid" "$expected_start" || break
           sleep 0.5
         done
-        # shellcheck disable=SC2015  # best-effort escalation
-        kill -0 "$pid" 2>/dev/null && kill -9 -- "-${pgid}" 2>/dev/null || true
-      elif [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-        echo "Stopping ${label} (PID ${pid})..."
-        kill "$pid" 2>/dev/null || true
-        sleep 1
-        # shellcheck disable=SC2015  # best-effort escalation
-        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+        if ! process_matches "$pid" "$expected_pgid" "$expected_start"; then
+          fail "${label} leader identity lost before cleanup; retaining receipts"
+          return 1
+        fi
+        if ! kill -9 -- "-${expected_pgid}" 2>/dev/null; then
+          fail "${label} group cleanup failed; retaining receipts"
+          return 1
+        fi
+        sleep 0.1
+        if process_matches "$pid" "$expected_pgid" "$expected_start"; then
+          fail "${label} group still alive; retaining receipts"
+          return 1
+        fi
+      elif [[ "$pid" == "$caller_pgid" ]]; then
+        warn "Ignoring unverified ${label} process group (PID ${pid})"
+        return 1
+      elif group_confirmed_absent "$pid" "$expected_pgid"; then
+        warn "Removing stale ${label} receipts (process group ${expected_pgid} is gone)"
+      else
+        warn "Ignoring unverified ${label} process group (PID ${pid})"
+        return 1
       fi
+    else
+      fail "Invalid ${label} PID receipt; retaining receipts"
+      return 1
     fi
-    rm -f "$pidfile" "${pidfile}.pgid"
+    rm -f "$pidfile" "${pidfile}.pgid" "${pidfile}.start" "${pidfile}.ready"
   fi
 }
 
 # backend_down <pidfile> <portfile> [fallback_port] — shared 'down'
-# logic for the backend steps: kill the recorded process (group-aware),
-# then kill any listener still holding the port. The port file wins
-# over the fallback (auto-port runs record the real port there).
+# logic for the backend steps: kill only the recorded isolated group,
+# then remove the port file. Never infer process ownership from a port.
 backend_down() {
   local pidfile="$1" portfile="$2" fallback_port="${3:-}"
-  kill_pid "$pidfile" "backend"
-  local down_port=""
-  if [[ -f "$portfile" ]]; then
-    down_port="$(cat "$portfile")"
-  fi
-  [[ -z "$down_port" ]] && down_port="$fallback_port"
-  if [[ -n "$down_port" && "$down_port" =~ ^[0-9]+$ ]]; then
-    local pids
-    pids=$(own_port_pids "$down_port")
-    if [[ -n "$pids" ]]; then
-      echo "$pids" | xargs kill 2>/dev/null || true
-    fi
-  fi
+  kill_pid "$pidfile" "backend" || return 1
+  # A port or UID alone is not evidence that dev owns a listener.
+  : "$fallback_port"
   rm -f "$portfile"
 }
 
@@ -155,7 +239,23 @@ rotate_log() {
 # own_port_pids <port> — print PIDs owned by the current user on a port.
 own_port_pids() {
   local port="$1"
-  lsof -ti -a -u "${USER}" ":${port}" 2>/dev/null || true
+  [[ "$port" =~ ^[0-9]+$ ]] || return 0
+  lsof -ti -a -u "$(id -un)" -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true
+}
+
+compose_preflight() {
+  command -v docker >/dev/null 2>&1 || { fail "Docker CLI missing; enable the docker capability and install prerequisites."; return 1; }
+  docker compose version >/dev/null 2>&1 || { fail "Docker Compose plugin missing or unusable; verify docker compose version."; return 1; }
+  local context
+  context=$(docker context show 2>/dev/null) || { fail "Cannot determine Docker context; inspect docker context ls."; return 1; }
+  if ! docker info >/dev/null 2>&1; then
+    if [[ "$(uname -s)" == Darwin && "$context" != colima && -z "${DOCKER_HOST:-}" ]]; then
+      fail "Docker unreachable in context '$context'; inspect docker context ls and explicitly select the intended Colima context."
+    else
+      fail "Docker daemon stopped or unreachable in context '$context'; on macOS inspect colima status and explicitly start the intended runtime."
+    fi
+    return 1
+  fi
 }
 
 # compose_cmd <args...> — docker compose against the project's compose file.

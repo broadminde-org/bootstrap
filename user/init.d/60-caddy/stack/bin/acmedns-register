@@ -34,16 +34,29 @@ EOF
 require curl
 require jq
 
-if [[ -f "$CRED_FILE" ]] && jq -e 'has("fulldomain")' "$CRED_FILE" >/dev/null 2>&1; then
+dest="$CRED_FILE"
+while [[ "$dest" != / ]]; do
+  [[ ! -L "$dest" ]] || die "unsafe credential destination: $dest"
+  dest="$(dirname "$dest")"
+done
+[[ ! -e "$CRED_FILE" || -f "$CRED_FILE" ]] || die "credential destination is not a regular file"
+valid_credentials='type == "object" and all(.username, .password, .fulldomain, .subdomain; type == "string" and length > 0)'
+
+if [[ -f "$CRED_FILE" ]] && jq -e "$valid_credentials" "$CRED_FILE" >/dev/null 2>&1; then
+  chmod 0600 "$CRED_FILE"
   echo "acmedns.json already exists at $CRED_FILE — skipping registration."
   echo "To re-register, remove the file and re-run."
   exit 0
+fi
+if [[ -e "$CRED_FILE" ]] && ! jq -e '. == {}' "$CRED_FILE" >/dev/null 2>&1; then
+  die "existing credentials are invalid; refusing to overwrite"
 fi
 
 echo "Registering with $ACME_DNS_URL …"
 resp="$(curl -fsS -X POST "$ACME_DNS_URL/register" \
   -H 'Content-Type: application/json' \
   --data '{"register": {}}')"
+printf '%s\n' "$resp" | jq -e "$valid_credentials" >/dev/null || die "invalid registration response"
 
 echo ""
 echo "Registration response (credentials redacted — stored only in $CRED_FILE):"
@@ -56,8 +69,14 @@ fulldomain="$(echo "$resp" | jq -r '.fulldomain')"
 # ---------------------------------------------------------------------------
 
 mkdir -p "$(dirname "$CRED_FILE")"
-echo "$resp" | jq -c --arg url "$ACME_DNS_URL" '. + {server_url: $url}' > "$CRED_FILE"
-chmod 600 "$CRED_FILE"
+tmp="$(umask 077; mktemp "$STACK_DIR/.acmedns.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+printf '%s\n' "$resp" | jq -c --arg url "$ACME_DNS_URL" '. + {server_url: $url}' > "$tmp"
+[[ ! -L "$CRED_FILE" && ( ! -e "$CRED_FILE" || -f "$CRED_FILE" ) ]] || die "unsafe credential destination"
+if [[ -e "$CRED_FILE" ]] && ! jq -e '. == {}' "$CRED_FILE" >/dev/null 2>&1; then
+  die "credentials changed during registration; refusing to overwrite"
+fi
+mv -f "$tmp" "$CRED_FILE"
 echo "Saved: $CRED_FILE"
 
 # ---------------------------------------------------------------------------

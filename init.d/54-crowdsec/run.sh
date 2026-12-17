@@ -173,13 +173,13 @@ fi
 # ---------------------------------------------------------------------------
 
 if command -v ufw >/dev/null 2>&1; then
-  if ! ufw show added 2>/dev/null | grep -q 'CrowdSec LAPI'; then
+  if ! ufw show added 2>/dev/null | grep 'CrowdSec LAPI' >/dev/null; then
     ufw allow from 172.16.0.0/12 to any port 8080 proto tcp comment 'CrowdSec LAPI from docker bridges'
     echo "ufw: allowed 172.16.0.0/12 → 8080/tcp (docker bridges)"
   else
     echo "ufw: LAPI rule already present — skipping"
   fi
-  if ! ufw status 2>/dev/null | grep -q 'Status: active'; then
+  if ! ufw status 2>/dev/null | grep 'Status: active' >/dev/null; then
     echo "WARNING: ufw is installed but NOT active — LAPI binds 0.0.0.0:8080 with no firewall filter (run 52-ufw to stage and enable ufw)" >&2
   fi
 fi
@@ -277,10 +277,8 @@ if ! getent group crowdsec >/dev/null 2>&1; then
   echo "Created crowdsec system group"
 fi
 
-if [[ -n "${SUDO_USER:-}" ]]; then
-  usermod -aG crowdsec "$SUDO_USER"
-  echo "Added $SUDO_USER to the crowdsec group (config/log read access)"
-fi
+usermod -aG crowdsec "$DEPLOY_USER"
+echo "Added $DEPLOY_USER to the crowdsec group (config/log read access)"
 
 # Make config + credentials group-readable for diagnostics. chown/chmod are
 # idempotent. This is deliberately NOT sufficient for cscli management
@@ -350,7 +348,7 @@ echo "  PASS: crowdsec-firewall-bouncer is active"
 # LAPI listens on all interfaces (docker-bridge reachable).
 # `ss` formats wildcard binds differently across versions: `0.0.0.0:8080`,
 # `[::]:8080`, or `*:8080`. All three accept docker-bridge traffic.
-if ss -tlnH 'sport = :8080' | grep -qE '(0\.0\.0\.0:8080|\[::\]:8080|\*:8080)'; then
+if ss -tlnH 'sport = :8080' | grep -E '(0\.0\.0\.0:8080|\[::\]:8080|\*:8080)' >/dev/null; then
   echo "  PASS: LAPI listening on wildcard :8080 (docker-bridge reachable)"
 else
   echo "  FAIL: LAPI not listening on a wildcard :8080 — central caddy cannot reach it" >&2

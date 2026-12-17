@@ -1,210 +1,190 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
-
-# 53-fail2ban — Install fail2ban, configure jails, enable the service.
-#
-# Sets up three jails:
-#
-#   sshd            — monitors /var/log/auth.log for brute-force SSH
-#                     login attempts. Bans via ufw. Active from first run.
-#
-#   caddy-auth      — monitors Caddy's JSON access log for repeated
-#                     401/403 responses against /api/* paths (NetBird API
-#                     auth failures). Active only after Phase 2 (Caddy
-#                     JSON logging) and a caddy container restart.
-#
-#   netbird-installer — monitors Caddy's JSON access log for repeated
-#                     requests to /install/* paths (installer rate-abuse
-#                     detection). Active only after Phase 2.
-#
-# Dependencies:
-#   Phase 1  — ufw must be active (banaction = ufw).
-#   Phase 2  — Caddy JSON log must exist for the caddy-auth and
-#              netbird-installer jails. Path resolution (shared with
-#              54-crowdsec via lib/caddy-log.sh): $CADDY_LOG_PATH env
-#              override, then whichever of the central (~/infra/caddy) or
-#              legacy (netbird-docker) log is the live one — when both
-#              exist, the fresher mtime wins — then the central path as
-#              the default for new hosts. fail2ban tolerates a missing
-#              log path at startup — it emits a warning but does NOT
-#              hard-fail. A changed jail.local triggers a reload when
-#              fail2ban is already running.
-#
-# Run as root (sudo ./init.sh 53-fail2ban).
-
-JAIL_LOCAL=/etc/fail2ban/jail.local
-FILTER_DIR=/etc/fail2ban/filter.d
-
-# Caddy JSON log path — resolved by the shared lib/caddy-log.sh (same
-# resolution as 54-crowdsec): CADDY_LOG_PATH env override, then whichever of
-# the central (~/infra/caddy) or legacy (netbird-docker) log is the live one
-# (mtime when both exist — the live edge is the file being written), then
-# the central path as the default for new hosts.
 # shellcheck disable=SC1091
-. "$(dirname "$0")/../lib/caddy-log.sh"
-resolve_caddy_log CADDY_LOG
+. "$(dirname "$0")/../lib/conf.sh"
+load_conf
 
-echo "=== 53-fail2ban: installing fail2ban ==="
+fail() { echo "ERROR: $*" >&2; exit 1; }
 
-# ---------------------------------------------------------------------------
-# Step 1: Install fail2ban.
-# ---------------------------------------------------------------------------
+# Keep the existing ufw ban policy; provisioning must not enable/change ufw.
+command -v ufw >/dev/null || fail "banaction=ufw requires installed ufw"
+ufw_status="$(LC_ALL=C ufw status)" || fail "cannot inspect ufw status"
+grep -qx 'Status: active' <<< "$ufw_status" || fail "banaction=ufw requires active ufw; operator must qualify step 52"
 
-apt-get install -y fail2ban
+ssh_log=""
+for path in /var/log/auth.log /var/log/secure; do
+  if [[ -f "$path" && -r "$path" ]]; then ssh_log="$path"; break; fi
+done
+ssh_backend=polling
+if [[ -z "$ssh_log" ]]; then
+  ssh_backend=systemd
+  command -v journalctl >/dev/null || fail "no readable SSH file log or journalctl"
+  # Ubuntu's python3-systemd supplies the selected backend's journal bindings.
+  # Check after installation, using distro Python rather than a user toolchain.
+  apt-get install -y python3-systemd fail2ban
+  [[ -x /usr/bin/python3 ]] || fail "journal backend requires distro /usr/bin/python3"
+  /usr/bin/python3 -c 'from systemd import journal; journal.Reader()' || fail "systemd.journal unavailable in distro Python"
+  journalctl --no-pager -n 1 >/dev/null || fail "system journal is not readable"
+else
+  apt-get install -y fail2ban
+fi
 
-# ---------------------------------------------------------------------------
-# Step 2: Write jail.local.
-# ---------------------------------------------------------------------------
+config_dir=/etc/fail2ban
+caddy_enabled=false
+CADDY_LOG=""
+# Capability and log gating control provisioning only; they must never remove
+# runtime protection already configured. Detect an existing managed jail.local
+# with the caddy jails enabled so that state can be preserved below.
+existing_caddy_enabled=false
+existing_caddy_logpath=""
+if [[ -r "$config_dir/jail.local" ]]; then
+  while IFS=$'\t' read -r key value; do
+    case "$key" in
+      enabled) existing_caddy_enabled="$value" ;;
+      logpath) existing_caddy_logpath="$value" ;;
+    esac
+  done < <(awk '
+    /^\[/ { insection = ($0 ~ /^\[caddy-auth\]/) ; next }
+    insection && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true[[:space:]]*$/ { print "enabled\ttrue" }
+    insection && /^[[:space:]]*logpath[[:space:]]*=/ {
+      line = $0
+      sub(/^[[:space:]]*logpath[[:space:]]*=[[:space:]]*/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      print "logpath\t" line
+    }
+  ' "$config_dir/jail.local")
+fi
+if cap_enabled caddy; then
+  # Do not resolve deploy-user/log context when Caddy is disabled.
+  # shellcheck disable=SC1091
+  . "$(dirname "$0")/../lib/caddy-log.sh"
+  resolve_caddy_log CADDY_LOG
+  if [[ -f "$CADDY_LOG" && -r "$CADDY_LOG" && -s "$CADDY_LOG" ]]; then
+    [[ "$CADDY_LOG" == /* && "$CADDY_LOG" != *$'\n'* && "$CADDY_LOG" != *$'\r'* && "$CADDY_LOG" != *'%'* ]] || fail "unsafe Caddy logpath for jail configuration"
+    [[ -x /usr/bin/python3 ]] || fail "Caddy JSON verification requires distro /usr/bin/python3"
+    if /usr/bin/python3 -c 'import json,sys
+with open(sys.argv[1]) as f:
+    line = next((line for line in f if line.strip()), "")
+obj = json.loads(line)
+sys.exit(0 if isinstance(obj, dict) and isinstance(obj.get("request"), dict) and "ts" in obj else 1)' "$CADDY_LOG"; then
+      caddy_enabled=true
+    else
+      echo "Caddy jails disabled: existing log is not Caddy JSON" >&2
+    fi
+  else
+    echo "Caddy jails disabled: no readable nonempty existing log" >&2
+  fi
+fi
+# Preserve previously configured protection when this run could not qualify
+# the jails (capability disabled, or log missing/empty/unverifiable after
+# rotation). Only a fresh install with no prior protection defaults to
+# disabled.
+if [[ "$caddy_enabled" != true && "$existing_caddy_enabled" == true && -n "$existing_caddy_logpath" ]]; then
+  [[ "$existing_caddy_logpath" == /* && "$existing_caddy_logpath" != *$'\n'* \
+    && "$existing_caddy_logpath" != *$'\r'* && "$existing_caddy_logpath" != *'%'* ]] \
+    || fail "unsafe preserved Caddy logpath for jail configuration"
+  caddy_enabled=true
+  CADDY_LOG="$existing_caddy_logpath"
+  echo "Caddy jails preserved from existing configuration ($CADDY_LOG)" >&2
+fi
 
-echo ""
-echo "=== 53-fail2ban: writing ${JAIL_LOCAL} ==="
-
-# Capture pre-write state so a changed jail.local triggers a reload of an
-# already-running fail2ban (enable --now alone is a no-op on a running
-# daemon — without a reload the jails keep tailing the old logpath).
-f2b_was_active=0
-systemctl is-active --quiet fail2ban && f2b_was_active=1
-# jail.local does not exist on fresh hosts — a failing sha256sum here would
-# abort the step (set -e + pipefail), so guard on the file's presence.
-pre_jail_hash=""
-[[ -f "$JAIL_LOCAL" ]] && pre_jail_hash="$(sha256sum "$JAIL_LOCAL" | cut -d' ' -f1)"
-
-cat > "$JAIL_LOCAL" <<JAIL_EOF
+pending="$config_dir/.bootstrap-activation-pending"
+# A copied symlink would let candidate rendering write through to live files.
+for path in "$config_dir" "$config_dir/jail.local" "$config_dir/filter.d" \
+  "$config_dir/filter.d/caddy-auth.conf" "$config_dir/filter.d/netbird-installer.conf" "$pending"; do
+  [[ ! -L "$path" ]] || fail "refusing symlink managed destination: $path"
+done
+candidate="$(mktemp -d "$config_dir/.bootstrap-candidate.XXXXXX")"
+trap 'rm -rf "$candidate"' EXIT
+# Include package defaults and operator overrides in candidate validation.
+for path in "$config_dir"/*; do
+  [[ -e "$path" ]] || continue
+  cp -a "$path" "$candidate/"
+done
+mkdir -p "$candidate/filter.d"
+cat > "$candidate/jail.local" <<EOF
 # Managed by bootstrap/init.d/53-fail2ban. Do not edit by hand.
 [DEFAULT]
-bantime  = 1h
+bantime = 1h
 findtime = 10m
 maxretry = 5
 banaction = ufw
 
 [sshd]
-enabled  = true
-port     = 22
-logpath  = /var/log/auth.log
-maxretry = 5
+enabled = true
+port = 22
+backend = $ssh_backend
+EOF
+if [[ -n "$ssh_log" ]]; then printf 'logpath = %s\n' "$ssh_log" >> "$candidate/jail.local"; fi
+caddy_log_setting=""
+if [[ "$caddy_enabled" == true ]]; then caddy_log_setting="logpath = $CADDY_LOG"; fi
+cat >> "$candidate/jail.local" <<EOF
 
 [caddy-auth]
-enabled  = true
-port     = 443
-filter   = caddy-auth
-logpath  = $CADDY_LOG
+enabled = $caddy_enabled
+port = 443
+backend = polling
+filter = caddy-auth
+$caddy_log_setting
 maxretry = 10
 findtime = 5m
 
 [netbird-installer]
-enabled  = true
-port     = 443
-filter   = netbird-installer
-logpath  = $CADDY_LOG
+enabled = $caddy_enabled
+port = 443
+backend = polling
+filter = netbird-installer
+$caddy_log_setting
 maxretry = 20
 findtime = 1m
-JAIL_EOF
-
-echo "Written ${JAIL_LOCAL}"
-
-# ---------------------------------------------------------------------------
-# Step 3: Write the caddy-auth filter.
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "=== 53-fail2ban: writing ${FILTER_DIR}/caddy-auth.conf ==="
-
-cat > "${FILTER_DIR}/caddy-auth.conf" <<'FILTER_EOF'
+EOF
+cat > "$candidate/filter.d/caddy-auth.conf" <<'EOF'
 # Managed by bootstrap/init.d/53-fail2ban. Do not edit by hand.
-# Matches Caddy JSON access log lines for 401/403 responses to /api/* paths.
-#
-# Log shape (one JSON object per line):
-#   {"level":"warn","ts":...,"request":{"remote_ip":"...","client_ip":"<HOST>","uri":"/api/..."},"status":401}
-#
-# "client_ip" is used instead of "remote_ip" because sase.tlicho.ca is
-# Cloudflare-fronted. Caddy resolves the real attacker IP via trusted_proxies
-# into "client_ip"; "remote_ip" would be a CF edge node address.
-#
-# "uri" and "client_ip" are nested inside "request{}"; "status" is a sibling
-# of "request" at the top level — so <HOST> must appear before "uri" in the
-# line, and "status" is matched separately at the end.
-#
-# Verify against real log lines with:
-#   fail2ban-regex /home/<deploy>/infra/caddy/logs/access.log /etc/fail2ban/filter.d/caddy-auth.conf
+# Preserve the existing client_ip policy; trusted proxy qualification is operator-owned.
 [Definition]
 failregex = .*"client_ip":"<HOST>".*"uri":"/api/[^"]*".*"status":\s*(401|403)
-FILTER_EOF
-
-echo "Written ${FILTER_DIR}/caddy-auth.conf"
-
-# ---------------------------------------------------------------------------
-# Step 4: Write the netbird-installer filter.
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "=== 53-fail2ban: writing ${FILTER_DIR}/netbird-installer.conf ==="
-
-cat > "${FILTER_DIR}/netbird-installer.conf" <<'FILTER_EOF'
+EOF
+cat > "$candidate/filter.d/netbird-installer.conf" <<'EOF'
 # Managed by bootstrap/init.d/53-fail2ban. Do not edit by hand.
-# Matches Caddy JSON access log lines for any /install/* request (rate abuse detection).
-#
-# Log shape (one JSON object per line):
-#   {"level":"info","ts":...,"request":{"remote_ip":"...","client_ip":"<HOST>","uri":"/install/..."},"status":200}
-#
-# "client_ip" is used instead of "remote_ip" because sase.tlicho.ca is
-# Cloudflare-fronted. Caddy resolves the real attacker IP via trusted_proxies
-# into "client_ip"; banning "remote_ip" would ban a CF edge node address.
-#
-# "uri" and "client_ip" are nested inside "request{}" — both appear before
-# "status" in the serialised line, so the pattern anchors on "client_ip" first.
-#
-# Verify against real log lines with:
-#   fail2ban-regex /home/<deploy>/infra/caddy/logs/access.log /etc/fail2ban/filter.d/netbird-installer.conf
 [Definition]
 failregex = .*"client_ip":"<HOST>".*"uri":"/install/[^"]*"
-FILTER_EOF
+EOF
+[[ -r "$candidate/action.d/ufw.conf" ]] || fail "packaged ufw action missing"
+[[ -r "$candidate/filter.d/sshd.conf" ]] || fail "packaged sshd filter missing"
+fail2ban-client -c "$candidate" -t || fail "candidate configuration invalid; managed files unchanged"
+dump="$(fail2ban-client -c "$candidate" -d)" || fail "cannot inspect effective candidate"
+grep -Eq "\['add', 'sshd'," <<< "$dump" || fail "required sshd jail disabled in effective configuration"
 
-echo "Written ${FILTER_DIR}/netbird-installer.conf"
-
-# ---------------------------------------------------------------------------
-# Step 5: Enable and start fail2ban.
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "=== 53-fail2ban: enabling and starting service ==="
+changed=0
+for file in jail.local filter.d/caddy-auth.conf filter.d/netbird-installer.conf; do
+  if ! cmp -s "$candidate/$file" "$config_dir/$file"; then changed=1; fi
+done
+if [[ "$changed" == 1 ]]; then
+  # Mark before writing: failed install/start/reload/assertion must retry on rerun.
+  touch "$pending"
+  for file in jail.local filter.d/caddy-auth.conf filter.d/netbird-installer.conf; do
+    if ! cmp -s "$candidate/$file" "$config_dir/$file"; then
+      install -m 0644 "$candidate/$file" "$config_dir/$file"
+    fi
+  done
+fi
+was_active=0
+systemctl is-active --quiet fail2ban && was_active=1
+needs_reload=0
+if [[ -e "$pending" ]]; then needs_reload=1; fi
+touch "$pending"
 systemctl enable --now fail2ban
-
-# banaction = ufw — an inactive firewall means bans are silently no-ops.
-if command -v ufw >/dev/null 2>&1 && ! ufw status 2>/dev/null | grep -q 'Status: active'; then
-  echo "WARNING: ufw is installed but NOT active — banaction=ufw will not block anything." >&2
-  echo "         52-ufw stages and enables ufw; run it (sudo ./init.sh 52-ufw)." >&2
+if [[ "$was_active" == 1 ]]; then
+  # Reload also covers filter-only changes and a previous failed activation.
+  if [[ "$needs_reload" == 1 ]]; then fail2ban-client reload; fi
 fi
-
-# Reload when jail.local changed on an already-running daemon (e.g. the
-# Caddy log path flipped legacy→central during the migration) — otherwise
-# the jails keep tailing the stale path silently until an unrelated restart.
-if [[ "$f2b_was_active" -eq 1 ]] \
-  && [[ "$(sha256sum "$JAIL_LOCAL" | cut -d' ' -f1)" != "$pre_jail_hash" ]]; then
-  echo "jail.local changed — reloading fail2ban"
-  fail2ban-client reload
+systemctl is-active --quiet fail2ban || fail "fail2ban not active"
+fail2ban-client status sshd || fail "required sshd jail not running"
+if [[ "$caddy_enabled" == true ]]; then
+  fail2ban-client status caddy-auth || fail "caddy-auth jail not running"
+  fail2ban-client status netbird-installer || fail "netbird-installer jail not running"
 fi
-
-# ---------------------------------------------------------------------------
-# Step 6: Post-condition assertions.
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "=== Post-condition assertions ==="
-
-systemctl is-active fail2ban || { echo "ERROR: fail2ban not active" >&2; exit 1; }
-echo "  PASS: fail2ban is active"
-
-fail2ban-client status | grep -q "sshd" || echo "WARNING: sshd jail not yet listed (may need a moment to initialise)"
-
-# ---------------------------------------------------------------------------
-# Step 7: Log-format dependency note.
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "NOTE: caddy-auth and netbird-installer filters assume Caddy JSON log format (Phase 2)."
-echo "Verify filter regex against a real log line before trusting jail status:"
-echo "  fail2ban-regex ${CADDY_LOG} ${FILTER_DIR}/caddy-auth.conf"
-
-echo ""
-echo "53-fail2ban complete."
+rm -f "$pending"
+echo "53-fail2ban complete (operator must qualify actual log matching and ufw bans)."

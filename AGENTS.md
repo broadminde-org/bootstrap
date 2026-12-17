@@ -55,11 +55,16 @@ macOS (Darwin) conventions:
 
 - **No zsh scripts anywhere** — both runners stay bash (the host has bash
   5.3). zsh only matters as an *rc-file target* (`.zshrc`/`.zprofile`).
+- Both runners require Bash 4.3 or newer before associative-array use. On fresh
+  macOS, the operator explicitly invokes `"$(brew --prefix bash)/bin/bash"`.
+  Child dispatch uses the selected interpreter; Homebrew privilege handoff
+  preserves it and its PATH. Agents must not execute that handoff.
 - Root tier on Darwin is intentionally tiny: a directory step runs **only**
   when it carries a `run.macos.sh` variant; every other step is skipped
   (user creation, sudoers, sshd/ufw/fail2ban/crowdsec/kvm/mdns/docker are
-  server-only). Currently only `05-packages/run.macos.sh` exists — Homebrew
-  formulas/casks, with `gh` folded in (no separate `59-gh-cli/run.macos.sh`).
+  server-only). Darwin variants are `05-packages/run.macos.sh` (baseline
+  formulas/casks, with `gh` folded in) and gated `50-docker/run.macos.sh`
+  (Docker CLI, Compose and Colima). No separate `59-gh-cli/run.macos.sh`.
 - The **user tier** has no `run.macos.sh` files: steps dual-path in-step via
   `user/init.d/lib/os.sh` (`BOOTSTRAP_OS`, `sed_i` for BSD/GNU `sed -i`,
   `sha256_verify` with `shasum -a 256` fallback, `run_with_timeout` with
@@ -97,12 +102,17 @@ capabilities:
   `bootstrap.conf.yml`. Both runners resolve the file the same way and export
   it as `BOOTSTRAP_CONFIG_FILE`, so step subshells that re-source `conf.sh`
   evaluate the identical capability set.
+- Malformed/unreadable config is a failure before execution, not a capability
+  skip. `.requires` returns enabled (0), disabled (1), or admission error (2);
+  both runners collect admission errors and exit nonzero. The supported YAML
+  subset uses two-space entries and plain/single/double-quoted scalars; duplicate
+  sections/keys and ambiguous scalar forms are rejected.
 
 Current capability map (verify against `*/.requires` files before editing):
 
 | Capability | Gated steps |
 |---|---|
-| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `user/init.d/60-caddy` |
+| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `user/init.d/50-docker-plugins`, `user/init.d/60-caddy` |
 | `caddy` | `user/init.d/60-caddy` (with `docker`) |
 | `kvm` | `init.d/57-kvm` |
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |

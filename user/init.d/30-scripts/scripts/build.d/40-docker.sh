@@ -15,7 +15,7 @@ STEP_NAME="40-docker"
 STEP_LABEL="Docker image build"
 
 step_event "step_start" "$STEP_NAME" "$STEP_LABEL"
-start_ms=$(date +%s%3N)
+start_ms=$(build_time_ms)
 
 app="${BUILD_HOOK_APP}"
 app_dir="${BUILD_HOOK_PROJECT_DIR}"
@@ -101,7 +101,7 @@ if [[ $_docker_rc -eq 0 ]]; then
       fail "[${app}] Push failed (registry ${registry} unreachable?)"
       append_log ""
       append_log "**Docker Push: FAILED**"
-      elapsed=$(( $(date +%s%3N) - start_ms ))
+      elapsed=$(( $(build_time_ms) - start_ms ))
       step_event "step_fail" "$STEP_NAME" "$STEP_LABEL" "$elapsed" "docker push failed"
       exit 1
     fi
@@ -116,7 +116,7 @@ if [[ $_docker_rc -eq 0 ]]; then
   # Run post-docker hook
   run_build_hook "post-docker"
 
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( $(build_time_ms) - start_ms ))
   step_event "step_ok" "$STEP_NAME" "$STEP_LABEL" "$elapsed"
   exit 0
 else
@@ -125,7 +125,7 @@ else
   append_log "**Docker Image: FAILED** — Docker build failed"
   fail "[${app}] Docker build failed"
 
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( $(build_time_ms) - start_ms ))
   step_event "step_fail" "$STEP_NAME" "$STEP_LABEL" "$elapsed" "docker build failed"
   exit 1
 fi

@@ -18,7 +18,9 @@ set -euo pipefail
 # is applied as the invoking user (SUDO_USER), who must be an admin.
 
 # Locate brew (Apple Silicon: /opt/homebrew, Intel: /usr/local).
-if [[ -x /opt/homebrew/bin/brew ]]; then
+if command -v brew >/dev/null 2>&1; then
+  BREW="$(command -v brew)"
+elif [[ -x /opt/homebrew/bin/brew ]]; then
   BREW=/opt/homebrew/bin/brew
 elif [[ -x /usr/local/bin/brew ]]; then
   BREW=/usr/local/bin/brew
@@ -32,7 +34,7 @@ if [[ $EUID -eq 0 ]]; then
   if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
     exec sudo -u "$SUDO_USER" \
       env "HOME=$(dscl . -read "/Users/$SUDO_USER" NFSHomeDirectory | awk '{print $2}')" \
-      "$0"
+      "PATH=$(dirname "$BASH"):$PATH" "$BASH" "$0"
   fi
   echo "ERROR: brew cannot run as root and no non-root SUDO_USER is set." >&2
   exit 1

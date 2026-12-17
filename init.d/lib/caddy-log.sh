@@ -13,18 +13,20 @@
 #      mtime: the live edge is the file being written. Existence alone
 #      cannot distinguish "central ran once" from "central is the edge".
 #   3. central path as the default for new hosts (neither exists yet)
-#   4. legacy path when there is no deploy-user context at all
+# A validated deploy-user context is required, including on root-only runs.
 #
 # LEGACY_CADDY_LOG may be overridden in the environment (used by tests).
 
 LEGACY_CADDY_LOG="${LEGACY_CADDY_LOG:-/home/stack/netbird-docker/logs/caddy/access.log}"
 
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/user.sh"
+
 resolve_caddy_log() {
   local __out="$1"
   local central=""
-  if [[ -n "${SUDO_USER:-}" ]]; then
-    central="$(getent passwd "$SUDO_USER" | cut -d: -f6)/infra/caddy/logs/access.log"
-  fi
+  require_deploy_user
+  central="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)/infra/caddy/logs/access.log"
 
   local resolved
   if [[ -n "${CADDY_LOG_PATH:-}" ]]; then

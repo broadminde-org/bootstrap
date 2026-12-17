@@ -31,6 +31,7 @@
 #                                    multiple times (idempotent after first load)
 #   cap_enabled <name>               returns 0 if capability is enabled
 #   step_requires_caps <step_dir>    returns 0 if all .requires caps pass
+#                                    1 if disabled, 2 for admission errors
 #   get_pinned_version <tool> [def]  returns pinned version string or default
 #   get_skills_conf <key> [def]      returns skills section value or default
 #   get_caddy_conf <key> [def]       returns caddy section value or default
@@ -53,6 +54,10 @@
 # their own function definitions and array state. Exporting the guard would
 # cause the guard to fire in child processes, leaving conf.sh's functions
 # undefined in those shells.
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+  printf 'Error: bootstrap requires Bash 4.3 or newer; invoke Homebrew Bash on macOS.\n' >&2
+  return 2
+fi
 [ -n "${_BOOTSTRAP_CONF_SH_LOADED:-}" ] && return 0
 _BOOTSTRAP_CONF_SH_LOADED=1
 
@@ -83,9 +88,9 @@ resolve_conf_file() {
   hostname_conf="$_CONF_ROOT/$(hostname).conf.yml"
   default_conf="$_CONF_ROOT/bootstrap.conf.yml"
 
-  if [[ -f "$hostname_conf" ]]; then
+  if [[ -e "$hostname_conf" || -L "$hostname_conf" ]]; then
     printf '%s\n' "$hostname_conf"
-  elif [[ -f "$default_conf" ]]; then
+  elif [[ -e "$default_conf" || -L "$default_conf" ]]; then
     printf '%s\n' "$default_conf"
   else
     return 1
@@ -95,22 +100,49 @@ resolve_conf_file() {
 # _parse_section <file> <section>
 #
 # Prints "key=value" pairs from the named YAML section using section-aware awk.
-# Strips leading whitespace, inline comments, and surrounding double-quotes from
-# values. Exits the section when a new top-level key (unindented) is encountered.
+# Supports two-space entries, plain/single/double-quoted scalars and comments.
+# Rejects duplicate sections/keys and unsupported scalar forms rather than
+# guessing at YAML semantics. Returns nonzero on malformed input or read errors.
 _parse_section() {
   local file="$1" section="$2"
   awk -v section="$section" '
-    $0 ~ "^" section ":"            { in_section=1; next }
-    in_section && /^[a-z_]/         { in_section=0 }
-    in_section && /^[[:space:]]+[a-z_]+:/ {
+    function fail() { bad=1; exit 2 }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*(#.*)?$/ { next }
+    /^[^[:space:]]/ {
+      if ($0 !~ /^[a-z_][a-z_0-9]*:[[:space:]]*(#.*)?$/) fail()
+      current_section=$0
+      sub(/:.*/, "", current_section)
+      if (seen_section[current_section]++) fail()
+      in_section=(current_section == section)
+      next
+    }
+    {
+      if (current_section == "") fail()
+      if ($0 !~ /^  [a-z_][a-z_0-9]*:[[:space:]]*/) fail()
       sub(/^[[:space:]]+/, "")
       key = substr($0, 1, index($0, ":") - 1)
+      if (seen[current_section SUBSEP key]++) fail()
       val = substr($0, index($0, ":") + 1)
       sub(/^[[:space:]]+/, "", val)
-      sub(/[[:space:]]*#.*$/, "", val)
-      gsub(/"/, "", val)
-      if (key != "" && val != "") print key "=" val
+      if (val ~ /^"/) {
+        if (val !~ /^"[^"\\]*"[[:space:]]*(#.*)?$/) fail()
+        sub(/^"/, "", val)
+        sub(/"[[:space:]]*(#.*)?$/, "", val)
+      } else if (val ~ /^\047/) {
+        if (val !~ /^\047[^\047]*\047[[:space:]]*(#.*)?$/) fail()
+        sub(/^\047/, "", val)
+        sub(/\047[[:space:]]*(#.*)?$/, "", val)
+      } else {
+        sub(/[[:space:]]+#.*$/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        if (val == "" || val ~ /[\[\]{}"\047\\]/ || val ~ /:[[:space:]]/ ||
+            val ~ /:$/ || val ~ /^[#!&*|>@`]/) fail()
+      }
+      if ((current_section == "capabilities" || current_section == "github") && val != "true" && val != "false") fail()
+      if (in_section) print key "=" val
     }
+    END { if (bad) exit 2 }
   ' "$file"
 }
 
@@ -129,34 +161,47 @@ load_conf() {
 
   local config_file="${1:-$_DEFAULT_CONF}"
 
-  if [[ -z "$config_file" || ! -f "$config_file" ]]; then
+  if [[ -z "$config_file" || ( ! -e "$config_file" && ! -L "$config_file" ) ]]; then
     echo "Warning: config file not found ($config_file) — all capabilities disabled, versions default to 'latest'." >&2
     return 0
   fi
+  if [[ ! -f "$config_file" || ! -r "$config_file" ]]; then
+    printf 'Error: configuration is not a readable regular file: %s\n' "$config_file" >&2
+    return 2
+  fi
 
   echo "Using bootstrap config: $config_file" >&2
-  _CONF_LOADED=1
-
-  local key val
+  local key val capabilities versions skills caddy github
+  if capabilities="$(_parse_section "$config_file" capabilities)" &&
+    versions="$(_parse_section "$config_file" versions)" &&
+    skills="$(_parse_section "$config_file" skills)" &&
+    caddy="$(_parse_section "$config_file" caddy)" &&
+    github="$(_parse_section "$config_file" github)"; then
+    :
+  else
+      printf 'Error: malformed bootstrap configuration: %s\n' "$config_file" >&2
+      return 2
+  fi
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _CAP_ENABLED["$key"]="$val"
-  done < <(_parse_section "$config_file" "capabilities")
+  done <<< "$capabilities"
 
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _TOOL_VERSION["$key"]="$val"
-  done < <(_parse_section "$config_file" "versions")
+  done <<< "$versions"
 
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _SKILLS_CONF["$key"]="$val"
-  done < <(_parse_section "$config_file" "skills")
+  done <<< "$skills"
 
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _CADDY_CONF["$key"]="$val"
-  done < <(_parse_section "$config_file" "caddy")
+  done <<< "$caddy"
 
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _GITHUB_CONF["$key"]="$val"
-  done < <(_parse_section "$config_file" "github")
+  done <<< "$github"
+  _CONF_LOADED=1
 }
 
 # cap_enabled <name>
@@ -183,23 +228,34 @@ cap_enabled() {
 # Reads <step_dir>/.requires (if present) and returns 0 when every listed
 # capability is enabled. Returns 1 (skip the step) when any required
 # capability is disabled. Blank lines and # comments are ignored.
+# Returns 2 for unreadable or malformed requirements, even after a disabled cap.
 step_requires_caps() {
   local step_dir="$1"
   local requires_file="$step_dir/.requires"
 
-  if [[ ! -f "$requires_file" ]]; then
+  if [[ ! -e "$requires_file" && ! -L "$requires_file" ]]; then
     return 0
   fi
+  if [[ ! -f "$requires_file" || ! -r "$requires_file" ]]; then
+    printf 'Error: unreadable requirements: %s\n' "$requires_file" >&2
+    return 2
+  fi
 
-  local cap
-  while IFS= read -r cap; do
+  local cap disabled=0
+  while IFS= read -r cap || [[ -n "$cap" ]]; do
+    cap="${cap%%#*}"
+    cap="${cap#"${cap%%[![:space:]]*}"}"
+    cap="${cap%"${cap##*[![:space:]]}"}"
     [[ -z "$cap" || "$cap" =~ ^[[:space:]]*# ]] && continue
-    cap="${cap## }"; cap="${cap%% }"
+    if [[ ! "$cap" =~ ^[a-z_][a-z_0-9]*$ ]]; then
+      printf 'Error: malformed requirements: %s\n' "$requires_file" >&2
+      return 2
+    fi
     if ! cap_enabled "$cap"; then
-      return 1
+      disabled=1
     fi
   done < "$requires_file"
-  return 0
+  return "$disabled"
 }
 
 # get_pinned_version <tool> [default]
@@ -214,7 +270,7 @@ get_pinned_version() {
   local default="${2:-latest}"
 
   if [[ "$_CONF_LOADED" == "0" ]]; then
-    load_conf
+    load_conf || return $?
   fi
 
   if [[ -v _TOOL_VERSION[$tool] && -n "${_TOOL_VERSION[$tool]}" ]]; then
@@ -229,7 +285,7 @@ get_skills_conf() {
   local default="${2:-}"
 
   if [[ "$_CONF_LOADED" == "0" ]]; then
-    load_conf
+    load_conf || return $?
   fi
 
   if [[ -v _SKILLS_CONF[$key] && -n "${_SKILLS_CONF[$key]}" ]]; then
@@ -244,7 +300,7 @@ get_caddy_conf() {
   local default="${2:-}"
 
   if [[ "$_CONF_LOADED" == "0" ]]; then
-    load_conf
+    load_conf || return $?
   fi
 
   if [[ -v _CADDY_CONF[$key] && -n "${_CADDY_CONF[$key]}" ]]; then
@@ -264,7 +320,7 @@ get_github_conf() {
   local default="${2:-}"
 
   if [[ "$_CONF_LOADED" == "0" ]]; then
-    load_conf
+    load_conf || return $?
   fi
 
   if [[ -v _GITHUB_CONF[$key] && -n "${_GITHUB_CONF[$key]}" ]]; then

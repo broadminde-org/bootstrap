@@ -218,8 +218,10 @@ caddy-route register myapp ./myapp.caddy
 
 ### Upgrade Caddy version
 
-Edit `~/infra/caddy/Dockerfile` and bump `CADDY_VERSION` (and plugin pins),
-then re-run the user-tier step:
+The tracked `user/init.d/60-caddy/stack/Dockerfile` owns `CADDY_VERSION`
+and plugin pins. Changes made only to `~/infra/caddy/Dockerfile` are replaced
+by provisioning. Update the tracked template through the repository's approved
+image-change workflow, then run the user-tier step from the updated checkout:
 
 ```bash
 ./user/init.sh 60-caddy

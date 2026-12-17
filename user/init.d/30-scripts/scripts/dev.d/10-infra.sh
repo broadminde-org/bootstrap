@@ -21,6 +21,7 @@ case "${1:-up}" in
       exit 0
     fi
 
+    compose_preflight
     log "Starting infra services: ${infra_svcs[*]}..."
     # No --remove-orphans: with an explicit service list it would reap
     # containers outside the list (e.g. app containers started by stack).
@@ -32,8 +33,8 @@ case "${1:-up}" in
       all_healthy=true
       for svc in "${infra_svcs[@]}"; do
         svc_json=$(compose_cmd ps "$svc" --format json 2>/dev/null || true)
-        if echo "$svc_json" | grep -q '"Health":"[a-z]' \
-            && ! echo "$svc_json" | grep -q '"Health":"healthy"'; then
+        if grep -q '"Health":"[a-z]' <<< "$svc_json" \
+            && ! grep -q '"Health":"healthy"' <<< "$svc_json"; then
           all_healthy=false
         fi
       done
@@ -58,6 +59,7 @@ case "${1:-up}" in
       log_skip "DEV_INFRA_SERVICES not set — no infra services to start"
       exit 0
     fi
+    compose_preflight
     log "Starting existing infra services: ${infra_svcs[*]}..."
     compose_cmd start "${infra_svcs[@]}"
     ;;
@@ -74,6 +76,7 @@ case "${1:-up}" in
       exit 0
     fi
 
+    compose_preflight
     log "Stopping infra services: ${infra_svcs[*]}..."
     # Preserve containers, networks, and volumes for a fast `dev start`.
     compose_cmd stop "${infra_svcs[@]}"
@@ -90,8 +93,9 @@ case "${1:-up}" in
       log_skip "DEV_INFRA_SERVICES not set — no infra services to remove"
       exit 0
     fi
-    log "Removing Compose environment..."
-    compose_cmd down --remove-orphans
-    ok "Compose environment removed"
+    compose_preflight
+    log "Removing opted-in infra containers: ${infra_svcs[*]}..."
+    compose_cmd rm --stop --force "${infra_svcs[@]}"
+    ok "Opted-in infra containers removed; networks and volumes preserved"
     ;;
 esac

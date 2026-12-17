@@ -25,6 +25,9 @@ warn() { echo -e "${YELLOW}  ⚠${NC} $*"; }
 fail() { echo -e "${RED}  ✗${NC} $*" >&2; }
 sep()  { echo ""; echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; }
 
+# Whole-second resolution is sufficient for reporting and portable on BSD date.
+build_time_ms() { printf '%s000\n' "$(date +%s)"; }
+
 # Emit a structured event to STEP_EVENTS_LOG (JSONL), if set.
 step_event() {
   local event="$1" step="$2" label="$3" ms="${4:-}" err="${5:-}"

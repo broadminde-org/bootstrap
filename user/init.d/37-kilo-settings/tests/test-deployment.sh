@@ -9,6 +9,7 @@ set -euo pipefail
 STEP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO="$(cd "$STEP/../../.." && pwd)"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/kilo-deployment.XXXXXX")"
+scratch="$(cd "$scratch" && pwd -P)"
 trap 'rm -rf "$scratch"' EXIT
 test_python="$(command -v python3)"
 work="$scratch/repo"

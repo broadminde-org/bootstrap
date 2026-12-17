@@ -15,7 +15,7 @@ STEP_NAME="30-binary"
 STEP_LABEL="Go binary build"
 
 step_event "step_start" "$STEP_NAME" "$STEP_LABEL"
-start_ms=$(date +%s%3N)
+start_ms=$(build_time_ms)
 
 app="${BUILD_HOOK_APP}"
 app_dir="${BUILD_HOOK_PROJECT_DIR}"
@@ -89,7 +89,7 @@ if [[ $_build_rc -eq 0 ]]; then
   # Run post-binary hook
   run_build_hook "post-binary"
 
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( $(build_time_ms) - start_ms ))
   step_event "step_ok" "$STEP_NAME" "$STEP_LABEL" "$elapsed"
   exit 0
 else
@@ -126,7 +126,7 @@ else
     fi
   fi
 
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( $(build_time_ms) - start_ms ))
   step_event "step_fail" "$STEP_NAME" "$STEP_LABEL" "$elapsed" "go build failed"
   exit 1
 fi

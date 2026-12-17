@@ -17,7 +17,8 @@
 # 10-create-deploy-user itself, which CREATES the account.
 
 require_deploy_user() {
-  DEPLOY_USER="${BOOTSTRAP_USER:-${SUDO_USER:-}}"
+  DEPLOY_USER="${BOOTSTRAP_USER:-$(env_file_value BOOTSTRAP_USER || true)}"
+  DEPLOY_USER="${DEPLOY_USER:-${SUDO_USER:-}}"
 
   if [[ -z "$DEPLOY_USER" ]]; then
     echo "ERROR: cannot resolve the deploy user." >&2

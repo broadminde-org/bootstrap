@@ -3,6 +3,7 @@
 # Sourced — do not exec. No `set -e` here (callers control that).
 
 # Derive SCRIPT_ROOT and EE_ROOT from sibling env.sh
+# shellcheck source=env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
 # Colors (no-op if not a tty)
@@ -51,6 +52,33 @@ sudo_run() {
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1
+}
+
+# Match the executable (or Node script), not unrelated command arguments.
+lsp_processes() {
+  ps -u "$(id -u)" -o pid=,rss=,command= | awk '
+    {
+      executable=$3
+      sub(/^.*\//, "", executable)
+      operand=4
+      if (executable ~ /^node(js)?$/) {
+        while (operand <= NF && $operand ~ /^-/) {
+          option=$operand
+          if (option ~ /^-[ep]/ || option ~ /^--(eval|print)(=|$)/) { operand=NF+1; break }
+          operand++
+          if (option == "--") break
+          if (option ~ /^(-r|--require|--import|--loader|--experimental-loader|-C|--conditions)$/) operand++
+        }
+      }
+      script=$operand
+      sub(/^.*\//, "", script)
+      if (executable == "gopls" || executable == "typescript-language-server" ||
+          executable == "svelte-language-server" || executable ~ /^pyright(-langserver)?$/ ||
+          (executable ~ /^node(js)?$/ && (script == "tsserver.js" ||
+           script == "typescript-language-server" || script == "svelte-language-server" ||
+           script ~ /^pyright(-langserver)?$/ || script ~ /^(json|css|html)ServerMain\.js$/))) print
+    }
+  '
 }
 
 # EE_ROOT detection: env override, else the $HOME fallback from

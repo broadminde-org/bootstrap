@@ -46,7 +46,12 @@ sudo -u "$TARGET_USER" mkdir -p "${TARGET_HOME}/.cache"
 tmpdir="$(mktemp -d "${TARGET_HOME}/.cache/lazydocker-install.XXXXXX")"
 trap 'rm -rf "$tmpdir"' EXIT
 
-TARBALL="lazydocker_${LAZYDOCKER_VERSION#v}_Linux_x86_64.tar.gz"
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=x86_64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) echo "ERROR: unsupported lazydocker architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+TARBALL="lazydocker_${LAZYDOCKER_VERSION#v}_Linux_${ARCH}.tar.gz"
 BASE_URL="https://github.com/jesseduffield/lazydocker/releases/download/${LAZYDOCKER_VERSION}"
 TARBALL_URL="${BASE_URL}/${TARBALL}"
 CHECKSUMS_URL="${BASE_URL}/checksums.txt"
@@ -76,5 +81,9 @@ tar -C "$tmpdir" -xzf "${tmpdir}/${TARBALL}" lazydocker
 install -m 0755 "${tmpdir}/lazydocker" "$INSTALL_BIN"
 chown "$TARGET_USER":"$(id -gn "$TARGET_USER")" "$INSTALL_BIN"
 
+current_version="$(sudo -u "$TARGET_USER" "$INSTALL_BIN" --version | awk '{print $3}')"
+if [[ "${current_version#v}" != "${LAZYDOCKER_VERSION#v}" ]]; then
+  echo "ERROR: installed lazydocker version does not match ${LAZYDOCKER_VERSION}" >&2
+  exit 1
+fi
 echo "lazydocker ${LAZYDOCKER_VERSION} installed at ${INSTALL_BIN}"
-sudo -u "$TARGET_USER" "$INSTALL_BIN" --version || true

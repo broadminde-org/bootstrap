@@ -6,11 +6,16 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 case "${1:-up}" in
   up)
+    if has_custom_backend; then
+      log_skip "DEV_BACKEND_CMD set - skipping air"
+      exit 0
+    fi
     if ! has_air; then
       log_skip "No .air.toml found"
       exit 0
     fi
 
+    command -v air >/dev/null 2>&1 || { fail "air not found; install user step 25-go or set DEV_BACKEND_CMD"; exit 1; }
     kill_pid "${DEV_DIR}/backend.pid" "old backend"
     rotate_log "${DEV_DIR}/backend.log"
 
@@ -21,11 +26,7 @@ case "${1:-up}" in
     fi
 
     log "Starting Go backend (air)..."
-    (
-      cd "$backend_dir"
-      setsid air >> "${DEV_DIR}/backend.log" 2>&1 </dev/null &
-      record_pid "${DEV_DIR}/backend.pid" $!
-    )
+    launch_backend "$backend_dir" "${DEV_DIR}/backend.pid" "${DEV_DIR}/backend.log" air
     go_pid=$(cat "${DEV_DIR}/backend.pid" 2>/dev/null || echo "")
 
     # Auto-port (LISTEN_ADDR unset or *:0): wait for the Go binary to write

@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+  printf 'Error: bootstrap requires Bash 4.3 or newer; invoke Homebrew Bash on macOS.\n' >&2
+  exit 2
+fi
+PATH="$(dirname "$BASH"):$PATH"
+export PATH
+
 # init.sh — user-side bootstrap runner
 #
 # Second-tier bootstrap: runs AFTER the root `bootstrap/init.sh` has
@@ -187,7 +194,15 @@ for num in "${sorted_nums[@]}"; do
   kind="${steps_kind[$num]}"
   name="$(basename "$path")"
 
-  if ! step_requires_caps "$path"; then
+  if step_requires_caps "$path"; then
+    :
+  else
+    admission_status=$?
+    if [[ "$admission_status" -ne 1 ]]; then
+      echo "--> $name  (FAILED — capability admission error)" >&2
+      (( failed++ )) || true
+      continue
+    fi
     echo "--> $name  (skipped — capability not enabled)"
     echo ""
     continue
@@ -196,7 +211,7 @@ for num in "${sorted_nums[@]}"; do
   echo "==> Running $name"
   if [[ "$kind" == "dir" ]]; then
     chmod +x "$path/run.sh"
-    if (cd "$path" && ./run.sh); then
+    if (cd "$path" && "$BASH" ./run.sh); then
       echo "    done."
     else
       echo "    FAILED (exit $?)." >&2
@@ -204,7 +219,7 @@ for num in "${sorted_nums[@]}"; do
     fi
   else
     chmod +x "$path"
-    if "$path"; then
+    if "$BASH" "$path"; then
       echo "    done."
     else
       echo "    FAILED (exit $?)." >&2

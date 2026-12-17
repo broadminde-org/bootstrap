@@ -22,11 +22,11 @@ while IFS= read -r project; do
 
   if require_cmd pm2; then
     # Flush THIS project's daemon logs via its isolated PM2_HOME.
-    user_run env PM2_HOME="$project/.dev/pm2" pm2 flush
+    user_run env PM2_HOME="$project/.dev/pm2" pm2 flush || exit 1
   else
     log_info "pm2 not found; truncating log files manually"
     while IFS= read -r -d '' logfile; do
-      run_cmd truncate -s 0 "$logfile"
+      run_cmd bash -c ': > "$1"' _ "$logfile" || exit 1
     done < <(find "$PM2_LOG_DIR" -maxdepth 1 -type f -name '*.log' -print0 2>/dev/null)
   fi
 

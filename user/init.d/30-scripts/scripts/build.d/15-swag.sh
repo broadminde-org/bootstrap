@@ -2,7 +2,7 @@
 # 15-swag.sh — Run swag init to generate swagger.json for projects with a Go backend
 #
 # Generalized from the ee monorepo's infra/mcp/build.d/15-swag/run.sh
-# (renames only; tolerate-failure semantics kept). Installed by
+# Fail generation errors rather than reporting a successful stale spec. Installed by
 # user/init.d/30-scripts into $HOME/scripts/build.d/15-swag.sh.
 set -euo pipefail
 # shellcheck disable=SC1091
@@ -12,7 +12,7 @@ STEP_NAME="15-swag"
 STEP_LABEL="Swag (OpenAPI spec generation)"
 
 step_event "step_start" "$STEP_NAME" "$STEP_LABEL"
-start_ms=$(date +%s%3N)
+start_ms=$(build_time_ms)
 
 backend_dir="${BUILD_HOOK_PROJECT_DIR}/backend"
 if [[ ! -f "${backend_dir}/main.go" ]]; then
@@ -53,13 +53,14 @@ if [[ $_swag_rc -eq 0 ]]; then
   ok "[${BUILD_HOOK_APP}] OpenAPI spec generated → docs/swagger/swagger.json"
   append_log ""
   append_log "**${STEP_LABEL}: SUCCESS**"
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( $(build_time_ms) - start_ms ))
   step_event "step_ok" "$STEP_NAME" "$STEP_LABEL" "$elapsed"
 else
   append_log '```'
   warn "[${BUILD_HOOK_APP}] swag init failed (spec may be stale)"
   append_log ""
-  append_log "**${STEP_LABEL}: FAILED** (non-fatal, continuing)"
-  elapsed=$(( $(date +%s%3N) - start_ms ))
-  step_event "step_ok" "$STEP_NAME" "$STEP_LABEL" "$elapsed" "swag init failed"
+  append_log "**${STEP_LABEL}: FAILED**"
+  elapsed=$(( $(build_time_ms) - start_ms ))
+  step_event "step_fail" "$STEP_NAME" "$STEP_LABEL" "$elapsed" "swag init failed"
+  exit 1
 fi

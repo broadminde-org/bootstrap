@@ -1,6 +1,7 @@
 # bootstrap
 
-Host provisioning for fresh cloud VPSes.
+Host provisioning for Debian/Ubuntu cloud VPSes and opt-in Colima-backed macOS
+development hosts.
 
 This repo is split into **two tiers** that run in sequence:
 
@@ -12,8 +13,8 @@ This repo is split into **two tiers** that run in sequence:
 The **root tier** turns a stock Debian/Ubuntu box into a deploy-ready
 host: apt is updated, a baseline sysadmin toolset is installed, a
 non-root deploy user is created with `sudo` membership, common dev/
-ops packages are added, passwordless sudo is configured for
-`systemctl` and `docker`, SSH is hardened, ufw is staged, fail2ban is
+ops packages are added, passwordless sudo is configured from the managed
+command list, SSH is hardened, ufw is staged, fail2ban is
 installed, and — depending on the capability flags set in
 `bootstrap.conf.yml` — Docker CE, KVM, and CrowdSec are installed.
 
@@ -66,7 +67,8 @@ registration; see [Wildcard zones](docs/central-caddy.md#wildcard-zones).
 Fresh hosts provision in two phases. Step 10 — which creates the deploy
 user — runs as **root** on the fresh VPS; everything after it runs as
 the **deploy user** via `sudo` (the remaining root-tier steps resolve
-the deploy user from `SUDO_USER`).
+the deploy user through the shared account resolver). Root-tier commands below
+are manual operator actions, never commands for an LLM to execute.
 
 ```bash
 # ---- Phase 1: as root on the freshly provisioned VPS ----
@@ -118,6 +120,74 @@ sudo ./init.sh --from 30
 
 `./init.sh --help` lists the `--from <NN>` and `<NN>` selectors.
 Both runners accept the same selectors.
+
+### macOS prerequisites
+
+macOS provisioning uses Homebrew and requires Bash 4.3 or newer, not Apple's
+bundled Bash 3.2. Install Xcode Command Line Tools and Homebrew as the non-root
+operator before bootstrap. Install Homebrew Bash explicitly:
+
+```bash
+# Non-root operator, after installing Homebrew and Command Line Tools.
+brew install bash
+BOOTSTRAP_BASH="$(brew --prefix bash)/bin/bash"
+export PATH="$(dirname "$BOOTSTRAP_BASH"):$PATH"
+"$BOOTSTRAP_BASH" --version
+# Human operator only: root dispatch skips all Linux-only steps on Darwin.
+sudo "$BOOTSTRAP_BASH" ./init.sh 05-packages
+# User-tier provisioning runs without sudo.
+"$BOOTSTRAP_BASH" ./user/init.sh
+```
+
+The runners use the selected interpreter for children and put its directory in
+`PATH`; Homebrew steps retain it across their root-to-user handoff. Do not rely
+on invoking only the parent with a newer Bash while children use the old one.
+No coreutils `gnubin` PATH workaround is required. Keep `caddy`, `kvm`, `public`
+and `woodpecker` disabled on a development laptop unless separately intended.
+
+Set `docker: true` explicitly in the local host config to opt into Docker CLI,
+Compose and Colima; keep `caddy: false`. The gated root step owns dependencies,
+and user step 50 owns safe Docker plugin discovery in HOME. Existing JSON keys
+and plugin directories are preserved; invalid or redirected destinations fail
+without replacement. Neither step starts Colima or switches the Docker context.
+
+```bash
+# Human root operator only, from the bootstrap checkout.
+sudo "$BOOTSTRAP_BASH" ./init.sh 50-docker
+# Non-root user; writes Docker plugin discovery, not runtime state.
+"$BOOTSTRAP_BASH" ./user/init.sh 50-docker-plugins
+# Explicit non-root operator lifecycle, only when intended.
+colima start
+docker context ls
+docker context use colima
+docker compose version
+docker info
+```
+
+Use the intended named Colima profile/context if it is not the default `colima`.
+The helpers distinguish missing CLI/plugin from an unreachable daemon/context;
+they never start a runtime or switch context on your behalf. Container lifecycle
+commands above and below are manual opt-in operations, not automatic acceptance
+evidence for this branch.
+
+### Development helpers
+
+After approved `./user/init.sh 30-scripts` synchronization, `dev`, `build` and
+`stack` are available through `$HOME/.local/bin`. Synchronization updates all
+managed helpers and the Air skill, not just one script; destination-only extras
+are retained. Source changes are not installed changes until this step runs.
+
+Backend selection is `DEV_BACKEND_CMD`, then Air, then uv. `dev stop` preserves
+infrastructure containers and `dev start` resumes them. `dev down` removes only
+containers named in `DEV_INFRA_SERVICES`, preserving networks and volumes; an
+empty opt-in removes nothing. It does not tear down the whole Compose project.
+Unverified or stale process groups and port-only listeners are diagnosed rather
+than killed. Failed or unverifiable teardown retains receipts and exits nonzero;
+an exited/unverified leader may need manual cleanup. Backends use an owned Bash
+supervisor so TERM-resistant descendants can be safely escalated while preserving
+the group leader's identity. Normal shutdown waits through the five-second grace.
+`build` preserves command failures and reports portable numeric timing; `stack`
+keeps project paths and service arguments separately quoted.
 
 ---
 
@@ -224,10 +294,18 @@ Each step in `init.d/` may declare required capabilities via a `.requires` file;
 steps without one always run. A step is skipped when **any** of its required
 capabilities is disabled.
 
+Malformed or unreadable configuration and requirements are errors, not disabled
+capabilities. Both runners collect step admission failures and exit nonzero;
+malformed host config fails before any step runs. The supported YAML subset uses
+top-level section names, two-space key indentation, plain or single/double-quoted
+scalars, and comments. Duplicate sections/keys and unsupported scalar forms are
+rejected. Missing configuration still disables optional capabilities and defaults
+tool versions to `latest`; unlisted capabilities remain disabled.
+
 | Capability | Steps gated | Default |
 |---|---|---|
 | `caddy` | user-tier 60-caddy | `true` |
-| `docker` | 50-docker, 55-lazydocker | `true` |
+| `docker` | 50-docker, 55-lazydocker, user-tier 50-docker-plugins + 60-caddy | `true` |
 | `kvm` | 57-kvm | `false` |
 | `dev` | 06-playwright-deps, user-tier 98-npm-shared + 99-go-shared | `false` |
 | `public` | 54-crowdsec | `false` |
@@ -391,6 +469,7 @@ bootstrap/
 │   │   ├── 37-kilo-settings/         # deploys Kilo context, permissions, and global LLM safety rules
 │   │   ├── 38-woodpecker-cli/        # installs pinned Woodpecker CLI into ~/.local/bin/
 │   │   ├── 40-npx-skills/            # installs agent skills via npx skills CLI
+│   │   ├── 50-docker-plugins/        # gated Darwin Docker CLI plugin discovery, no runtime startup
 │   │   ├── 60-caddy/                 # central Caddy reverse proxy (one per host)
 │   │   ├── 97-gh-auth-instructions/  # points operators to the interactive ~/scripts/github-access helper
 │   │   ├── 98-npm-shared/            # configures GitHub Packages npm auth
@@ -414,7 +493,8 @@ bootstrap/
   `20-groups`, `30-passwordless-sudo`, `40-profile`, `51-ssh-hardening`,
   `55-lazydocker`, `56-ssh-client`, and `57-kvm` resolve the deploy user
   via `init.d/lib/user.sh` (`require_deploy_user`): `BOOTSTRAP_USER`
-  first, then `SUDO_USER`; empty, `root`, an invalid account name, or a
+  from the environment, then parsed repo `.env`, then `SUDO_USER`; empty,
+  `root`, an invalid account name, or a
   nonexistent user is a hard error. The remaining steps work as plain
   root.
 - **User tier** (`./user/init.sh`) — refuses to run as

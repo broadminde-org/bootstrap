@@ -1,133 +1,117 @@
-# Plan: macOS compatibility for bootstrap
+# Execution Plan: Bootstrap macOS Completion
 
-Date: 2026-09-26
-Status: approved design, not yet implemented
+**Disposition:** blocked. The authorized source/offline slice is implemented and verified; required operator decisions, cleanup authority and disposable live qualification remain absent. User explicitly authorized implementation on 2026-12-13, not those separate gates.
+**Updated:** 2026-12-15.
+**Executor:** GPT-6.1 Sol in Kilo, using the selected model/provider and reasoning setting unchanged. Use internal Task subagents, not new Agent Manager sessions/worktrees. Do not invent API settings or switch models.
+**Objective:** Make the current `macos` branch reproducibly provision a Colima-backed development host whose deployed `dev` and `build` entry points work on macOS, preserve Linux behavior and user configuration, and resolve the confirmed cross-platform safety defects from the December 13 audit.
 
-## Goal
+## Contract And Current State
 
-Make the bootstrap repo usable on an Apple Silicon MacBook (macOS, bash 5.3
-present, default shell zsh) without disturbing the working Debian/Ubuntu VPS
-path.
+- Read repository `AGENTS.md`, applicable global rules, and nearer instructions before execution. Load relevant skills: `init-d` for step/runner changes, `package-version-lookup` for versions/CLI syntax, `debug-with-logs` for failures, `go`/`python` when editing those languages, and `image-build` before Dockerfile/image work. Unavailable skills are evidence gaps, not permission to bypass restrictions.
+- This replaces the September 26 macOS design and is the sole queue for this workstream. The old decision that Docker needs no bootstrap ownership is explicitly superseded. Targeted Linux bug fixes are now planned; unrelated branch integration remains excluded.
+- At the December 13 audit, only root step 05 had a macOS variant; this execution adds gated root 50 and user 50 plugin discovery. Linux server steps remain intentionally skipped on Darwin.
+- Read-only host evidence from the audit: Homebrew Bash 5.3.20 selected; Docker/Compose/Colima installed outside bootstrap ownership; `docker compose version` fails; standalone Compose works; context is `default`; Colima is stopped; `setsid` absent; BSD date emits nonnumeric `%s%3N`; BSD grep rejects `-P`; the existing lsof port lookup treats the port as a filename. Recheck relevant facts before relying on them.
+- Existing changes at plan creation: modified `user/init.d/20-python/run.sh`, `user/init.d/35-node/run.sh`, and its `packages.txt`; untracked `TODO.md` and `user/init.d/17-vscodium/`. Preserve them. The VSCodium directory has no step entry point and is not part of this work.
+- `_plans/2026-12-01-main-macos-review.md` is dated evidence, not an executable predecessor or merge authorization. Its macOS scratch-path finding may affect existing tests. Its main-only cluster findings and integration recommendations are outside this queue.
+- The audit is source evidence, not a full runtime receipt. Candidate claims that BSD `sed -u` or `sha256sum` are necessarily absent were not confirmed on this host; do not implement fixes solely on those assumptions.
 
-## Key decisions (from review + user direction)
+## Authority And Decisions
 
-- **No zsh scripts anywhere.** Host has bash 5.3, so both `init.sh` runners
-  stay bash. zsh only matters as an *rc-file target* (`.zshrc`/`.zprofile`).
-- **Wholesale rewrites become `run.macos.sh`** siblings inside existing
-  directory steps. Runner dispatches on `uname -s`. No per-step forking of
-  steps that only need tweaks.
-- **Portable in-step fixes, not coreutils gnubin.** Brew coreutils installs
-  `g`-prefixed binaries (`gsha256sum`, `gstat`, `gtimeout`) and does not
-  cover `sed`/`find`/`getent` at all, so each affected user-tier step is
-  made portable in place rather than relying on PATH shims.
-- **Root tier on macOS is tiny**: brew packages + gh-cli. Everything else
-  (01, 06, 10, 20, 30, 40, 45, 50, 51, 52, 53, 54, 55, 56, 57, 58) never
-  runs — sshd hardening / fail2ban / crowdsec / ufw / kvm / mdns are
-  server-only concerns; user creation and sudoers don't apply to a laptop.
-- **Docker needs nothing**: the MacBook uses a brew-installed docker wrapper,
-  outside this repo's scope. 50-docker stays Linux-only.
-- **`60-caddy` stays disabled on macOS** via its existing `docker,caddy`
-  `.requires` — no changes.
+- Execution starts only after an explicit user instruction to implement. Source/test/documentation changes are limited to the steps, libraries, helpers and existing documentation named below, plus focused tests needed to prove them.
+- Agents never execute privilege escalation, including sudo, indirect wrappers or root-tier provisioning. Root operations belong to a human operator on a disposable target. Provide exact commands, context, expected result and nonprivileged follow-up checks.
+- Package installation, downloads that execute installers, service startup, real HOME synchronization and live container lifecycle require their applicable runtime/user approval. Plan approval is not commit, push, merge, deployment or publication approval.
+- Do not read token stores or dump Docker config/credentials. Preserve existing config values and extras; never write secrets into tracked files. Use synthetic fixtures and approved scratch roots. Do not modify gitignored host confs without separate write authority.
+- Keep bash scripts, strict privilege separation, numeric selector semantics, allowlist capabilities, disabled-step behavior, and the Linux collect-and-report runner contract. Do not import main's different contract implicitly.
+- Retain `docker compose` as the shared interface and Colima as the macOS runtime. Docker Desktop is not introduced. Do not automatically start Colima or change the selected context during ordinary provisioning; provide explicit operator lifecycle commands and actionable preflight diagnostics.
+- Prefer a `50-docker/run.macos.sh` for Homebrew-owned dependencies, gated by the existing `docker` capability, with separate user-tier ownership of Docker plugin discovery in HOME. Choose a free user-step number after inspection. Do not put HOME configuration in the root step or unconditional Docker packages in the baseline list.
+- Discover the Homebrew prefix instead of hardcoding Apple Silicon paths. Preserve Docker config JSON keys and existing plugin directories; malformed input or unsafe destinations fail without clobbering. Validate output before atomic replacement and preserve applicable modes. Do not depend on coreutils gnubin or legacy Compose fallbacks.
+- Caddy remains disabled by default on macOS; opting into Docker must not enable it. Narrow sudoers policy, SSH management-path assumptions and CrowdSec exposure changes need explicit policy/operator confirmation where existing source does not determine safe behavior.
 
-## Work items
+## Subagent Operating Model
 
-### 1. Runner dispatch (root `init.sh` only)
+The parent owns this queue, shared libraries, integration, decisions and final evidence. Delegate bounded independent implementation or read-only research/review, with exact files, permitted writes, tests, dependencies and stop conditions. Use the board for material blockers and interface agreements; peer messages never authorize work.
 
-- Detect `uname -s == Darwin`.
-- **Relax the prerequisite check on Darwin**: the root runner hard-requires
-  `apt-get` in its prerequisite loop (`init.sh`). On Darwin, skip `apt-get`
-  and require only `curl find xargs` (or skip the check entirely) — otherwise
-  `sudo ./init.sh` fails before any dispatch.
-- Directory steps may carry `run.macos.sh`; on Darwin prefer it over `run.sh`.
-- **Root tier on Darwin**: only steps that have a `run.macos.sh` run at all
-  (this is the skip mechanism for the 16 Linux-only steps).
-- **User tier**: `user/init.sh` needs no change — normal capability gating is
-  unchanged and steps are dual-pathed in-step (no `run.macos.sh` files there).
+| Lane | Delegated scope | Parent-owned seam / stop condition |
+|---|---|---|
+| Runtime A | `30-scripts/scripts/dev*`, focused lifecycle tests | Agree launch/process-group semantics first; stop before touching common shared helpers owned by another lane. |
+| Runtime B | `30-scripts/scripts/build*`, `stack`, maintenance/diagnostics and their tests | No concurrent writes to `scripts/lib/*`; parent supplies any shared portability helper. |
+| Provisioning C | User Python/Node/Go, rc-file and access steps with focused tests | Preserve existing edits; separate file ownership from Docker/config lane. |
+| Linux safety | Root sudoers/SSH/CrowdSec/Fail2ban/account findings, initially read-only design and tests | Stop before unresolved policy changes or any live/root execution. |
+| Independent reviewer | Read-only diff and acceptance review after integration | Findings with source references and missing checks; no fixes or services. |
 
-### 2. Root tier macOS variants
+Use whichever lanes are actually independent at the current phase; do not fan out dependency-coupled tasks. Parent must not duplicate delegated work. Serialize edits to `conf.sh`, runners, OS libraries, package lists, documentation and this plan. Return changed paths, observed checks, unresolved risks and scope deviations. If Task is unavailable, execute the same scoped queue serially rather than creating visible sessions.
 
-- `init.d/05-packages/run.macos.sh` + `packages.macos.txt`:
-  - `brew install` / `brew install --cask` list.
-  - Must include the prereqs the user tier silently assumes (apt-provided on
-    Debian): `jq`, `direnv`, `gh`, `shellcheck`, `ripgrep`, plus sensible
-    basics (git, curl, wget, vim, htop, unzip, tmux, rsync, gnupg).
-  - **Do not rely on brew coreutils to paper over GNU-isms.** Brew coreutils
-    installs `g`-prefixed binaries (`gsha256sum`, `gstat`, `gtimeout`), and
-    `sed -i` / `find -printf` / `getent` come from `gnu-sed` / `findutils` /
-    glibc — not coreutils at all. Each affected step is made portable in
-    place instead (see §3). `coreutils` may still be installed for
-    convenience, but nothing depends on its gnubin being on PATH.
-  - Xcode CLT note (`xcode-select --install`) as build-essential equivalent.
-  - Consider folding gh-cli in here and skipping a `59-gh-cli/run.macos.sh`.
-- `init.d/59-gh-cli/run.macos.sh` (optional, only if not folded into 05):
-  `brew install gh`.
+## Remaining Ordered Actions
 
-### 3. User tier in-step tweaks (no forks)
+1. Obtain operator approval and freshly verified identities to resolve the PM2 residue and unknown Homebrew developer-mode state. Earlier dev receipts remain invalid due to the incident; only corrected strict-stub runs are current. Do not execute host PM2 cleanup without approval.
+2. Obtain the actual operator decisions below before changing sudoers, SSH or CrowdSec exposure policy, and resolve lazydocker ownership without mixing tiers. Preserve exact-unit argument-boundary negatives, transactional candidate/effective SSH validation and retryable activation, approved filtering before listener widening, and replacement-login evidence requirements.
+3. Obtain approved disposable macOS/Linux targets, lifecycle/synchronization approval and human root executors. Run every required live acceptance below through deployed entry points, recording commands, statuses and inspected state. No production application/database, automatic Colima/context changes, privileged agent execution or fabricated root qualification is permitted.
+4. Resolve missing UV redirect logs and unavailable/denied required evidence through authorized inputs, not bypasses. Complete only when all required acceptance is demonstrated; otherwise keep explicit blockers.
 
-- `25-go/run.sh`: add an `OS` variable (`uname -s` → lowercase
-  `darwin`/`linux`) and an `arm64) GOARCH="arm64"` case — today only
-  `x86_64`/`aarch64` are handled, so Apple Silicon currently errors.
-  Tarball `go${V}.${OS}-${ARCH}.tar.gz`. Checksum via `shasum -a 256`
-  fallback when `sha256sum` is absent. Replace the bare `sed -i` calls
-  (lines 167, 168, 256) with a portable form (`sed -i ''` on Darwin,
-  `sed -i` on Linux) — BSD sed rejects the GNU spelling. Also write the env
-  block to `.zprofile` on Darwin.
-- `38-woodpecker-cli/run.sh`: same OS/arch case — add `arm64→arm64` plus an
-  `OS` variable; asset `woodpecker-cli_${OS}_${ARCH}.tar.gz` (upstream
-  publishes `darwin_arm64`/`darwin_amd64` — verified). Checksum via
-  `shasum -a 256` fallback.
-- `12-bashrc`, `15-direnv`, `35-node`: also write `.zshrc` (direnv uses
-  `direnv hook zsh`; nvm/PATH blocks likewise) and `.zprofile` where the
-  block is a login-shell concern.
-- **Replace 40-profile's PATH block on macOS.** `40-profile` is root-tier and
-  Linux-only, so nothing puts `~/.local/bin` + `~/.kilo/bin` on PATH for zsh.
-  Assign `12-bashrc` to also write the same PATH block to `~/.zshrc` (and
-  `~/.zprofile`) on Darwin — this is the concrete macOS substitute.
-- `98-npm-shared`: use `stat -f %Lp` on Darwin (returns exactly `600`,
-  matching the existing `== 600` comparison); keep `stat -c %a` on Linux.
-- `99-go-shared`: replace `timeout 15` with a portable re-exec (`gtimeout` if
-  present, else run without a timeout). Also: root-tier 56-ssh-client doesn't
-  run on macOS, so ensure `~/.ssh/config` has the
-  `Include ~/.ssh/hosts.d/*` line (handle per-user in this step).
-- **30-scripts payload** carries GNU-isms that coreutils does not fix:
-  `find -printf` (`scripts/maintain.d/run.sh:153`), `getent`
-  (`scripts/lib/maintain-common.sh:129`), `timeout`
-  (`scripts/dev.d/50-vite.sh:54`), `readlink -f`
-  (`scripts/lib/retention.sh:63`, already degrades via `|| echo ""`). Make
-  these portable (BSD `find` alternative, `$HOME`/`dscl` instead of `getent`,
-  timeout fallback) rather than assuming brew covers them.
-- Optional: small `init.d/lib/os.sh`-style helper sourced by user tier for
-  `OS`/`ARCH` detection + `sha256` shim, to avoid repeating the case
-  statement.
+## Source And Offline Evidence
 
-### 4. Docs
+All paths are repository-relative. Successful checks here are source/offline evidence, not target-host provisioning receipts.
 
-- `AGENTS.md`: document the `run.macos.sh` convention — directory steps may
-  carry one; root tier on Darwin runs only steps that have one; user tier
-  dual-paths in-step.
-- `example.bootstrap.conf.yml`: annotate macOS host expectations — `dev: true`
-  (for 98/99) with `docker/caddy/kvm/public/woodpecker: false`. Because the
-  conf file is gitignored and unlisted capabilities are disabled, a macOS
-  host must create `bootstrap.conf.yml` (or `<mac-hostname>.conf.yml`) with
-  this minimal set before the user tier runs, or 98/99 silently skip.
-- `docs/codemap.md` if it enumerates runner behavior.
+| Check command | Latest observed result / purpose |
+|---|---|
+| `bash tests/config-admission.sh` | 57 pass, exit 0: scalars, malformed/read errors, duplicate/extra sections, unterminated requirements, three outcomes, both runners and selected Bash. Root uses a copied nonprivileged fixture. |
+| `python3 -B tests/docker-provisioning.py` | 23 pass, exit 0: production user 50, preserved JSON extras/modes/dirs, invalid/unsafe destinations, reruns/disabled capability, failed replacement, offline handoff argv, plus DOCKER_CONFIG redirect/idempotence/no-default-write and refusal for relative/`..`/symlink/unsafe-base/missing-base overrides. |
+| `bash user/init.d/30-scripts/tests/dev-runtime.sh` | Pass, exit 0: custom > Air > uv, ports/spaced paths, owned supervisor/resistant descendants, sentinels, refusal evidence/nonzero, injected KILL failure/still-live group, exact scoped Compose and empty no-op, plus confirmed-absent-PGID stale-receipt recovery (probe-only, no signals) and live natural-exit restart via the production recovery path. Old runs remain invalid. |
+| `bash user/init.d/30-scripts/tests/build-portability.sh` | Pass, exit 0: all five steps, numeric timing, success/failure and actual build entry point with stubs, plus generator failure blocking binary/docker steps and non-Go project generation skip. |
+| `bash user/init.d/30-scripts/tests/build-stack.sh` | Pass, exit 0: every stack command, arrays/spaced paths and discovery failure. |
+| `bash user/init.d/30-scripts/tests/helpers-portability.sh` | Pass, exit 0: Darwin maintenance gating, PM2 truncation scope/failure/dry-run, Playwright cache and resources. |
+| `bash user/init.d/30-scripts/tests/helpers-lsp.sh` | Pass, exit 0: current-user executable/script matching, supported Node options, unrelated/eval exclusions and identity-scoped escalation. Real editor processes remain unqualified. |
+| `python3 -B tests/provisioning.py` | 16 pass, exit 0: uv availability/latest, interrupted nvm, rc symlinks/modes/markers/in-place suffix semantics, preserved zshenv/GOPRIVATE, missing credentials and SSH key identity/access distinctions. |
+| `bash tests/linux-safety.sh` | 14 pass, exit 0: parsed deploy-account resolution/creation/group/log targets, lazydocker architecture/version and mDNS empty/failure cases. Extracted source/stubs only. |
+| `bash tests/fail2ban.sh` | 66 pass, exit 0: UFW prerequisite, file/journal package ordering, distro Python, staged/effective validation, conditional Caddy jails and activation recovery, plus preservation of existing enabled caddy jails when capability off or log missing/empty/unverifiable, and no resurrection of previously disabled jails. No actual bans/journal ingestion. |
+| `bash tests/caddy-recovery.sh` | Pass, exit 0: unchanged build/recreate/reconcile recovery, stopped-state preservation and private atomic ACME files/unsafe targets, plus stopped build-once/hash-skip rerun, running recreate clears markers, hash-mismatch rebuild, and symlinked hash refusal. |
+| `bash tests/helper-deployment.sh` | Refreshed pass, exit 0 (2026-12-15, after regression fixes): production user 30/wrappers, bytes/modes/extras and second-run no-op. Production input SHA256 `de17f0ae67de55596a5c0704930aa88073245f095ba6b7840d3122c88563479a`; later source changes invalidate it. No real HOME sync. |
+| `bash user/init.d/37-kilo-settings/tests/test-deployment.sh` | Pass after physically resolving only fixture scratch; initial silent failure is corrected, not production admission relaxed. |
+| `bash user/init.d/37-kilo-settings/tests/test-policy.sh` | Pass after physical fixture-root correction; stub-client invariants, not enforcement proof. |
 
-## Explicitly out of scope
+- Baselines: configuration HEAD fixture reproduced 28 failures in the initial 40-case suite; Linux safety HEAD mode reproduced 10 failures; build/stack/helper original-source fixtures reproduced their defects; provisioning fixtures reproduce original user-step defects. Caddy HEAD reproduction was denied and not bypassed. Old dev baseline/no-service receipts are invalidated by the fixture incident.
+- Implemented source: gated macOS Docker/Compose/Colima ownership, safe user plugin configuration, selected Bash propagation, portable helper/build behavior, user provisioning preservation, bounded Linux account/architecture/discovery fixes, Fail2ban prerequisites/recovery and Caddy recovery/private credentials. README, codemap, example and AGENTS reflect the interfaces. Actual BSD `sed -u` worked and was retained; no speculative checksum/cross-compilation/image redesign.
+- Official receipts: Homebrew Compose formula `https://raw.githubusercontent.com/Homebrew/homebrew-core/HEAD/Formula/d/docker-compose.rb` defines `lib/docker/cli-plugins`; Ubuntu `https://packages.ubuntu.com/noble/python3-systemd` identifies Python systemd bindings. The package file-list lookup timed out; actual target module/ingestion verification remains required. `image-build` skill and Ruff are unavailable, not silently waived.
+- Final shell inventory is the union of `git diff --name-only -- '*.sh'` and `git ls-files --others --exclude-standard -- '*.sh'`, plus extensionless `scripts/dev`, `scripts/stack` and `stack/bin/acmedns-register`. `shellcheck -x -P SCRIPTDIR` over that inventory and individual `bash -n` checks pass (exit 0); `git diff --check` passes. The untouched Vite tail/grep pipeline still has an unqualified pre-existing timeout/lint concern and is not covered by a frontend live receipt.
+- Independent integrated/follow-up review found no remaining concrete source regression after fixes. Reviewed Git blobs: `dev.d/common.sh` = `e33a0e75e4a02851b843b3ab363c968f9cd881b4`, `scripts/dev` = `63322648d0275d8c22c82712c8ad4380e912180d`. Final test blob `8f23a3eb6f33e60d869cd54ab77e56a4b5bef633` adds the two signal-failure negatives after review without changing production source. Queue review's stale repair-status finding is corrected. Reviewer agreement is not live qualification.
+- **2026-12-15 correction:** that "no remaining regression" verdict was wrong. A second independent read-only review (`macos-compatibility-review.md`, repo root) found 8 defects; verification review `macos-compatibility-review-2026-12-15.md` confirmed the evidence receipts themselves were accurate. All eight findings are now fixed offline with new regression tests passing (evidence rows updated above):
+  1. Build runner: `15-swag`/`20-go-generate` failure now sets `generate_failed` and skips `30-binary`/`40-docker` with an explicit SKIPPED build.md entry (was: only frontend/binary failure blocked image publication).
+  2. Fail2ban: disabling the `caddy` capability no longer deactivates existing enabled caddy jails; prior enabled state (section-parsed from live `jail.local`, logpath re-validated) is preserved.
+  3. `dev.d/common.sh`: `kill_pid` recovers stale receipts when the recorded PGID is confirmed absent (`kill -0` probe + `ps` PGID scan, fail-closed on ambiguity); refusal for surviving/unverifiable groups unchanged. Natural-exit test now exercises the production recovery path.
+  4. `20-go-generate.sh`: skips with `step_skip "no go.mod"` for projects without `backend/go.mod` or `go.mod` (was: fatal failure for non-Go default builds).
+  5. Fail2ban: missing/empty/unverifiable Caddy log no longer persistently disables previously enabled jails (same preservation path as finding 2).
+  6. `10-create-deploy-user/run.sh`: the sudo-user skip now applies only when no `BOOTSTRAP_PASSWORD`/`BOOTSTRAP_SSH_PUBKEY` was supplied; explicit credentials for the sudo user fall through to reconciliation (username regex still enforced).
+  7. `50-docker-plugins/configure.py`: honors `DOCKER_CONFIG` as the target directory with the same fail-closed validation (absolute, no `..`, symlink ancestor walk, ownership/mode on trust base); default-path behavior unchanged.
+  8. `60-caddy/run.sh`: stopped-service reruns no longer rebuild unchanged images. The build block is gated on a `.built-image.sha256` hash of the synced Dockerfile (sha256sum/shasum fallback, symlink-refusing, umask-077 write after successful build); a matching hash skips the build and autosave wipe while `image_changed` stays set, so activation/reconcile/marker-clearing semantics are unchanged. Build failure still rebuilds next run.
 
-- macOS versions of: deploy-user creation, sudoers, sshd, ufw, fail2ban,
-  crowdsec, kvm, mdns, docker, lazydocker, playwright-deps, woodpecker-local,
-  ssh-client, profile, groups, apt-update.
-- 60-caddy (disabled on macOS hosts).
-- Any changes to the Linux `run.sh` behavior beyond additive Darwin branches.
+## Policy And Runtime Inputs
 
-## Verification
+- Sudoers supplier: host operator. Require approved exact units/verbs, rejecting absolute unit paths/options/argument-boundary bypasses, or an explicit root-equivalence decision. Existing wildcard grants remain unresolved; Docker membership is root-equivalent too.
+- SSH supplier: host operator and disposable Linux executor. Require actual management connection policy and a successful replacement non-root remote login, plus staged base/drop-in validation, key syntax/permissions/effective authorization and pending activation recovery. Do not substitute synthetic localhost for management evidence.
+- CrowdSec supplier: network/firewall operator. Require approved network/interface and effective filtering before any listener widening; comment presence/inactive ufw is not proof. Existing listener policy is not repaired.
+- Lazydocker supplier: operator/maintainer. Existing root-tier HOME installation conflicts with strict tier separation; architecture/probe fixes do not resolve ownership. Decide authorized relocation/system ownership before qualifying it.
+- Live qualification suppliers: user authorizes installations, real HOME synchronization and service/container lifecycle; human operators execute all root actions on disposable macOS/Linux targets. README carries prerequisite/selectors/explicit Colima commands. Required proof is observed target state, not offline fixtures.
+- UV redirect supplier: operator provides screened failing logs. TODO lacks diagnostic receipts; resolving latest after uv is available does not demonstrate a network/redirect fix. Real installer/platform Go/GitHub access qualification remains approved runtime work; read access never proves read-only authority.
 
-- Create the macOS host conf first: copy `example.bootstrap.conf.yml` to
-  `bootstrap.conf.yml` (or `<mac-hostname>.conf.yml`) with `dev: true` and
-  `docker/caddy/kvm/public/woodpecker: false`.
-- Run `sudo ./init.sh` (root tier) on the MacBook: only 05-packages (and
-  possibly 59-gh-cli) execute.
-- Run `./user/init.sh` as the user: 10–40 steps succeed on darwin/arm64;
-  98/99 run (with `dev`); 60-caddy stays skipped.
-- Re-run a Linux VM smoke test (single-step + `--from`) to confirm no
-  regression.
+## Execution Incidents
+
+- A `brew cat docker-compose` metadata probe unexpectedly enabled Homebrew developer mode and refreshed its API cache before failing on absent formula source. Prior developer-mode state is unknown; no reversal or package installation was attempted. Preserve/report this host-state exception for operator resolution.
+- Earlier dev fixtures reached the real host PM2 binary during Vite teardown. A later run timed out; parent screened read-only process inspection found nine PM2 processes referencing `dev-runtime` scratch roots: PIDs/PGIDs `2916`, `12477`, `15064`, `22275`, `38075`, `41889`, `71613`, `87208`, `89374`. These are observation-time identities, not authorization to signal them. Earlier no-services/dev receipts are invalid. Strict fixture stubbing is repaired and the corrected offline run passes; actual PM2 lifecycle/cleanup requires operator approval and freshly verified identity. No cleanup was attempted.
+- A Fail2ban subagent made one public manual lookup contrary to its no-network assignment; further calls stopped. No credential store, real Docker config or secrets were accessed. Parent's later official Ubuntu package lookup was bounded read-only evidence.
+
+## Required Acceptance And Blockers
+
+- [ ] `docker: false` skips optional installation/configuration without uninstalling anything; enabling Docker does not enable Caddy. Existing Linux Docker plugin behavior remains supported.
+- [ ] Disposable macOS: authorized operator installs prerequisites and Docker dependencies, verifies supported Bash across parent, child dispatch and root-to-user handoff, explicitly starts Colima/selects its context, then verifies `docker compose version` and daemon reachability. No account/SSH/firewall/server steps execute on Darwin.
+- [ ] Disposable macOS: integrated deployed dev lifecycle and build work, ports/health are demonstrated, teardown removes only opted-in containers while preserving the same-project sentinel service, its required network, volumes and unrelated containers/processes; empty opt-in changes nothing. Provisioning rerun preserves config/extras. Record an actual usable entry point.
+- [ ] Disposable Linux: changed root steps pass single-step and `--from` selector runs, rerun safely, and meet SSH/firewall/sudoers/jail acceptance. Root commands are manual operator actions only; exact selectors depend on final changed step inventory.
+- [ ] Disposable Linux: deployed `dev`, `build` and `stack` smoke verifies changed shared runtime paths, backend precedence, isolated process teardown, same-project scoped Compose removal, quoted paths and build failure propagation. Record usable entry points and observed evidence separately from root-tier qualification.
+- [x] Config admission: both runners distinguish disabled capabilities from unreadable/malformed input, report admission errors with nonzero final exit, and preserve missing-config/unlisted-capability disable behavior. Controlled-PATH fixtures verify supported Bash propagation and early unsupported-Bash diagnostics (57 offline checks; live handoff remains separate).
+- [ ] New negative/recovery regressions, shell syntax/lint, affected existing suites and final diff review pass. Any unavailable/failed required check is reported, not waived by a narrower claim.
+- [ ] No unrelated edits, secrets, privilege escalation, automatic runtime changes, unapproved HOME overwrites, commit/push/merge or publication. Existing worktree edits remain preserved.
+
+**Current state:** The authorized source/offline slice is integrated and all listed corrected tests pass. Config admission passes 57 checks, Docker 23, provisioning 16, Linux source fixtures 14 and Fail2ban 66; build/helper/Caddy and affected Kilo suites pass. The final native supervisor suite and isolated production deployment receipt are current. A second independent review (2026-12-15) found 8 source regressions the first review missed; all 8 are fixed offline with new regression tests (see evidence notes). Syntax/ShellCheck and diff checks pass. Existing worktree edits are preserved. No package installation, real HOME sync, root operation or live container lifecycle occurred; unexpected PM2/Homebrew effects are recorded, and nine fixture-associated PM2 processes were still present after corrected strict-stub testing. Policy-dependent source changes and mandatory live acceptance are not complete.
+
+**Current blockers:** Operator approval and fresh verified identity are needed to resolve the nine fixture-associated PM2 processes and unknown Homebrew developer-mode state. Live macOS installation/runtime/synchronization needs authorization and a disposable project; Linux shared-runtime smoke needs an approved disposable target/project and lifecycle authority. Linux security policies and lazydocker ownership need the named operator decisions, and disposable root-tier qualification needs a human root executor. Acceptable proof is recorded target commands/state and replacement SSH login where applicable. Missing UV logs and unavailable/denied checks remain explicit evidence gaps. These inputs unlock only dependent operations; offline fixtures cannot satisfy live gates.
+
+**Execution ending:** Continue required authorized work after successful checks. Stop affected operations for denial, material policy ambiguity, sensitive data or unsafe scope; never bypass them through another tool/subagent. Retry only with changed evidence or a new hypothesis. No invented attempt budgets. Report demonstrated capability, usable entry point, missing executor/input, observed checks and next remaining action without claiming unperformed provisioning.

@@ -47,7 +47,7 @@ case "${1:-up}" in
       backend_dir="${PROJECT_DIR}/backend"
     fi
 
-    if ! grep -qE '\b(uvicorn|fastapi)\b' "${backend_dir}/pyproject.toml"; then
+    if ! grep -qE '(^|[^[:alnum:]_])(uvicorn|fastapi)([^[:alnum:]_]|$)' "${backend_dir}/pyproject.toml"; then
       log_skip "pyproject.toml declares no uvicorn/fastapi dependency"
       exit 0
     fi
@@ -85,19 +85,14 @@ case "${1:-up}" in
     fi
 
     log "Starting Python backend (uv run uvicorn ${app})..."
-    (
-      cd "$backend_dir"
-      setsid uv run uvicorn "$app" --host "$host" --port "$port_arg" \
-        --reload --reload-dir "$reload_dir" \
-        >> "${DEV_DIR}/backend.log" 2>&1 </dev/null &
-      record_pid "${DEV_DIR}/backend.pid" $!
-    )
+    launch_backend "$backend_dir" "${DEV_DIR}/backend.pid" "${DEV_DIR}/backend.log" \
+      uv run uvicorn "$app" --host "$host" --port "$port_arg" --reload --reload-dir "$reload_dir"
     uv_pid=$(cat "${DEV_DIR}/backend.pid" 2>/dev/null || echo "")
 
     if [[ "$port_arg" == "0" ]]; then
       for _ in $(seq 1 60); do
-        BACKEND_PORT=$(grep -m1 -oP 'Uvicorn running on http://\S+:\K\d+' \
-          "${DEV_DIR}/backend.log" 2>/dev/null || echo "")
+        BACKEND_PORT=$(sed -nE 's/.*Uvicorn running on https?:\/\/[^[:space:]]*:([0-9]+)([[:space:]].*)?$/\1/p' \
+          "${DEV_DIR}/backend.log" | sed -n '1p')
         [[ -n "$BACKEND_PORT" ]] && break
         if [[ -n "$uv_pid" ]] && ! kill -0 "$uv_pid" 2>/dev/null; then
           fail "Backend exited before binding a port — see ${DEV_DIR}/backend.log"

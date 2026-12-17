@@ -117,12 +117,13 @@ find_compose_file() {
 # --profile tunnel is appended when --tunnel is passed.
 get_compose_args() {
   local app_dir="$1"
+  local -n result_args="$2"
   local base_file
   base_file=$(find_compose_file "$app_dir") || return 1
 
-  local args="-f ${base_file}"
+  result_args=(-f "$base_file")
   if [[ "$DEV_MODE" == "true" && -f "${app_dir}/docker-compose.dev.yml" ]]; then
-    args="${args} -f ${app_dir}/docker-compose.dev.yml"
+    result_args+=(-f "${app_dir}/docker-compose.dev.yml")
   fi
 
   # Read STACK_PROFILES from project .env (single-line grep — avoids overwriting env vars).
@@ -136,7 +137,7 @@ get_compose_args() {
     IFS=',' read -ra _profiles <<< "$stack_profiles"
     for p in "${_profiles[@]}"; do
       p="${p// /}"
-      [[ -n "$p" ]] && args="${args} --profile ${p}"
+      [[ -n "$p" ]] && result_args+=(--profile "$p")
     done
   fi
 
@@ -146,16 +147,16 @@ get_compose_args() {
     tunnel_token=$(grep -E '^TUNNEL_TOKEN=' "${app_dir}/.env.tunnel" \
       | tail -1 | cut -d= -f2- | sed 's/#.*//' | xargs 2>/dev/null || true)
     if [[ -n "$tunnel_token" ]]; then
-      args="${args} --profile tunnel"
+      result_args+=(--profile tunnel)
     fi
   fi
 
   # Explicit --tunnel flag override.
   if [[ "$TUNNEL_MODE" == "true" ]]; then
-    args="${args} --profile tunnel"
+    result_args+=(--profile tunnel)
   fi
 
-  echo "$args"
+  return 0
 }
 
 # List every profile defined in the compose file(s). Used on `down` and
@@ -175,17 +176,19 @@ get_all_profiles() {
 # ALL profiles so nothing is left behind.
 get_compose_down_args() {
   local app_dir="$1"
+  local -n down_args="$2"
   local base_file
   base_file=$(find_compose_file "$app_dir") || return 1
-  local args="-f ${base_file}"
+  down_args=(-f "$base_file")
   if [[ "$DEV_MODE" == "true" && -f "${app_dir}/docker-compose.dev.yml" ]]; then
-    args="${args} -f ${app_dir}/docker-compose.dev.yml"
+    down_args+=(-f "${app_dir}/docker-compose.dev.yml")
   fi
-  local profile
+  local profile profiles
+  profiles=$(get_all_profiles "$app_dir") || return 1
   while IFS= read -r profile; do
-    [[ -n "$profile" ]] && args="${args} --profile ${profile}"
-  done < <(get_all_profiles "$app_dir")
-  echo "$args"
+    [[ -n "$profile" ]] && down_args+=(--profile "$profile")
+  done <<< "$profiles"
+  return 0
 }
 
 # Compose args for `pull` and `update --remove-orphans`: all files + all profiles.
@@ -195,9 +198,9 @@ get_compose_orphan_safe_args()  { get_compose_down_args "$@"; }
 # Compute services to start for the caller-requested profile set.
 get_start_services() {
   local app_dir="$1"
-  local start_args
-  start_args=$(get_compose_args "$app_dir") || return 1
-  docker compose ${start_args} config --services 2>/dev/null | tr '\n' ' '
+  local start_args=()
+  get_compose_args "$app_dir" start_args || return 1
+  docker compose "${start_args[@]}" config --services 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -205,34 +208,36 @@ get_start_services() {
 # ---------------------------------------------------------------------------
 
 show_status() {
-  local compose_args
-  compose_args=$(get_compose_args "$PROJECT_DIR") || {
+  local compose_args=()
+  get_compose_args "$PROJECT_DIR" compose_args || {
     warn "No compose file found in ${PROJECT_DIR}"
     return 1
   }
 
   log "Stack status for ${PROJECT_NAME}:"
   echo ""
-  docker compose ${compose_args} ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+  docker compose "${compose_args[@]}" ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
 
   run_hook "status"
 }
 
 stack_up() {
-  local compose_args orphan_args start_services
+  local compose_args=() orphan_args=() start_services=() services
 
-  compose_args=$(get_compose_args "$PROJECT_DIR") || {
+  get_compose_args "$PROJECT_DIR" compose_args || {
     fail "No compose file found in ${PROJECT_DIR}"
     return 1
   }
-  orphan_args=$(get_compose_orphan_safe_args "$PROJECT_DIR") || {
+  get_compose_orphan_safe_args "$PROJECT_DIR" orphan_args || {
     fail "Failed to enumerate compose profiles in ${PROJECT_DIR}"
     return 1
   }
-  start_services=$(get_start_services "$PROJECT_DIR") || {
+  services=$(get_start_services "$PROJECT_DIR") || {
     fail "Failed to enumerate compose services in ${PROJECT_DIR}"
     return 1
   }
+
+  if [[ -n "$services" ]]; then mapfile -t start_services <<< "$services"; fi
 
   if [[ "$DEV_MODE" == "true" ]]; then
     log "Starting DEV stack for ${PROJECT_NAME} (no auth, no SSL)..."
@@ -245,7 +250,7 @@ stack_up() {
   # Use orphan_args (every profile enabled) for --remove-orphans so
   # profile-gated services (e.g. cloudflared/tunnel) are not reaped.
   # Limit what starts to start_services (caller-requested profiles only).
-  if docker compose ${orphan_args} up -d --remove-orphans ${start_services}; then
+  if docker compose "${orphan_args[@]}" up -d --remove-orphans "${start_services[@]}"; then
     ok "Stack started"
   else
     fail "Failed to start stack"
@@ -253,9 +258,10 @@ stack_up() {
   fi
 
   log "Waiting for services to be healthy..."
-  local retries=30 healthy=false
+  local retries=30 healthy=false status_output
   while [[ $retries -gt 0 ]]; do
-    if docker compose ${compose_args} ps | grep -q "(healthy)\|Up"; then
+    status_output=$(docker compose "${compose_args[@]}" ps) || return 1
+    if grep -q "(healthy)\|Up" <<< "$status_output"; then
       healthy=true
       break
     fi
@@ -273,14 +279,14 @@ stack_up() {
 }
 
 stack_start() {
-  local compose_args
-  compose_args=$(get_compose_args "$PROJECT_DIR") || {
+  local compose_args=()
+  get_compose_args "$PROJECT_DIR" compose_args || {
     fail "No compose file found in ${PROJECT_DIR}"
     return 1
   }
 
   log "Starting existing containers for ${PROJECT_NAME}..."
-  if docker compose ${compose_args} start; then
+  if docker compose "${compose_args[@]}" start; then
     ok "Stack started"
   else
     fail "Failed to start stack (use 'stack up' to create missing containers)"
@@ -289,14 +295,14 @@ stack_start() {
 }
 
 stack_stop() {
-  local compose_args
-  compose_args=$(get_compose_args "$PROJECT_DIR") || {
+  local compose_args=()
+  get_compose_args "$PROJECT_DIR" compose_args || {
     fail "No compose file found in ${PROJECT_DIR}"
     return 1
   }
 
   log "Stopping containers for ${PROJECT_NAME}..."
-  if docker compose ${compose_args} stop; then
+  if docker compose "${compose_args[@]}" stop; then
     ok "Stack stopped; containers and volumes preserved"
   else
     fail "Failed to stop stack"
@@ -306,11 +312,11 @@ stack_stop() {
 
 stack_down() {
   local delete_volumes="${1:-false}"
-  local compose_args
+  local compose_args=()
 
-  compose_args=$(get_compose_down_args "$PROJECT_DIR") || {
+  get_compose_down_args "$PROJECT_DIR" compose_args || {
     warn "No compose file found in ${PROJECT_DIR}"
-    return 0
+    return 1
   }
 
   if [[ "$delete_volumes" == "true" ]]; then
@@ -325,7 +331,7 @@ stack_down() {
     fi
     log "Stopping stack for ${PROJECT_NAME} and deleting volumes..."
     run_hook "pre-teardown"
-    if docker compose ${compose_args} down -v --remove-orphans; then
+    if docker compose "${compose_args[@]}" down -v --remove-orphans; then
       ok "Stack stopped and volumes deleted"
       run_hook "post-teardown"
     else
@@ -335,7 +341,7 @@ stack_down() {
   else
     log "Stopping stack for ${PROJECT_NAME}..."
     run_hook "pre-down"
-    if docker compose ${compose_args} down --remove-orphans; then
+    if docker compose "${compose_args[@]}" down --remove-orphans; then
       ok "Stack stopped"
       run_hook "post-down"
     else
@@ -355,9 +361,9 @@ stack_down() {
 
 stack_logs() {
   local service="${1:-}"
-  local compose_args
+  local compose_args=()
 
-  compose_args=$(get_compose_args "$PROJECT_DIR") || {
+  get_compose_args "$PROJECT_DIR" compose_args || {
     fail "No compose file found in ${PROJECT_DIR}"
     return 1
   }
@@ -372,16 +378,16 @@ stack_logs() {
   fi
 
   if [[ -n "$service" ]]; then
-    docker compose ${compose_args} logs -f "$service"
+    docker compose "${compose_args[@]}" logs -f "$service"
   else
-    docker compose ${compose_args} logs -f
+    docker compose "${compose_args[@]}" logs -f
   fi
 }
 
 stack_build() {
-  local compose_args
+  local compose_args=()
 
-  compose_args=$(get_compose_args "$PROJECT_DIR") || {
+  get_compose_args "$PROJECT_DIR" compose_args || {
     fail "No compose file found in ${PROJECT_DIR}"
     return 1
   }
@@ -389,7 +395,7 @@ stack_build() {
   log "Building stack images for ${PROJECT_NAME}..."
   run_hook "pre-build"
 
-  if docker compose ${compose_args} build; then
+  if docker compose "${compose_args[@]}" build; then
     ok "Images built"
     run_hook "post-build"
   else
@@ -399,8 +405,8 @@ stack_build() {
 }
 
 stack_pull() {
-  local compose_args
-  compose_args=$(get_compose_images_args "$PROJECT_DIR") || {
+  local compose_args=()
+  get_compose_images_args "$PROJECT_DIR" compose_args || {
     fail "No compose file found in ${PROJECT_DIR}"
     return 1
   }
@@ -408,7 +414,7 @@ stack_pull() {
   log "Pulling latest images for ${PROJECT_NAME}..."
 
   local images
-  images=$(docker compose ${compose_args} config --images 2>/dev/null | sort -u || true)
+  images=$(docker compose "${compose_args[@]}" config --images 2>/dev/null | sort -u) || return 1
 
   if [[ -z "$images" ]]; then
     warn "No images found to pull"
@@ -444,19 +450,21 @@ stack_pull() {
 # Chainable with --build (runs `build` command first) or --pull (pulls first).
 # --force recreates all services. --dry-run previews without applying changes.
 stack_update() {
-  local compose_args orphan_args start_services
-  compose_args=$(get_compose_args "$PROJECT_DIR") || {
+  local compose_args=() orphan_args=() start_services=() requested_services
+  get_compose_args "$PROJECT_DIR" compose_args || {
     fail "No compose file found in ${PROJECT_DIR}"
     return 1
   }
-  orphan_args=$(get_compose_orphan_safe_args "$PROJECT_DIR") || {
+  get_compose_orphan_safe_args "$PROJECT_DIR" orphan_args || {
     fail "Failed to enumerate compose profiles in ${PROJECT_DIR}"
     return 1
   }
-  start_services=$(get_start_services "$PROJECT_DIR") || {
+  requested_services=$(get_start_services "$PROJECT_DIR") || {
     fail "Failed to enumerate compose services in ${PROJECT_DIR}"
     return 1
   }
+
+  if [[ -n "$requested_services" ]]; then mapfile -t start_services <<< "$requested_services"; fi
 
   # Optional: build first (looks for `build` on PATH, then <repo>/scripts/build)
   if [[ "$DO_BUILD" == "true" ]]; then
@@ -499,7 +507,7 @@ stack_update() {
 
   local stale_count=0
   local services_json
-  services_json=$(docker compose ${compose_args} config --format json 2>/dev/null || echo "{}")
+  services_json=$(docker compose "${compose_args[@]}" config --format json 2>/dev/null) || return 1
 
   local services
   services=$(echo "$services_json" | jq -r '.services | keys[]' 2>/dev/null)
@@ -511,7 +519,7 @@ stack_update() {
     local image running_cid running_id available_id version_label build_label version_display status
     image=$(echo "$services_json" | jq -r --arg s "$svc" '.services[$s].image // empty' 2>/dev/null)
 
-    running_cid=$(docker compose ${compose_args} ps -q "$svc" 2>/dev/null | head -1)
+    running_cid=$(docker compose "${compose_args[@]}" ps -q "$svc" 2>/dev/null | head -1)
     if [[ -n "$running_cid" ]]; then
       running_id=$(docker inspect --format '{{.Image}}' "$running_cid" 2>/dev/null | sed 's|^sha256:||' | cut -c1-12)
     else
@@ -557,7 +565,7 @@ stack_update() {
 
   if [[ "$FORCE_RECREATE" == "true" ]]; then
     log "Forcing recreate of all services..."
-    if ! docker compose ${orphan_args} up -d --force-recreate --remove-orphans ${start_services}; then
+    if ! docker compose "${orphan_args[@]}" up -d --force-recreate --remove-orphans "${start_services[@]}"; then
       fail "Stack update failed"
       return 1
     fi
@@ -566,7 +574,7 @@ stack_update() {
     return 0
   else
     log "Recreating stale services..."
-    if ! docker compose ${orphan_args} up -d --remove-orphans ${start_services}; then
+    if ! docker compose "${orphan_args[@]}" up -d --remove-orphans "${start_services[@]}"; then
       fail "Stack update failed"
       return 1
     fi
@@ -575,7 +583,7 @@ stack_update() {
   ok "Stack updated"
   echo ""
   log "Post-update state:"
-  docker compose ${compose_args} ps --format "table {{.Name}}\t{{.Status}}\t{{.Image}}"
+  docker compose "${compose_args[@]}" ps --format "table {{.Name}}\t{{.Status}}\t{{.Image}}"
 
   run_hook "stack-update"
 }
