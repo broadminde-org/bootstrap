@@ -3,6 +3,67 @@ set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
 # shellcheck disable=SC1091
+. "$(dirname "$0")/../lib/ban-policy.sh"
+STEP_DIR="$(dirname "$0")"
+BOUNCER_CONFIG=/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml
+
+configure_bouncer_ban_policy() {
+  local template="$STEP_DIR/firewall-bouncer.yaml.local"
+  BOUNCER_BAN_CHAINS=(INPUT FORWARD)
+  if iptables -w -S DOCKER-USER >/dev/null 2>&1 || ip6tables -w -S DOCKER-USER >/dev/null 2>&1; then
+    require_docker_ban_chains
+    BOUNCER_BAN_CHAINS+=(DOCKER-USER)
+  else
+    template="$STEP_DIR/firewall-bouncer-host.yaml.local"
+  fi
+  # Parse YAML without invoking the bouncer: its -t flag initializes/cleans up
+  # real firewall state. Never print parser errors containing config/credentials.
+  python3 - "$BOUNCER_CONFIG" "$template" <<'PY'
+import sys
+
+import yaml
+
+try:
+    for path in sys.argv[1:]:
+        with open(path, encoding="utf-8") as source:
+            if not isinstance(yaml.safe_load(source), dict):
+                raise ValueError("expected mapping")
+except (OSError, ValueError, yaml.YAMLError):
+    sys.exit("ERROR: invalid bouncer YAML; inspect locally without publishing secrets.")
+PY
+  install_ban_policy "$template" "$BOUNCER_CONFIG.local"
+}
+
+verify_bouncer_ban_jumps() {
+  local binary chain attempt present
+  # A simple-type unit can report active before the bouncer creates its jumps.
+  for ((attempt=0; attempt<10; attempt++)); do
+    present=true
+    for binary in iptables ip6tables; do
+      for chain in "${BOUNCER_BAN_CHAINS[@]}"; do
+        "$binary" -w -C "$chain" -j CROWDSEC_CHAIN >/dev/null 2>&1 || present=false
+      done
+    done
+    [[ "$present" == true ]] && return 0
+    sleep 1
+  done
+  echo 'ERROR: missing CrowdSec ban jump; inspect bouncer locally and retain the migration gate.' >&2
+  return 1
+}
+
+# Operator-only targeted application leaves apt, LAPI, UFW and acquisition alone.
+if [[ "${1:-}" == --ban-policy-only && $# == 1 ]]; then
+  systemctl is-active --quiet crowdsec-firewall-bouncer || { echo 'ERROR: bouncer must already be active.' >&2; exit 1; }
+  ufw status | grep -q 'Status: active' || { echo 'ERROR: active UFW is required.' >&2; exit 1; }
+  configure_bouncer_ban_policy
+  if [[ "$BAN_POLICY_CHANGED" == true ]]; then systemctl restart crowdsec-firewall-bouncer; fi
+  systemctl is-active --quiet crowdsec-firewall-bouncer
+  verify_bouncer_ban_jumps
+  echo 'Bouncer ban jumps present; ordering, decision hydration and controlled bans remain operator checks.'
+  exit 0
+fi
+[[ $# == 0 ]] || { echo 'Usage: run.sh [--ban-policy-only]' >&2; exit 1; }
+# shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/user.sh"
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/caddy-log.sh"
@@ -142,7 +203,7 @@ if [[ ! -f "$SOURCE_LIST" ]] || [[ "$(cat "$SOURCE_LIST")" != "$source_line" ]];
 fi
 apt-get update
 apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
-  crowdsec crowdsec-firewall-bouncer-iptables
+  crowdsec crowdsec-firewall-bouncer-iptables python3-yaml
 
 cs_was_active=0
 systemctl is-active --quiet crowdsec && cs_was_active=1
@@ -211,9 +272,12 @@ if [[ "$listeners" == *127.0.0.1:8080* ]]; then
   sed -i -E "s|^([[:space:]]*listen_uri:).*|\1 $gateway:8080|" "$CONFIG_YAML"
 fi
 for client in /etc/crowdsec/local_api_credentials.yaml /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml; do
-  [[ -f "$client" && ! -L "$client" && ! -e "$client.local" ]] || {
-    echo "ERROR: missing/overridden host client $client" >&2; exit 1;
-  }
+  if ! { [[ -f "$client" && ! -L "$client" && ! -L "$client.local" ]] \
+    && { [[ ! -e "$client.local" ]] || { [[ "$client" == "$BOUNCER_CONFIG" ]] \
+      && cmp -s "$STEP_DIR/firewall-bouncer.yaml.local" "$client.local"; }; }; }; then
+    echo "ERROR: missing/overridden host client $client" >&2
+    exit 1
+  fi
   if grep -qE '^[[:space:]]*(url|api_url):[[:space:]]*http://127\.0\.0\.1:8080/?[[:space:]]*$' "$client"; then
     sed -i -E "s#^([[:space:]]*(url|api_url):)[[:space:]]*http://127\.0\.0\.1:8080/?[[:space:]]*\$#\1 http://$gateway:8080/#" "$client"
   fi
@@ -222,6 +286,9 @@ for client in /etc/crowdsec/local_api_credentials.yaml /etc/crowdsec/bouncers/cr
   }
 done
 crowdsec -t -c "$CONFIG_YAML"
+
+# Preserve the gateway-only client URLs; the overlay contains no credentials.
+configure_bouncer_ban_policy
 
 systemctl enable --now crowdsec
 # Collection installation may update parsers/scenarios even with unchanged
@@ -233,5 +300,6 @@ systemctl enable --now crowdsec-firewall-bouncer
 systemctl restart crowdsec-firewall-bouncer
 systemctl is-active --quiet crowdsec
 systemctl is-active --quiet crowdsec-firewall-bouncer
+verify_bouncer_ban_jumps
 cscli version
 echo "54-crowdsec complete. Acquisition/service health does not prove enforcement."

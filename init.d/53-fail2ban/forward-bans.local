@@ -1,0 +1,9 @@
+# Managed by bootstrap/init.d/53-fail2ban. SSH retains its existing UFW action.
+# Docker bans match TCP on the jail's configured port after DNAT.
+[caddy-auth]
+action = ufw
+         iptables[actname=docker, name=caddy-auth-docker, type=multiport, chain=DOCKER-USER, port="%(port)s", protocol=tcp, blocktype=DROP]
+
+[netbird-installer]
+action = ufw
+         iptables[actname=docker, name=netbird-installer-docker, type=multiport, chain=DOCKER-USER, port="%(port)s", protocol=tcp, blocktype=DROP]

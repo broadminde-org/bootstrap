@@ -132,6 +132,14 @@ tools installed; unconditional `20-python` still ensures uv and managed CPython.
 | `62-firewall-rule` | Always installs root-owned app policy tooling and a dedicated inet nftables app table; never owns Docker/UFW/NetBird tables. Installation or desired-policy listing is not proof of enforcement or backend activation. |
 | `65-bmcluster` | Requires `cluster`; verifies a pinned amd64/arm64 prebuilt binary with an out-of-band Ed25519 key, signed manifest and SHA-256 checksum before preparing a locked account, private state parent, root-owned binary, disabled systemd service and operator socket, denied SSH command, and UFW deny. Never creates membership or activates admission. See `docs/cluster.md`. |
 
+Steps 53 and 54 also expose operator-only `--ban-policy-only` modes. Step 53
+updates scoped TCP DOCKER-USER actions for existing HTTP jails without restoring
+those jails to normal SSH-only provisioning. Step 54 installs validated,
+credential-free bouncer overlays for INPUT/FORWARD and, when available in both
+families, DOCKER-USER; single-family Docker chains fail validation. Its normal
+provisioning retains the gateway-only LAPI listener and endpoint INPUT guard.
+Ban-jump presence is not proof of effective ordering or packet-path enforcement.
+
 **Active root-tier step count: 20** (01, 05, 06, 10, 20, 30, 40, 50, 51, 52,
 53, 54, 55, 56, 57, 58, 59, 60, 62, 65). Step 45 is retained but disabled.
 

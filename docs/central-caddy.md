@@ -717,6 +717,7 @@ cscli bouncers list          # is caddy-edge registered?
   network and source-IP behavior require operator inspection. A gateway address
   is not peer identity. Never whitelist it to compensate for NAT in a private
   gate; stop if authorized and unauthorized requests become indistinguishable.
+  Bootstrap does not provide migration or rollback for existing incompatible networks.
 - **Admin API: unix socket only** (`/run/caddy-admin.sock` inside the container),
   reached via `docker exec caddy curl --unix-socket …`. No TCP admin surface.
   Docker access is root-equivalent; shared host files also require active
