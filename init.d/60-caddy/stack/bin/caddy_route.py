@@ -257,7 +257,7 @@ def assert_public_backend_ownership(state: dict, config: dict) -> None:
             public_upstreams(route, reserved)
 
 
-def claims(config: dict, managed: bool = False) -> set:
+def claims(config: dict, managed: bool = False, placeholders_only: bool = False) -> set:
     """Deliberately narrow site/listener subset, not an ordering heuristic."""
     servers = config.get("apps", {}).get("http", {}).get("servers", {})
     hosts = set()
@@ -273,12 +273,13 @@ def claims(config: dict, managed: bool = False) -> set:
             names = matches[0]["host"]
             if not names:
                 fail("empty host claim")
+            if placeholders_only or (managed and any(name.startswith("*.") for name in names)):
+                for node in walk(route.get("handle", [])):
+                    if node.get("handler") not in (None, "subroute", "static_response"):
+                        fail("managed wildcard must be terminal-only, no upstream")
             for name in names:
                 if name.startswith("*.") and managed:
                     hostname(name[2:])
-                    for node in walk(route.get("handle", [])):
-                        if node.get("handler") not in (None, "subroute", "static_response"):
-                            fail("managed wildcard must be terminal-only, no upstream")
                 else:
                     hostname(name)
                 if name in hosts:
@@ -693,9 +694,14 @@ class Registry:
             # A second global block cannot override the synthetic one.
             wrapped = "{\n order crowdsec first\n}\n" + text
             adapted = self.boundary.adapt(wrapped)
-            names = claims(adapted, app.endswith("-wildcard"))
-            if app.endswith("-wildcard") and any(not name.startswith("*.") for name in names):
-                fail("managed wildcard entries must contain only wildcard placeholders")
+            names = claims(adapted, app.endswith("-wildcard"),
+                           placeholders_only=app.endswith("-wildcard"))
+            if app.endswith("-wildcard") and any(
+                not name.startswith("*.")
+                and not (app == "host-wildcard" and f"*.{name}" in names)
+                for name in names
+            ):
+                fail("managed wildcard entries require wildcard placeholders; host apex must be paired")
             if entry["intent"] != "public" and names != {entry["policy"]["hostname"]}:
                 fail("generated private hostname mismatch")
             if entry["intent"] != "public":

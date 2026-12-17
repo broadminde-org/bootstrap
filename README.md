@@ -137,7 +137,9 @@ and reconcile its current configuration first, or follow clean redeployment.
 Full documentation: [docs/central-caddy.md](docs/central-caddy.md)
 
 Wildcard zones are configured via the `caddy:` section of `bootstrap.conf.yml`
-(`base_domain` + `wildcards` labels); optional `caddy.acme_email` supplies the
+(`base_domain` + `wildcards` labels, with optional `host_wildcard: true` to add
+`<host.hostname>.<base_domain>` and `*.<host.hostname>.<base_domain>`);
+optional `caddy.acme_email` supplies the
 ACME account contact directly to the Caddyfile, not `/opt/infra/.env`.
 Wildcard snippets render only after acme-dns
 registration; see [Wildcard zones](docs/central-caddy.md#wildcard-zones).
@@ -333,7 +335,7 @@ prerequisites fails before any step runs.
 | `cluster` | 65-bmcluster (preparation only; no Docker/Go dependency) | `false` |
 | `woodpecker` | RETIRED — 45-woodpecker-local.disabled (local agent runs as deploy user via ci repo) | `false` |
 
-Always-run root-tier steps (no `.requires`): 01-apt, 05-packages, 10-user,
+Always-run root-tier steps (no `.requires`): 01-hostname, 02-apt, 05-packages, 10-user,
 20-groups, 30-sudo, 40-profile, 51-ssh-hardening, 52-ufw,
 53-fail2ban, 56-ssh-client, 58-mdns, 59-gh-cli, 62-firewall-rule. Step 62 installs
 root-owned app policy tooling; installation is not backend activation or proof of
@@ -628,7 +630,8 @@ bootstrap/
 │   │   ├── env.sh                    # sets EE_ROOT=bootstrap, toolchain version pins
 │   │   ├── common.sh                 # root check + DEBIAN_FRONTEND / NEEDRESTART_MODE exports
 │   │   └── conf.sh                   # unified config reader: load_conf, cap_enabled, step_requires_caps, get_pinned_version
-│   ├── 01-apt-update-upgrade/        # apt-get update + upgrade -y
+│   ├── 01-hostname/                  # optional host.hostname from config
+│   ├── 02-apt-update-upgrade/        # apt-get update + upgrade -y
 │   ├── 05-packages/                  # git, curl, wget, vim, htop, unzip, ca-certificates, sudo,
 │   │   └── packages.txt              #   gnupg, gettext-base, jq, openssl, direnv, build-essential
 │   ├── 06-playwright-deps/           # browser shared libs (Chromium/Firefox/WebKit; dev-gated)
@@ -719,7 +722,8 @@ complete security sandbox.
 
 Every step in both tiers is designed to be safe to re-run:
 
-- `01-apt-update-upgrade` — `apt-get upgrade -y` is a no-op when up to date.
+- `01-hostname` — optional `host.hostname` in the selected config sets the static/runtime hostname, reconciles `/etc/hosts` at `127.0.1.1`, and enables cloud-init hostname preservation when installed. Empty/omitted is a no-op. Use a lowercase short DNS label (1-63 characters, not all numeric). The current run retains its selected config; rename a hostname-specific config to match the new hostname before subsequent runs, or use `bootstrap.conf.yml`.
+- `02-apt-update-upgrade` — `apt-get upgrade -y` is a no-op when up to date.
 - `05-packages` — `apt-get install -y` is a no-op when satisfied.
 - `10-create-deploy-user` — `useradd` is skipped if the user exists; `usermod -aG sudo` is idempotent; `chpasswd` always reapplies the supplied password.
 - `20-groups` — `usermod -aG` is idempotent.

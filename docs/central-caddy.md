@@ -270,6 +270,7 @@ Wildcard zones are configured in `bootstrap.conf.yml` under the `caddy:` section
 caddy:
   base_domain: example.com
   wildcards: "dev host"
+  host_wildcard: false
   acme_email: "operator@example.com"
 ```
 
@@ -279,7 +280,17 @@ caddy:
   apex separately through an app route.
 - **`wildcards`** — space-separated DNS labels matching
   `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`, plus the special labels `*` and `host`.
-  Empty string = no zone snippets.
+  Empty string with `host_wildcard: false` = no zone snippets.
+- **`host_wildcard`**: boolean, default `false`. When `true`, adds
+  `<host.hostname>.<base_domain>` and `*.<host.hostname>.<base_domain>` using
+  the `host` zone slot, requesting certificate coverage for both. Requires a valid
+  configured `host.hostname`; an explicit `host` label is not duplicated.
+  Apply root-tier `01-hostname` before `60-caddy`; a configured/runtime hostname
+  mismatch is rejected so discovery advertises the provisioned zone correctly.
+  When disabled, explicit `host` labels still use the current system hostname.
+  Discovery and readiness checks include the automatically added zone.
+  The exact hostname is a public placeholder response owned by `host-wildcard`;
+  registering another route for that exact name is rejected as duplicate ownership.
 - **`acme_email`** — optional ACME account contact email. Step 60 reads it from
   the selected bootstrap conf and renders the global Caddyfile email directive.
   Missing/empty omits the directive without preventing certificate issuance.
@@ -294,6 +305,7 @@ caddy:
   as remediation when the gate blocks.
 
 **Skip matrix** (each branch prints a NOTE naming the condition):
+The matrix uses the effective labels, including `host` when `host_wildcard` is enabled.
 1. `wildcards` empty → no zones rendered; stale `*-wildcard.caddy` files are
    removed (deliberate opt-out).
 2. `wildcards` set, `base_domain` empty → skip everything; existing files

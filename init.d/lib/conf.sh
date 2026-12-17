@@ -42,6 +42,7 @@
 #   get_portal_conf <key> [def]      returns portal section value or default
 #   get_cluster_conf <key> [def]     returns cluster section value or default
 #   get_ufw_conf <key> [def]         returns ufw section value or default
+#   get_host_conf <key> [def]        returns host section value or default
 #
 # When no config_file is provided, load_conf resolves the default in order:
 #   1. $BOOTSTRAP_CONFIG_FILE (environment) — exported by both init.sh runners
@@ -72,6 +73,7 @@ declare -gA _GITHUB_CONF
 declare -gA _PORTAL_CONF
 declare -gA _CLUSTER_CONF
 declare -gA _UFW_CONF
+declare -gA _HOST_CONF
 _CONF_LOADED=0
 
 # Infer default config path from this file's own location.
@@ -264,6 +266,10 @@ load_conf() {
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _UFW_CONF["$key"]="$val"
   done < <(_parse_section "$config_file" "ufw")
+
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _HOST_CONF["$key"]="$val"
+  done < <(_parse_section "$config_file" "host")
 }
 
 # cap_enabled <name>
@@ -360,6 +366,14 @@ get_caddy_conf() {
   else
     echo "$default"
   fi
+}
+
+get_host_conf() {
+  local key="$1" default="${2:-}"
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+  printf '%s\n' "${_HOST_CONF[$key]:-$default}"
 }
 
 get_ufw_conf() {

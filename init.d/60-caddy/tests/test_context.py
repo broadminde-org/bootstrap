@@ -15,6 +15,99 @@ SPEC.loader.exec_module(CONTEXT)
 
 
 class ContextTests(unittest.TestCase):
+    def test_host_wildcard_resolves_selected_config_and_validates(self) -> None:
+        source = (STEP / "run.sh").read_text()
+        start = source.index('wildcards="$(get_caddy_conf wildcards')
+        body = source[start:source.index('if [[ -z "$wildcards" ]]', start)]
+        library = STEP.parents[1] / "init.d/lib/conf.sh"
+        scratch = Path(tempfile.mkdtemp(prefix="caddy-host-", dir="/tmp/kilo"))
+        config = scratch / "selected.conf.yml"
+        cases = [
+            (None, "", "fixture-host", 0, "|runtime-host"),
+            ("false", "dev host", "fixture-host", 0, "dev host|runtime-host"),
+            ("true", "", "fixture-host", 0, "host|fixture-host"),
+            ("true", "* dev", "fixture-host", 0, "* dev host|fixture-host"),
+            ("true", "dev host", "fixture-host", 0, "dev host|fixture-host"),
+            ("true", "", "", 1, "requires a valid host.hostname"),
+            ("true", "", "bad.name", 1, "requires a valid host.hostname"),
+            ("true", "", "123", 1, "requires a valid host.hostname"),
+            ("yes", "", "fixture-host", 1, "must be true or false"),
+        ]
+        for enabled, labels, host, status, expected in cases:
+            with self.subTest(enabled=enabled, labels=labels, host=host):
+                text = f'host:\n  hostname: "{host}"\ncaddy:\n  wildcards: "{labels}"\n'
+                if enabled is not None:
+                    text += f"  host_wildcard: {enabled}\n"
+                config.write_text(text)
+                script = ('. "$1"\nload_conf\nhostname() { printf "%s" "$RUNTIME_HOST"; }\n'
+                          + body + '\nprintf "%s|%s" "$wildcards" "$wildcard_hostname"')
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + script, "bash", str(library)],
+                    env={**os.environ, "BOOTSTRAP_CONFIG_FILE": str(config),
+                         "RUNTIME_HOST": host if enabled == "true" else "runtime-host"},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(expected, result.stdout + result.stderr)
+        self.assertIn('--wildcards "$wildcards"', source)
+        self.assertIn('zone_fqdn="$wildcard_hostname.$base_domain"', source)
+        config.write_text('host:\n  hostname: fixture-host\ncaddy:\n  host_wildcard: true\n')
+        result = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\n" + script, "bash", str(library)],
+            env={**os.environ, "BOOTSTRAP_CONFIG_FILE": str(config),
+                 "RUNTIME_HOST": "different-host"},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("01-hostname before 60-caddy", result.stderr)
+
+    def test_access_walk_prints_automatic_host_delegation(self) -> None:
+        scratch = Path(tempfile.mkdtemp(prefix="caddy-host-walk-", dir="/tmp/kilo"))
+        config = scratch / "selected.conf.yml"
+        source = (STEP.parents[1] / "user/init.d/30-scripts/scripts/bootstrap-access").read_text()
+        start = source.index("stage_caddy_acmedns() {")
+        body = source[start:source.index("stage_caddy() {", start)]
+        for labels in ("", "dev", "host", "dev host", "*"):
+            with self.subTest(labels=labels):
+                config.write_text('host:\n  hostname: fixture-host\ncaddy:\n'
+                                  f'  host_wildcard: true\n  wildcards: "{labels}"\n'
+                                  '  base_domain: example.invalid\n')
+                script = ('. "$1"\nload_conf\nlog() { :; }\n'
+                          'hostname() { printf different-host; }\n' + body
+                          + '\nstage_caddy_acmedns\n')
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + script, "bash",
+                     str(STEP.parents[1] / "init.d/lib/conf.sh")],
+                    env={**os.environ, "BOOTSTRAP_CONFIG_FILE": str(config),
+                         "ACMEDNS_JSON": str(scratch / "missing.json"),
+                         "ACMEDNS_REGISTER": "/usr/bin/true"},
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("_acme-challenge.fixture-host.example.invalid"), 1)
+                self.assertIn("covers fixture-host.example.invalid and *.fixture-host.example.invalid", result.stdout)
+                self.assertNotIn("different-host", result.stdout)
+
+    def test_host_zone_addresses_cover_apex_only_when_enabled(self) -> None:
+        source = (STEP / "run.sh").read_text()
+        start = source.index('      site_addresses="*.$zone_fqdn"')
+        body = source[start:source.index('      # shellcheck', start)]
+        for label, enabled, expected in (
+            ("host", "true", "fixture.example.invalid, *.fixture.example.invalid"),
+            ("host", "false", "*.fixture.example.invalid"),
+            ("dev", "true", "*.fixture.example.invalid"),
+        ):
+            with self.subTest(label=label, enabled=enabled):
+                result = subprocess.run(
+                    ["bash", "-c", 'set -euo pipefail\n' + body
+                     + 'printf "%s" "$site_addresses"'],
+                    env={**os.environ, "label": label, "host_wildcard": enabled,
+                         "zone_fqdn": "fixture.example.invalid"},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout, expected)
+        self.assertIn('readiness_hosts+=("$zone_fqdn")', source)
+
     def test_ipv6_tcp_readiness_uses_supported_command_and_propagates_failure(self) -> None:
         source = (STEP / "run.sh").read_text()
         start = source.index("  curl -6 -sS --noproxy")

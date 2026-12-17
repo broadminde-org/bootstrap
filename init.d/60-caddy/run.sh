@@ -354,6 +354,31 @@ fi
 # ---------------------------------------------------------------------------
 
 wildcards="$(get_caddy_conf wildcards "")"
+host_wildcard="$(get_caddy_conf host_wildcard false)"
+case "$host_wildcard" in
+  true)
+    wildcard_hostname="$(get_host_conf hostname "")"
+    if [[ ! "$wildcard_hostname" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ || "$wildcard_hostname" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: caddy.host_wildcard requires a valid host.hostname (lowercase short DNS label, not all numeric)." >&2
+      exit 1
+    fi
+    if [[ "$(hostname)" != "$wildcard_hostname" ]]; then
+      echo "ERROR: host.hostname differs from the runtime hostname; run root-tier 01-hostname before 60-caddy." >&2
+      exit 1
+    fi
+    # Use the existing host zone slot without duplicating an explicit host label.
+    read -ra wildcard_labels <<< "$wildcards"
+    host_label_found=0
+    for label in "${wildcard_labels[@]}"; do
+      [[ "$label" != host ]] || host_label_found=1
+    done
+    if [[ "$host_label_found" -eq 0 ]]; then
+      wildcards="${wildcards:+$wildcards }host"
+    fi
+    ;;
+  false) wildcard_hostname="$(hostname)" ;;
+  *) echo "ERROR: caddy.host_wildcard must be true or false." >&2; exit 1 ;;
+esac
 
 if [[ -z "$wildcards" ]]; then
   echo "NOTE: caddy.wildcards is empty or unset — no wildcard zones configured."
@@ -385,14 +410,18 @@ else
         zone_fqdn="$base_domain"
         file_label=apex
       elif [[ "$label" == "host" ]]; then
-        zone_fqdn="$(hostname).$base_domain"
+        zone_fqdn="$wildcard_hostname.$base_domain"
       else
         zone_fqdn="$label.$base_domain"
       fi
       active_labels+=("$file_label")
       dest="$STACK_DIR/routes.d/${file_label}-wildcard.caddy"
+      site_addresses="*.$zone_fqdn"
+      if [[ "$label" == host && "$host_wildcard" == true ]]; then
+        site_addresses="$zone_fqdn, $site_addresses"
+      fi
       # shellcheck disable=SC2016  # envsubst takes a literal variable-name list
-      rendered="$(ZONE_FQDN="$zone_fqdn" SITE_ADDRESSES="*.$zone_fqdn" envsubst '$ZONE_FQDN $SITE_ADDRESSES' < "$SRC_DIR/wildcard.caddy.tmpl")"
+      rendered="$(ZONE_FQDN="$zone_fqdn" SITE_ADDRESSES="$site_addresses" envsubst '$ZONE_FQDN $SITE_ADDRESSES' < "$SRC_DIR/wildcard.caddy.tmpl")"
       if [[ ! -f "$dest" ]] || [[ "$(cat "$dest")" != "$rendered" ]]; then
         echo "$rendered" > "$dest"
         chmod 0644 "$dest"
@@ -458,7 +487,7 @@ central_json() {
     --hostname "$(hostname)" --running "$was_running_d" \
     --base-domain "$(get_caddy_conf base_domain "")" \
     --portal-mode "$(get_portal_conf mode dev)" \
-    --wildcards "$(get_caddy_conf wildcards "")" > "$STACK_DIR/central.json.new"
+    --wildcards "$wildcards" > "$STACK_DIR/central.json.new"
   if [[ ! -f "$STACK_DIR/central.json" ]] || ! cmp -s "$STACK_DIR/central.json.new" "$STACK_DIR/central.json"; then
     mv "$STACK_DIR/central.json.new" "$STACK_DIR/central.json"
   fi
@@ -636,21 +665,27 @@ if [[ "$was_running" -eq 1 ]]; then
     for label in "${wildcard_labels[@]}"; do
       case "$label" in
         '*') zone_fqdn="$base_domain" ;;
-        host) zone_fqdn="$(hostname).$base_domain" ;;
+        host) zone_fqdn="$wildcard_hostname.$base_domain" ;;
         *) zone_fqdn="$label.$base_domain" ;;
       esac
       [[ -n "$base_domain" ]] || { echo "ERROR: wildcard base domain missing" >&2; exit 1; }
+      readiness_hosts=("bootstrap-readiness.$zone_fqdn")
+      if [[ "$label" == host && "$host_wildcard" == true ]]; then
+        readiness_hosts+=("$zone_fqdn")
+      fi
+      for readiness_host in "${readiness_hosts[@]}"; do
       ready=0
       for _i in $(seq 1 18); do
         if curl -fsS --noproxy '*' --max-time 5 \
-          --resolve "bootstrap-readiness.$zone_fqdn:443:127.0.0.1" \
-          -o /dev/null "https://bootstrap-readiness.$zone_fqdn/"; then
+          --resolve "$readiness_host:443:127.0.0.1" \
+          -o /dev/null "https://$readiness_host/"; then
           ready=1
           break
         fi
         sleep 5
       done
-      [[ "$ready" -eq 1 ]] || { echo "ERROR: wildcard HTTPS not ready for $zone_fqdn" >&2; exit 1; }
+      [[ "$ready" -eq 1 ]] || { echo "ERROR: HTTPS not ready for $readiness_host" >&2; exit 1; }
+      done
     done
   fi
 fi

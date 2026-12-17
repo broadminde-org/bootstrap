@@ -180,6 +180,14 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine.claims(wildcard, managed=True)
 
+    def test_managed_host_apex_cannot_proxy_in_separate_route(self):
+        adapted = config("*.host.example.invalid")
+        apex = config("host.example.invalid", handles=[{"handler": "reverse_proxy"}])
+        adapted["apps"]["http"]["servers"]["srv0"]["routes"].extend(
+            apex["apps"]["http"]["servers"]["srv0"]["routes"])
+        with self.assertRaisesRegex(ValueError, "terminal-only"):
+            engine.claims(adapted, managed=True, placeholders_only=True)
+
     def test_merge_preserves_global_tls_and_strict_sni(self):
         global_config = {"admin": {"listen": "unix//run/caddy-admin.sock"},
                          "apps": {"tls": {"automation": {"policies": [
@@ -566,6 +574,25 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.boundary.live, {})
         self.assertEqual(registry.state()["entries"], {})
         self.assertEqual(registry.state()["legacy"], {})
+
+    def test_host_wildcard_allows_only_paired_apex(self):
+        registry = engine.Registry(self.root, self.boundary)
+        for app, names, allowed in (
+            ("host-wildcard", ["host.example.invalid", "*.host.example.invalid"], True),
+            ("host-wildcard", ["other.example.invalid", "*.host.example.invalid"], False),
+            ("dev-wildcard", ["host.example.invalid", "*.host.example.invalid"], False),
+        ):
+            with self.subTest(app=app, names=names):
+                state = copy.deepcopy(self.prior)
+                state["entries"] = {app: {"intent": "public", "snippet": "fixture {}"}}
+                adapted = config()
+                adapted["apps"]["http"]["servers"]["srv0"]["routes"][0]["match"][0]["host"] = names
+                self.boundary.adapt = lambda text: {} if text == "{}\n" else adapted
+                if allowed:
+                    registry.compile(state)
+                else:
+                    with self.assertRaises(ValueError):
+                        registry.compile(state)
 
     def test_production_compile_checks_full_combined_public_backend(self):
         state = copy.deepcopy(self.prior)

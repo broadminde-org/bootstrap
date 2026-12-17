@@ -99,6 +99,8 @@ name, or a nonexistent user is a hard error.
 The example configuration also contains `versions:` pins for `uv`, `python`,
 `kilo`, `go`, `node`, `caddy`, and exact signed-release `bmcluster`; `skills.agents` for explicit `npx skills` targets;
 and `caddy.base_domain` plus `caddy.wildcards` for wildcard zone rendering.
+Optional `caddy.host_wildcard: true` includes `<host.hostname>.<base_domain>`
+and `*.<host.hostname>.<base_domain>` for certificate coverage.
 `caddy.acme_email` is an optional contact rendered into the Caddyfile;
 `ufw.mgmt_ssh_cidr` is required when step 52 runs, with no environment/.env fallback.
 `portal.mode` (`dev` or `image`) is published with the base domain in Caddy's
@@ -110,7 +112,8 @@ tools installed; unconditional `20-python` still ensures uv and managed CPython.
 
 | Step | What it installs or configures |
 |---|---|
-| `01-apt-update-upgrade` | Refreshes apt indexes and applies pending upgrades. |
+| `01-hostname` | Reads optional `host.hostname` from the selected config; validates a short DNS label, sets static/runtime hostname, reconciles `127.0.1.1` in `/etc/hosts`, and preserves it through cloud-init. Empty/omitted leaves the host unchanged. Renaming affects hostname-specific config discovery on the next run. |
+| `02-apt-update-upgrade` | Refreshes apt indexes and applies pending upgrades. |
 | `05-packages` | Installs baseline packages from `packages.txt`, including curl, git, sudo, jq, openssl, gettext-base, direnv, and build tools. |
 | `06-playwright-deps` | Installs distro-specific shared libraries required by Chromium, Firefox, and WebKit. Unknown distros are skipped with instructions. Requires `dev`. |
 | `10-create-deploy-user` | Creates the configured non-root deploy user, home, shell, and sudo membership; applies the bootstrap password and/or enrolls `BOOTSTRAP_SSH_PUBKEY` into `authorized_keys`. Parameters come from the environment or a parsed repo-root `.env`. |

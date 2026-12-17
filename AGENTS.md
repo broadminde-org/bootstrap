@@ -98,6 +98,13 @@ Current capability map (verify against `*/.requires` files before editing):
 | `cluster` | `init.d/65-bmcluster` (independent of `docker` and `dev`) |
 | `woodpecker` | RETIRED — `init.d/45-woodpecker-local.disabled`; the local backend agent runs as the deploy user via a user systemd unit provisioned by the ci repo's `init.d/20-agent-local` |
 
+Optional `host.hostname` is applied by root `01-hostname` before
+`02-apt-update-upgrade`. Empty/omitted leaves identity unchanged; configured
+values must be lowercase short DNS labels (1-63 characters, not all numeric).
+The step reconciles `/etc/hosts` and tells installed cloud-init to preserve the
+hostname. The runner pins its config for this run; rename hostname-specific
+config files to match the new name before the next run, or use `bootstrap.conf.yml`.
+
 The conf file also has `versions:` (toolchain pins: uv, python, kilo, go,
 node, caddy — `"latest"` or exact versions; partial versions for python/go/node;
 bmcluster requires an exact release tag), `skills:` (npx skills

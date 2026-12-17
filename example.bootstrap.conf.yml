@@ -6,6 +6,15 @@
 # A hostname-specific override (<hostname>.conf.yml) is also supported
 # — it takes precedence over bootstrap.conf.yml when present.
 #
+# Optional host identity, applied by root step 01-hostname before apt setup.
+# Empty or omitted leaves the current hostname and related files unchanged.
+# Use a lowercase short DNS label, 1-63 characters; no dots or all-numeric names.
+# Cloud-init is told to preserve an explicitly configured hostname.
+# Renaming changes <hostname>.conf.yml discovery on subsequent runs: rename
+# that override file too, or keep settings in bootstrap.conf.yml.
+host:
+  hostname: ""
+
 # ── Capabilities ────────────────────────────────────────────────────────────
 #
 # Each flag controls a group of init.d steps. Steps declare required
@@ -153,7 +162,12 @@ skills:
 #                plus the special labels "*" and "host".
 #                Wildcard rendering activates only after acmedns.json holds a
 #                real acme-dns account (registered via bin/acmedns-register).
-#                Set wildcards: "" (empty) to render no zone snippets.
+#                Set wildcards: "" and host_wildcard: false for no zone snippets.
+#
+#   host_wildcard Boolean, default false. Add <host.hostname>.<base_domain>
+#                 and *.<host.hostname>.<base_domain> for certificate coverage.
+#                 using the host zone slot; requires a valid host.hostname.
+#                 Explicit "host" labels are not duplicated.
 #
 #   acme_email   Optional ACME account contact email, rendered into Caddyfile.
 #                Configure it here, not in /opt/infra/.env. Empty omits the
@@ -166,6 +180,7 @@ skills:
 caddy:
   base_domain: example.com
   wildcards: ""
+  host_wildcard: false
   acme_email: ""
 
 # Portal deployment mode. `dev` registers the host's Vite dev server with

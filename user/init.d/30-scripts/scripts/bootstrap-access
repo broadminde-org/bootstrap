@@ -181,9 +181,29 @@ stage_caddy_acme_email() {
 }
 
 stage_caddy_acmedns() {
-  local wildcards=""
+  local wildcards="" host_wildcard wildcard_hostname label host_label_found=0
+  local -a wildcard_labels
 
   wildcards="$(get_caddy_conf wildcards "")"
+  host_wildcard="$(get_caddy_conf host_wildcard false)"
+  case "$host_wildcard" in
+    true)
+      wildcard_hostname="$(get_host_conf hostname "")"
+      if [[ ! "$wildcard_hostname" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ || "$wildcard_hostname" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: caddy.host_wildcard requires a valid host.hostname." >&2
+        return 1
+      fi
+      read -ra wildcard_labels <<< "$wildcards"
+      for label in "${wildcard_labels[@]}"; do
+        [[ "$label" != host ]] || host_label_found=1
+      done
+      if [[ "$host_label_found" -eq 0 ]]; then
+        wildcards="${wildcards:+$wildcards }host"
+      fi
+      ;;
+    false) wildcard_hostname="$(hostname)" ;;
+    *) echo "ERROR: caddy.host_wildcard must be true or false." >&2; return 1 ;;
+  esac
   if [[ -z "$wildcards" ]]; then
     ok "No caddy wildcards configured; acme-dns registration not needed"
     return 0
@@ -205,11 +225,17 @@ stage_caddy_acmedns() {
 
   echo ""
   echo "Add the printed _acme-challenge CNAME record(s) to DNS:"
-  local label base_domain
+  local base_domain
   base_domain="$(get_caddy_conf base_domain)"
   for label in $wildcards; do
     if [[ "$label" == "host" ]]; then
-      echo "  _acme-challenge.$(hostname).${base_domain}  (covers *.$(hostname).${base_domain})"
+      if [[ "$host_wildcard" == true ]]; then
+        echo "  _acme-challenge.${wildcard_hostname}.${base_domain}  (covers ${wildcard_hostname}.${base_domain} and *.${wildcard_hostname}.${base_domain})"
+      else
+        echo "  _acme-challenge.${wildcard_hostname}.${base_domain}  (covers *.${wildcard_hostname}.${base_domain})"
+      fi
+    elif [[ "$label" == '*' ]]; then
+      echo "  _acme-challenge.${base_domain}  (covers *.${base_domain})"
     else
       echo "  _acme-challenge.${label}.${base_domain}  (covers *.${label}.${base_domain})"
     fi
