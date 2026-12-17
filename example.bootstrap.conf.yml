@@ -41,9 +41,17 @@
 #
 #   public  CrowdSec IPS (LAPI + iptables bouncer + Central API). Enable on
 #           internet-facing servers; disable on internal/private hosts.
+#           Step 50 creates/validates edge after Docker is running. Step 54
+#           discovers the default-bridge IPv4 gateway as the LAPI destination
+#           and edge's interface/subnet as sources; no manual LAPI address key.
+#           Step 60 consumes edge, preserving Caddy's address reservation and
+#           host-gateway mapping; unsupported host-gateway overrides are rejected.
+#           All edge containers are trusted LAPI callers; active UFW and an
+#           early gateway:8080 INPUT guard (loopback/edge only) are required.
+#           No wildcard bind or localhost translation.
 #
 #   caddy   Central Caddy reverse proxy (one per host, Docker). Installs to
-#           ~/infra/caddy via the user tier and provides a shared edge reverse
+#           /opt/infra/caddy via root tier, with /opt/infra/compose.yaml (infra), and provides a shared reverse
 #           proxy for all app stacks on the host. Snippets register via
 #           caddy-route. Requires docker. Gated on both: docker AND caddy.
 #
@@ -117,6 +125,14 @@ cluster:
   control_port: ""
   discovery: "off"
 
+# Host UFW policy. Step 52 requires an explicit SSH source CIDR; empty fails
+# before any system changes. A trusted management network is preferred.
+# Use "0.0.0.0/0" only when upstream/cloud firewall access control is intended;
+# verify that upstream policy covers every publicly reachable address family.
+# This is provisioning policy, not a check of effective cloud firewall rules.
+ufw:
+  mgmt_ssh_cidr: ""
+
 # ── Agent skills ─────────────────────────────────────────────────────────────
 # Space-separated npx skills agent targets. Supported targets are defined by
 # the skills CLI; keep this explicit to avoid installing into auto-detected
@@ -139,10 +155,9 @@ skills:
 #                real acme-dns account (registered via bin/acmedns-register).
 #                Set wildcards: "" (empty) to render no zone snippets.
 #
-#   acme_email   ACME account email for certificate issuance (expiry and
-#                revocation notices). user/init.d/60-caddy writes it into
-#                ~/infra/caddy/.env (ACME_EMAIL); leave empty to collect it
-#                interactively via ~/scripts/bootstrap-access instead.
+#   acme_email   Optional ACME account contact email, rendered into Caddyfile.
+#                Configure it here, not in /opt/infra/.env. Empty omits the
+#                email directive; certificate issuance does not require it.
 #
 #   Example:  base_domain: example.com
 #             wildcards: "* dev host"

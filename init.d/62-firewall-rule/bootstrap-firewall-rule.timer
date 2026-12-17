@@ -1,0 +1,10 @@
+[Unit]
+Description=Observe and reconcile app firewall drift (not a continuity guarantee)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+Unit=bootstrap-firewall-rule.service
+
+[Install]
+WantedBy=timers.target

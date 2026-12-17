@@ -6,7 +6,7 @@ Host provisioning for fresh Debian/Ubuntu cloud VPSes. Two tiers, each an
 | Tier | Runs as | Runner | Purpose |
 |------|---------|--------|---------|
 | root | root (via `sudo`) | `./init.sh` | Host provisioning: apt, packages, deploy user, groups, sudo, SSH hardening, ufw, fail2ban, Docker, KVM, CrowdSec |
-| user | deploy user (NOT root) | `./user/init.sh` | Per-user tooling into `$HOME`: uv/Python, Go, Node, kilo CLI, direnv, scripts, central Caddy |
+| user | deploy user (NOT root) | `./user/init.sh` | Per-user tooling into `$HOME`: uv/Python, Go, Node, kilo CLI, direnv, scripts, Caddy context |
 
 Privilege separation is strict and enforced: the root runner refuses non-root,
 the user runner refuses root. A step that needs root belongs in `init.d/`;
@@ -68,7 +68,7 @@ capability stops its steps from running but never uninstalls anything.
 # bootstrap.conf.yml  (gitignored — copy from example.bootstrap.conf.yml)
 capabilities:
   docker: true      # 50-docker, 55-lazydocker
-  caddy: true       # user/60-caddy (also requires docker → .requires lists both)
+  caddy: true       # root 60-caddy + user 60-caddy-context (both also require docker)
   kvm: false        # 57-kvm
   dev: false        # 06-playwright-deps + user/22-python-dev, user/25-go, user/39-playwright,
                     # user/97-gh-auth-instructions, user/98-npm-shared, user/99-go-shared
@@ -90,8 +90,8 @@ Current capability map (verify against `*/.requires` files before editing):
 
 | Capability | Gated steps |
 |---|---|
-| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `user/init.d/60-caddy` |
-| `caddy` | `user/init.d/60-caddy` (with `docker`) |
+| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `init.d/60-caddy`, `user/init.d/60-caddy-context` |
+| `caddy` | `init.d/60-caddy`, `user/init.d/60-caddy-context` (with `docker`) |
 | `kvm` | `init.d/57-kvm` |
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
 | `public` | `init.d/54-crowdsec` |
@@ -102,11 +102,17 @@ The conf file also has `versions:` (toolchain pins: uv, python, kilo, go,
 node, caddy — `"latest"` or exact versions; partial versions for python/go/node;
 bmcluster requires an exact release tag), `skills:` (npx skills
 agent targets), `caddy:` (wildcard zone config + `acme_email` for the ACME
-account, written to `~/infra/caddy/.env` by user/60-caddy), `github:` (host credential
+account, rendered into the Caddyfile by root/60-caddy), `ufw:` (required
+`mgmt_ssh_cidr` for step 52), `github:` (host credential
 role for the access walk), and `portal:` (`mode: dev | image`, published to
 `central.json` for app deployment steps), and `cluster:` (release trust and
 private-interface binding; required only when `cluster` is enabled).
 See `example.bootstrap.conf.yml` for the annotated template.
+
+Step 52 takes its SSH source policy only from `ufw.mgmt_ssh_cidr`, not the old
+`MGMT_SSH_CIDR` environment/.env key. Missing/empty/invalid values fail before
+mutations. All-source CIDRs must be explicit and rely on trusted upstream
+firewall access control; adding a new allowance never removes existing SSH rules.
 
 ### Python tooling
 
@@ -225,9 +231,10 @@ a missing/non-numeric `--from` operand.
 
 ## Testing
 
-No general automated test suite exists; individual steps may carry focused
-static checks. Verify provisioning behavior on a disposable VM. Every step
-must be safe to re-run. The operator manually tests both selectors:
+Focused source-owned regression tests exist; see README and adjacent `tests/`
+directories. Offline tests do not prove live firewall or packet-path behavior.
+Verify provisioning on a disposable VM as a manual operator action.
+Every step must be safe to re-run. The operator manually tests both selectors:
 
 ```bash
 sudo ./init.sh 50-docker     # single step
@@ -259,6 +266,43 @@ inventory and runs. Verify tools through their CLI and uv inventory, not Python
 imports or an `uv run` command that could create a project environment.
 
 ## Conventions
+
+- Central Caddy is root-tier `60-caddy`: one host Compose project `infra` at
+  `/opt/infra/compose.yaml`, Caddy files `/opt/infra/caddy`, assets `/opt/infra/www`.
+  User `60-caddy-context` installs skills/docs only. Root never touches `$HOME`.
+  `admins` are fully trusted host operators; Docker authorization is explicitly
+  root-equivalent. Enroll trusted accounts in both `admins` and `docker`.
+  Shared directories are setgid `2770`, atomic state/locks and secrets `0660`;
+  never make secrets world-readable or shared state root-only `0600`.
+  Enrollment requires a new login to activate both groups; plain child bash
+  inherits old groups. `newgrp admins` can activate admins when docker is already
+  active. Verify process membership with `id -nG`, not `id -nG ACCOUNT`.
+  See `docs/central-caddy.md` for manual clean deployment and volume restoration.
+
+- Docker step `50-docker` owns creation and validation of `edge` after the daemon
+  is running: retain the former step 60 random non-overlapping `/16` allocator
+  within `172.16.0.0/12`, and validate rather than replace an existing network.
+  Step 54 only discovers Docker's default-bridge IPv4 gateway as the LAPI
+  destination and edge's actual bridge interface/subnet as permitted sources;
+  no manual `CROWDSEC_LAPI_HOST_IPV4` configuration key is supported. Step 60
+  consumes edge and preserves Caddy's subnet-plus-two reservation. Caddy remains
+  edge-only with `host.docker.internal:host-gateway`; unsupported host-gateway
+  overrides are rejected. The endpoint-specific nftables INPUT guard permits
+  loopback and all edge callers only to the discovered gateway on TCP 8080,
+  with a narrow UFW allowance. There is no localhost translation. Redeployment
+  and packet-path acceptance are manual operator root-shell actions, never agent
+  actions; see `docs/central-caddy.md#manual-lapi-redeployment-and-acceptance`.
+
+- Private dev routing: see `docs/private-dev-routing.md` and its linked acceptance
+  record. Shared ingress requires a Caddy connection-source IP gate; DNS,
+  certificates and backend firewall rules alone do not make a hostname private.
+
+  Do not trust forwarded headers without explicit approval and observed evidence.
+  Unsupported private transports must fail before backend startup.
+- App firewall tooling lives in root-tier `62-firewall-rule`; it owns only its
+  dedicated nftables app table, never Docker/UFW/NetBird tables. Installing the
+  CLI or listing desired policy does not prove effective protection. Mutations
+  remain operator-only; agents must not execute sudo or use Docker as escalation.
 
 - Steps and libs carry `shellcheck` annotations; keep them clean.
 - Compare-before-write for any managed file (sudoers, profile blocks,

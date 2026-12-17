@@ -54,6 +54,10 @@ fi
 
 sync_dir_preserve "$SCRIPTS_SRC" "$SCRIPTS_DST"
 
+# Disposable fixture is source-owned; installation does not install dependencies,
+# register routes, publish ports or start services.
+sync_dir_preserve "$(dirname "$0")/tests/private-dev-fixture" "$HOME/share/bootstrap/private-dev-fixture"
+
 # ---------------------------------------------------------------------------
 # 2. Install runners into $HOME/.local/bin/
 # ---------------------------------------------------------------------------

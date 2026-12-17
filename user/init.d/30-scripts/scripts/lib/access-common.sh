@@ -88,21 +88,19 @@ file_env_value() {
 }
 
 # write_env_value <file> <name> <value> — atomically replace or add a
-# NAME=value entry, keeping the file at mode 0600. Other entries (and their
+# NAME=value entry, default mode 0600 (optional fourth argument for shared
+# admin configuration). Other entries (and their
 # order) are preserved.
 write_env_value() {
-  local file="$1" name="$2" value="$3" tmp=""
+  local file="$1" name="$2" value="$3" mode="${4:-0600}" tmp=""
 
   mkdir -p "$(dirname "$file")"
-  touch "$file"
-  chmod 600 "$file"
-
   tmp="$(mktemp "$(dirname "$file")/.env.XXXXXX")"
   trap 'rm -f "$tmp"' RETURN
 
   grep -vE "^${name}=" "$file" > "$tmp" || true
   printf '%s=%s\n' "$name" "$value" >> "$tmp"
-  chmod 600 "$tmp"
+  chmod "$mode" "$tmp"
   mv -f "$tmp" "$file"
   trap - RETURN
 }

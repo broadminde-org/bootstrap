@@ -23,7 +23,7 @@ capability that needs credentials:
   - docker: optional private GHCR access when github.packages_read or
     github.packages_write is true; package auth is stored in
     ~/.docker/config.json for pulls (and publishing when write is enabled);
-  - caddy: the ACME account email for ~/infra/caddy/.env, plus acme-dns
+  - caddy: optional caddy.acme_email in the selected bootstrap conf, plus acme-dns
     registration when the conf declares wildcard zones.
 
 Docker hosts without a private GHCR role, plus kvm and public, need no

@@ -19,6 +19,9 @@
 #     packages_write: false
 #     source_rw: false
 #
+#   ufw:                 # host firewall provisioning policy
+#     mgmt_ssh_cidr: ""  # required source network for SSH
+#
 # Replaces the former caps.sh (capabilities only, bash-regex parser) and
 # user/init.d/lib/versions.sh (versions only, standalone awk parser).
 # All sections are parsed by a single section-aware awk function.
@@ -38,6 +41,7 @@
 #   get_github_conf <key> [def]      returns github section value or default
 #   get_portal_conf <key> [def]      returns portal section value or default
 #   get_cluster_conf <key> [def]     returns cluster section value or default
+#   get_ufw_conf <key> [def]         returns ufw section value or default
 #
 # When no config_file is provided, load_conf resolves the default in order:
 #   1. $BOOTSTRAP_CONFIG_FILE (environment) — exported by both init.sh runners
@@ -67,6 +71,7 @@ declare -gA _CADDY_CONF
 declare -gA _GITHUB_CONF
 declare -gA _PORTAL_CONF
 declare -gA _CLUSTER_CONF
+declare -gA _UFW_CONF
 _CONF_LOADED=0
 
 # Infer default config path from this file's own location.
@@ -255,6 +260,10 @@ load_conf() {
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _CLUSTER_CONF["$key"]="$val"
   done < <(_parse_section "$config_file" "cluster")
+
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _UFW_CONF["$key"]="$val"
+  done < <(_parse_section "$config_file" "ufw")
 }
 
 # cap_enabled <name>
@@ -348,6 +357,21 @@ get_caddy_conf() {
 
   if [[ -v _CADDY_CONF[$key] && -n "${_CADDY_CONF[$key]}" ]]; then
     echo "${_CADDY_CONF[$key]}"
+  else
+    echo "$default"
+  fi
+}
+
+get_ufw_conf() {
+  local key="$1"
+  local default="${2:-}"
+
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+
+  if [[ -v _UFW_CONF[$key] && -n "${_UFW_CONF[$key]}" ]]; then
+    echo "${_UFW_CONF[$key]}"
   else
     echo "$default"
   fi

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
+# shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/user.sh"
 require_deploy_user
 
@@ -80,11 +82,13 @@ echo "Docker IPv6 subnet: ${DOCKER_IPV6_FIXED_CIDR} (override via DOCKER_IPV6_FI
 for pkg in docker.io docker-doc docker-compose podman-docker containerd runc; do apt-get remove -y "$pkg"; done
 
 # Configure Docker apt repository.
+# shellcheck disable=SC1091
 DISTRO=$(. /etc/os-release && echo "${ID}")
 case "$DISTRO" in
   ubuntu|debian) ;;
   *) DISTRO="ubuntu" ;;
 esac
+# shellcheck disable=SC1091
 CODENAME=$(. /etc/os-release && echo "${VERSION_CODENAME}")
 
 rm -f /etc/apt/sources.list.d/docker.list
@@ -270,6 +274,54 @@ if (( $(date -d "$(stat -c %y "$DAEMON_JSON")" +%s%N) > started_ns \
 fi
 docker info --format '{{.ServerVersion}}' >/dev/null
 echo "Docker configured and running with current daemon settings"
+
+# BEGIN edge network ownership
+# Preserve existing networks; Docker rejects overlapping pools during allocation.
+EDGE_IPV6_SUBNET=fd42:1724:0:1::/64
+EDGE_IPV6_GATEWAY=fd42:1724:0:1::1
+if ! docker network inspect edge >/dev/null 2>&1; then
+  candidates=({16..31})
+  edge_created=0
+  while ((${#candidates[@]})); do
+    index=$((RANDOM % ${#candidates[@]}))
+    octet=${candidates[$index]}
+    unset 'candidates[index]'
+    candidates=("${candidates[@]}")
+    if network_result=$(docker network create edge --driver bridge --ipv6 --subnet "172.${octet}.0.0/16" --gateway "172.${octet}.0.1" --subnet "$EDGE_IPV6_SUBNET" --gateway "$EDGE_IPV6_GATEWAY" 2>&1); then
+      echo "Created docker network: edge (172.${octet}.0.0/16, gateway 172.${octet}.0.1)"
+      edge_created=1
+      break
+    elif [[ "$network_result" == *"Pool overlaps"* ]]; then
+      echo "Subnet 172.${octet}.0.0/16 overlaps; trying another"
+    else
+      echo "$network_result" >&2
+      exit 1
+    fi
+  done
+  if (( ! edge_created )); then
+    echo "ERROR: no available /16 subnet within 172.16.0.0/12" >&2
+    exit 1
+  fi
+fi
+edge_json=$(docker network inspect edge)
+jq -e --arg v6 "$EDGE_IPV6_SUBNET" --arg gw "$EDGE_IPV6_GATEWAY" '
+  .[0].EnableIPv6 == true and
+  ([.[0].IPAM.Config[] | select(.Subnet == $v6 and .Gateway == $gw)] | length == 1)
+' <<< "$edge_json" >/dev/null || {
+  echo 'ERROR: existing edge does not match the main dual-stack IPv6 configuration.' >&2
+  echo '       Schedule downtime for all attached applications and migrate manually; never replace an attached network.' >&2
+  exit 1
+}
+jq -e '.[0] | .Driver == "bridge" and .Scope == "local" and .Internal == false' <<< "$edge_json" >/dev/null || {
+  echo 'ERROR: edge must be a local, non-internal bridge network' >&2; exit 1;
+}
+edge_subnet=$(jq -er '[.[0].IPAM.Config[] | .Subnet | select(contains(":") | not)] | if length == 1 then .[0] else error("expected one edge IPv4 subnet") end' <<< "$edge_json")
+edge_gateway=$(jq -er '[.[0].IPAM.Config[] | .Gateway | select(type == "string" and (contains(":") | not))] | if length == 1 then .[0] else error("expected one edge IPv4 gateway") end' <<< "$edge_json")
+python3 -c 'import ipaddress,sys; n=ipaddress.IPv4Network(sys.argv[1]); g=ipaddress.IPv4Address(sys.argv[2]); assert n.is_private and not n.is_loopback and not n.is_link_local; assert n.num_addresses >= 4 and g in n and g not in (n.network_address,n.broadcast_address,n[2])' "$edge_subnet" "$edge_gateway"
+edge_bridge=$(jq -er '.[0] | .Options["com.docker.network.bridge.name"] // ("br-" + (.Id[0:12]))' <<< "$edge_json")
+[[ "$edge_bridge" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || { echo 'ERROR: invalid edge bridge' >&2; exit 1; }
+echo "Validated edge network: $edge_subnet (gateway $edge_gateway)"
+# END edge network ownership
 
 # ---------------------------------------------------------------------------
 # Post-condition: verify daemon.json parses and contains the expected

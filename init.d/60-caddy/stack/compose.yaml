@@ -1,0 +1,51 @@
+# Central Caddy — one edge reverse proxy per host.
+# Host project at /opt/infra/compose.yaml; installed by root-tier init.d/60-caddy.
+name: infra
+
+services:
+  caddy:
+    build:
+      context: ./caddy
+      dockerfile: Dockerfile
+      args:
+        CADDY_VERSION: ${CADDY_VERSION:?Run root init.sh 60-caddy to set the Caddy version}
+    image: caddy-custom:latest
+    pull_policy: build
+    container_name: caddy
+    restart: unless-stopped
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--resume"]
+    ports:
+      - "0.0.0.0:80:80"
+      - "[::]:80:80"
+      - "0.0.0.0:443:443"
+      - "[::]:443:443"
+    environment:
+      CROWDSEC_BOUNCER_KEY: "${CROWDSEC_BOUNCER_KEY:-}"
+      TZ: "${TZ:-UTC}"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/acmedns.json:/etc/caddy/acmedns.json:ro
+      - ./caddy/logs:/data/logs
+      - ./www:/srv/www:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--unix-socket", "/run/caddy-admin.sock", "http://localhost/config/"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+    networks:
+      edge:
+        ipv4_address: "${CADDY_EDGE_IPV4:?Run root init.sh 60-caddy to set the Caddy address}"
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  edge:
+    external: true
+    name: edge

@@ -1,0 +1,15 @@
+[Unit]
+Description=Read-only live bootstrap app firewall inspection socket
+
+[Socket]
+ListenStream=/run/bootstrap-firewall/status.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0666
+DirectoryMode=0755
+Backlog=16
+RemoveOnStop=yes
+Service=bootstrap-firewall-status.service
+
+[Install]
+WantedBy=sockets.target

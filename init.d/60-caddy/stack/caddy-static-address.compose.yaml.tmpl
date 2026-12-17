@@ -1,0 +1,7 @@
+# Operator-rendered override for a root-configured stable Caddy caller identity.
+# Render CADDY_EDGE_IPV4 explicitly; do not use the current dynamic IP as proof.
+services:
+  caddy:
+    networks:
+      edge:
+        ipv4_address: ${CADDY_EDGE_IPV4}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Authoritative live firewall preflight for app %i
+Requires=bootstrap-firewall-rule.service
+After=bootstrap-firewall-rule.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/firewall-rule check-live %i
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=CAP_NET_ADMIN

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
+# shellcheck disable=SC1091
+. "$(dirname "$0")/../lib/conf.sh"
+load_conf
 
 # 52-ufw — Install ufw, disable LLMNR, and stage + enable firewall rules.
 #
@@ -14,7 +18,8 @@
 #
 #   3. Stages firewall rules:
 #        - default deny incoming / default allow outgoing
-#        - SSH allowed on TCP 22 from any IPv4 and IPv6 source
+#        - SSH allowed from ufw.mgmt_ssh_cidr in the selected bootstrap conf
+#          (required; 0.0.0.0/0 explicitly delegates restriction upstream)
 #        - Port 5355 TCP/UDP blocked (belt-and-suspenders LLMNR block)
 #
 #   4. Enables ufw non-interactively after staging the SSH allow rule.
@@ -27,6 +32,20 @@
 # application layer (Caddy for 80/443, NetBird for 3478).
 #
 # Run as root (sudo ./init.sh 52-ufw).
+
+# BEGIN management SSH config
+MGMT_SSH_CIDR="$(get_ufw_conf mgmt_ssh_cidr "")"
+if [[ -z "$MGMT_SSH_CIDR" ]]; then
+  echo "ERROR: ufw.mgmt_ssh_cidr is not set in the selected bootstrap config." >&2
+  echo "       Set an explicit SSH source CIDR; use 0.0.0.0/0 only with trusted upstream access control." >&2
+  exit 1
+fi
+# Normalize the network so staged-rule verification matches UFW's representation.
+if ! MGMT_SSH_CIDR=$(python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1], strict=False); print(n.network_address if n.num_addresses == 1 else n)' "$MGMT_SSH_CIDR"); then
+  echo "ERROR: ufw.mgmt_ssh_cidr must be one valid IPv4 or IPv6 network." >&2
+  exit 1
+fi
+# END management SSH config
 
 echo "=== 52-ufw: installing ufw ==="
 apt-get install -y ufw
@@ -77,7 +96,7 @@ fi
 
 ufw default deny incoming
 ufw default allow outgoing
-ufw allow 22/tcp comment 'SSH'
+ufw allow from "$MGMT_SSH_CIDR" to any port 22 proto tcp comment 'SSH from management network'
 ufw deny 5355/tcp comment 'Block LLMNR (systemd-resolved, host-only)'
 ufw deny 5355/udp comment 'Block LLMNR (systemd-resolved, host-only)'
 
@@ -101,13 +120,18 @@ ufw show added
 # ---------------------------------------------------------------------------
 
 echo ""
-echo "=== 52-ufw: enabling ufw ==="
-ufw --force enable
-status="$(ufw status verbose)"
-printf '%s\n' "$status"
-if ! grep -q 'Status: active' <<< "$status" ||
-   ! grep -Eq '^22/tcp[[:space:]]+ALLOW IN[[:space:]]+Anywhere' <<< "$status" ||
-   ! grep -Eq '^22/tcp \(v6\)[[:space:]]+ALLOW IN[[:space:]]+Anywhere \(v6\)' <<< "$status"; then
-  echo 'ERROR: UFW must be active with unrestricted IPv4 and IPv6 SSH rules' >&2
+if ufw status 2>/dev/null | grep -q 'Status: active'; then
+  echo "ufw is already active."
+elif ufw show added | grep -qF "from $MGMT_SSH_CIDR to any port 22 proto tcp" ||
+    { [[ "$MGMT_SSH_CIDR" == 0.0.0.0/0 || "$MGMT_SSH_CIDR" == ::/0 ]] &&
+      ufw show added | grep -Fxq "ufw allow 22/tcp comment 'SSH from management network'"; }; then
+  echo "=== 52-ufw: SSH rule verified staged — enabling ufw ==="
+  ufw --force enable
+  ufw status verbose
+else
+  echo "ERROR: SSH allow rule for $MGMT_SSH_CIDR not found in 'ufw show added'." >&2
+  echo "       Refusing to enable ufw — doing so would lock out SSH." >&2
+  echo "       Staged rules were:" >&2
+  ufw show added >&2
   exit 1
 fi

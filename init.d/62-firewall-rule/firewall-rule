@@ -1,0 +1,1107 @@
+#!/usr/bin/python3 -I
+"""Root operator firewall registry. No third-party or user helper imports."""
+
+import argparse
+import copy
+import fcntl
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import selectors
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from typing import Callable
+
+
+TABLE = "bootstrap_apps"
+MARKER = "bootstrap firewall-rule version 1"
+REGISTRY = "/var/lib/bootstrap-firewall-rule"
+CONFIG = "/etc/bootstrap-firewall-rule/operator.json"
+CACHE = "/var/cache/bootstrap-firewall-rule"
+DOCKER_CONFIG = "/etc/bootstrap-firewall-rule/docker-empty"
+STATUS_SOCKET = "/run/bootstrap-firewall/status.sock"
+REQUEST_LIMIT = 1024
+SOCKET_TIMEOUT = 5
+LIMIT = 262144
+NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
+IFACE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}\Z")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
+
+
+class Refusal(ValueError):
+    """Unsafe, corrupt, unsupported, or unavailable state."""
+
+
+def object_pairs(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Refusal("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def decode(data: bytes) -> dict:
+    if len(data) > LIMIT:
+        raise Refusal("JSON exceeds size limit")
+    try:
+        value = json.loads(data, object_pairs_hook=object_pairs,
+                           parse_constant=lambda _: (_ for _ in ()).throw(
+                               Refusal("non-finite JSON number")))
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise Refusal("invalid JSON") from exc
+    if not isinstance(value, dict):
+        raise Refusal("JSON object required")
+    return value
+
+
+def encode(value: dict) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def seal(value: dict) -> dict:
+    if "integrity" in value:
+        raise Refusal("already sealed payload")
+    return dict(value, integrity={"version": 1,
+                                 "sha256": hashlib.sha256(encode(value)).hexdigest()})
+
+
+def unseal(value: dict) -> dict:
+    if not isinstance(value, dict) or "integrity" not in value:
+        raise Refusal("missing persisted integrity")
+    integrity = value["integrity"]
+    keys(integrity, {"version", "sha256"})
+    if (type(integrity["version"]) is not int or integrity["version"] != 1 or
+            not isinstance(integrity["sha256"], str) or
+            not re.fullmatch(r"[a-f0-9]{64}", integrity["sha256"])):
+        raise Refusal("invalid persisted integrity")
+    payload = {k: v for k, v in value.items() if k != "integrity"}
+    expected = hashlib.sha256(encode(payload)).hexdigest()
+    if not hmac.compare_digest(integrity["sha256"], expected):
+        raise Refusal("persisted checksum mismatch; keep effective protection")
+    return payload
+
+
+def keys(value: dict, expected: set) -> None:
+    if not isinstance(value, dict) or set(value) != expected:
+        raise Refusal("missing or unknown fields")
+
+
+def identifier(value: str) -> str:
+    if not isinstance(value, str) or not NAME.fullmatch(value):
+        raise Refusal("invalid app/owner identifier")
+    return value
+
+
+def interface(value: str) -> str:
+    if not isinstance(value, str) or not IFACE.fullmatch(value):
+        raise Refusal("invalid ingress interface")
+    return value
+
+
+def port(value: int) -> int:
+    if type(value) is not int or not 1 <= value <= 65535 or value in (80, 443):
+        raise Refusal("invalid port or reserved public shared 80/443")
+    return value
+
+
+def sources(value: list) -> list[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= 64:
+        raise Refusal("explicit nonempty bounded allowlist required")
+    networks = []
+    for entry in value:
+        if not isinstance(entry, str) or "%" in entry or len(entry) > 43:
+            raise Refusal("CIDR string required")
+        try:
+            network = ipaddress.ip_network(entry, strict=True)
+        except ValueError as exc:
+            raise Refusal("canonical IP/CIDR required") from exc
+        minimum = 24 if network.version == 4 else 64
+        if network.prefixlen < minimum or network.is_multicast or network.is_unspecified:
+            raise Refusal("broad/multicast/unspecified sources forbidden")
+        if network.overlaps(ipaddress.ip_network(
+                "0.0.0.0/8" if network.version == 4 else "::/128")):
+            raise Refusal("unspecified source range forbidden")
+        if any(network.overlaps(old) for old in networks if old.version == network.version):
+            raise Refusal("duplicate/overlapping sources")
+        networks.append(network)
+    return sorted(str(n) for n in networks)
+
+
+def operator_config(value: dict) -> dict:
+    keys(value, {"version", "caddy_address", "caddy_interface"})
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise Refusal("unsupported operator config version")
+    if not isinstance(value["caddy_address"], str) or "%" in value["caddy_address"]:
+        raise Refusal("static Caddy address must be a string")
+    try:
+        address = ipaddress.ip_address(value["caddy_address"])
+    except (ValueError, TypeError) as exc:
+        raise Refusal("invalid static Caddy address") from exc
+    if address.is_unspecified or address.is_multicast or address.is_loopback:
+        raise Refusal("invalid static Caddy caller identity")
+    return {"version": 1, "caddy_address": str(address),
+            "caddy_interface": interface(value["caddy_interface"])}
+
+
+def policy(value: dict, app: str, config: dict | None) -> dict:
+    if not isinstance(value, dict):
+        raise Refusal("policy object required")
+    required = {"version", "app", "owner", "purpose", "protocol", "port",
+                "ingress_interface", "allowed_sources"}
+    publication = value.get("purpose") == "docker_published_backend"
+    keys(value, required | ({"destination", "translated_port"} if publication else set()))
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise Refusal("unsupported policy version")
+    if identifier(value["app"]) != identifier(app):
+        raise Refusal("app argument does not match policy")
+    identifier(value["owner"])
+    if value["protocol"] != "tcp":
+        raise Refusal("only TCP supported")
+    port(value["port"])
+    interface(value["ingress_interface"])
+    normalized = dict(value, allowed_sources=sources(value["allowed_sources"]))
+    if publication:
+        port(value["translated_port"])
+        if not isinstance(value["destination"], str) or "%" in value["destination"]:
+            raise Refusal("publication destination must be an IP string")
+        try:
+            ipaddress.ip_address(value["destination"])
+        except (ValueError, TypeError) as exc:
+            raise Refusal("publication destination must be an IP") from exc
+        raise Refusal("Docker publication/direct-routing unsupported; do not start backend")
+    if value["purpose"] not in ("overlay_host_service", "caddy_host_backend"):
+        raise Refusal("unsupported purpose")
+    if value["purpose"] == "caddy_host_backend":
+        if config is None:
+            raise Refusal("root static Caddy caller config required")
+        if value["ingress_interface"] != config["caddy_interface"]:
+            raise Refusal("Caddy ingress must match operator bridge identity")
+        address = ipaddress.ip_address(config["caddy_address"])
+        expected = str(ipaddress.ip_network(str(address)))
+        if normalized["allowed_sources"] != [expected]:
+            raise Refusal("Caddy allowlist must be exactly operator reserved IP; no gateway/subnet")
+    return normalized
+
+
+def safe_read(path: str, *, trusted: bool = False, public: bool = False) -> bytes:
+    """Walk all components without symlinks and bound a regular-file read."""
+    if not os.path.isabs(path) or any(p in (".", "..") for p in path.split("/")):
+        raise Refusal("absolute non-traversing path required")
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        raise Refusal("file path required")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            st = os.fstat(fd)
+            if trusted and (st.st_uid != 0 or st.st_mode & 0o022):
+                raise Refusal("untrusted directory")
+        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                          dir_fd=fd)
+        try:
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
+                raise Refusal("bounded regular file required")
+            if trusted and (st.st_uid != 0 or stat.S_IMODE(st.st_mode) != (
+                    0o644 if public else 0o600)):
+                raise Refusal("wrong trusted file owner/mode")
+            data = bytearray()
+            while len(data) <= LIMIT:
+                chunk = os.read(file_fd, min(65536, LIMIT + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if len(data) > LIMIT:
+                raise Refusal("JSON exceeds size limit")
+            return bytes(data)
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(fd)
+
+
+class Store:
+    """Fixed root-owned storage; tests inject a separate storage object."""
+
+    def __init__(self, path: str = REGISTRY, mode: int = 0o700) -> None:
+        # Parent traversal uses the same nofollow trust checks as file reads.
+        self.path = path
+        self.fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in path.strip("/").split("/"):
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                              dir_fd=self.fd)
+                os.close(self.fd)
+                self.fd = nxt
+                st = os.fstat(self.fd)
+                if st.st_uid != 0 or st.st_mode & 0o022:
+                    raise Refusal("untrusted storage directory")
+            if stat.S_IMODE(os.fstat(self.fd).st_mode) != mode:
+                raise Refusal("incorrect registry directory mode")
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def read(self, name: str) -> dict | None:
+        try:
+            return decode(safe_read(self.path + "/" + name, trusted=True,
+                                    public=self.path == CACHE))
+        except FileNotFoundError:
+            return None
+
+    def write(self, name: str, value: dict) -> None:
+        data = encode(value)
+        if len(data) > LIMIT:
+            raise Refusal("registry exceeds bounded size")
+        temporary = ".stage-" + uuid.uuid4().hex
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o644 if self.path == CACHE else 0o600, dir_fd=self.fd)
+        try:
+            os.fchmod(fd, 0o644 if self.path == CACHE else 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.rename(temporary, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            os.fsync(self.fd)
+        except BaseException:
+            # Leave bounded root-owned stage files for operator investigation.
+            raise
+
+    def remove(self, name: str) -> None:
+        os.unlink(name, dir_fd=self.fd)
+        os.fsync(self.fd)
+
+    def initialize(self, state: dict, nft) -> None:
+        # Lock creation is the exclusive, no-retry initialization claim. A crash
+        # leaves it present and requires operator investigation, not a fallback.
+        if self.read("state.json") is not None or self.read("journal.json") is not None:
+            raise Refusal("registry already exists")
+        if nft.live() is not None:
+            raise Refusal("live owned table already exists")
+        fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=self.fd)
+        try:
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+            os.fsync(self.fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if (self.read("state.json") is not None or self.read("journal.json") is not None or
+                    nft.live() is not None):
+                raise Refusal("initialization requires absent state/journal/live owned table")
+            self.write("state.json", seal(state))
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def lock(self, exclusive: bool = True):
+        fd = os.open("lock", (os.O_RDWR if exclusive else os.O_RDONLY) |
+                     os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=self.fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o600:
+                raise Refusal("untrusted lock")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else
+                            fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise Refusal("registry busy; no live observation available") from exc
+            yield
+        finally:
+            os.close(fd)
+
+
+def empty_state(config: dict | None) -> dict:
+    return {"version": 1, "generation": 0, "config": config, "apps": {}}
+
+
+def validate_state(value: dict, config: dict | None) -> dict:
+    keys(value, {"version", "generation", "config", "apps"})
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise Refusal("unsupported registry version")
+    if type(value["generation"]) is not int or value["generation"] < 0:
+        raise Refusal("invalid registry generation")
+    if value["config"] != config:
+        raise Refusal("operator identity changed; stop backends before controlled migration")
+    if not isinstance(value["apps"], dict) or len(value["apps"]) > 128:
+        raise Refusal("invalid app registry")
+    occupied = set()
+    for app, entry in value["apps"].items():
+        identifier(app)
+        keys(entry, {"policy", "tombstone"})
+        if type(entry["tombstone"]) is not bool:
+            raise Refusal("invalid tombstone")
+        normalized = policy(entry["policy"], app, config)
+        if normalized != entry["policy"]:
+            raise Refusal("noncanonical registry policy")
+        endpoint = normalized["port"]
+        if endpoint in occupied:
+            raise Refusal("global host TCP port already owned, including other family/address")
+        occupied.add(endpoint)
+    return value
+
+
+def validate_transition(journal: dict, config: dict | None, current: dict) -> dict:
+    keys(journal, {"version", "previous", "candidate", "action", "app"})
+    if type(journal["version"]) is not int or journal["version"] != 1:
+        raise Refusal("invalid journal version")
+    prior = validate_state(journal["previous"], config)
+    candidate = validate_state(journal["candidate"], config)
+    if (candidate["generation"] != prior["generation"] + 1 or
+            current not in (prior, candidate)):
+        raise Refusal("journal/registry generation conflict")
+    action, app = journal["action"], journal["app"]
+    before, after = prior["apps"], candidate["apps"]
+    if not set(before) <= set(after):
+        raise Refusal("journal cannot delete prior app ownership")
+    for name, entry in before.items():
+        if any(entry["policy"][key] != after[name]["policy"][key]
+               for key in ("owner", "port", "purpose")):
+            raise Refusal("journal cannot migrate owner/port/purpose")
+    if action == "reconcile":
+        if app is not None or before != after:
+            raise Refusal("invalid reconciliation transition")
+    elif action in ("register", "deregister"):
+        identifier(app)
+        if app not in after or set(after) - set(before) - {app}:
+            raise Refusal("invalid journal app transition")
+        if any(after[name] != entry for name, entry in before.items() if name != app):
+            raise Refusal("journal changes unrelated app")
+        if action == "register":
+            if after[app]["tombstone"]:
+                raise Refusal("register must explicitly activate same owned endpoint")
+        elif (app not in before or not after[app]["tombstone"] or
+              before[app]["policy"] != after[app]["policy"]):
+            raise Refusal("deregister must preserve policy and retain deny tombstone")
+    else:
+        raise Refusal("invalid journal action")
+    return candidate
+
+
+def match(left: dict, right) -> dict:
+    return {"match": {"op": "==", "left": left, "right": right}}
+
+
+def rules(state: dict) -> list[dict]:
+    """Return allows end this base chain, never bypass later managers."""
+    result = [{"family": "inet", "table": TABLE, "chain": "input",
+               "expr": [match({"meta": {"key": "iifname"}}, "lo"), {"return": None}],
+               "comment": "bootstrap:local-trust"}]
+    for app, entry in sorted(state["apps"].items()):
+        p = entry["policy"]
+        # TCP payload matching implies the protocol; nft removes a redundant l4proto match.
+        tcp = [match({"payload": {"protocol": "tcp", "field": "dport"}}, p["port"])]
+        if not entry["tombstone"]:
+            for source in p["allowed_sources"]:
+                network = ipaddress.ip_network(source)
+                address = str(network.network_address)
+                right = (address if network.prefixlen == network.max_prefixlen else
+                         {"prefix": {"addr": address, "len": network.prefixlen}})
+                expr = tcp + [match({"meta": {"key": "iifname"}}, p["ingress_interface"]),
+                              match({"payload": {"protocol": "ip" if network.version == 4 else "ip6",
+                                                    "field": "saddr"}},
+                                    right), {"return": None}]
+                result.append({"family": "inet", "table": TABLE, "chain": "input",
+                               "expr": expr, "comment": app + ":allow"})
+        # Port denial has no family/address/interface qualification: no alternate path.
+        result.append({"family": "inet", "table": TABLE, "chain": "input",
+                       "expr": tcp + [{"drop": None}], "comment": app + ":deny"})
+    return result
+
+
+def objects(state: dict) -> list[dict]:
+    return [{"table": {"family": "inet", "name": TABLE, "comment": MARKER}},
+            *[{"chain": {"family": "inet", "table": TABLE, "name": name,
+                         "type": "filter", "hook": name, "prio": -10, "policy": "accept"}}
+              for name in ("input", "forward")],
+            *[{"rule": rule} for rule in rules(state)]]
+
+
+def transaction(state: dict, exists: bool) -> dict:
+    commands = ([{"delete": {"table": {"family": "inet", "name": TABLE}}}]
+                if exists else [])
+    result = {"nftables": commands + [{"add": obj} for obj in objects(state)]}
+    if len(encode(result)) > LIMIT:
+        raise Refusal("complete candidate nft transaction exceeds bounded size")
+    return result
+
+
+def effective_objects(value: dict) -> list[dict]:
+    if set(value) != {"nftables"} or not isinstance(value["nftables"], list):
+        raise Refusal("invalid nft JSON")
+    result = []
+    for obj in value["nftables"]:
+        if not isinstance(obj, dict):
+            raise Refusal("invalid nft JSON object")
+        if "metainfo" in obj:
+            continue
+        if len(obj) != 1 or next(iter(obj)) not in ("table", "chain", "rule"):
+            raise Refusal("unexpected owned-table object")
+        kind = next(iter(obj))
+        if not isinstance(obj[kind], dict):
+            raise Refusal("invalid nft JSON object body")
+        body = dict(obj[kind])
+        body.pop("handle", None)
+        body.pop("index", None)
+        if kind == "chain":
+            # nft versions may emit an empty flags list for ordinary base chains.
+            if body.get("flags") == []:
+                body.pop("flags")
+        result.append({kind: body})
+    # nft emits rules adjacent to their chains. Keep per-chain rule order.
+    tables = [o for o in result if "table" in o]
+    chains = sorted((o for o in result if "chain" in o),
+                    key=lambda o: (o["chain"].get("name") != "input",
+                                   o["chain"].get("name", "")))
+    return tables + chains + [o for o in result if "rule" in o]
+
+
+class Nft:
+    def __init__(self, deadline=None, clock=time.monotonic) -> None:
+        self.deadline, self.clock = deadline, clock
+
+    def run(self, args: list[str], data: dict | None = None) -> bytes:
+        try:
+            proc = subprocess.run(["/usr/sbin/nft", *args], input=encode(data) if data else None,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=ENV, timeout=20 if self.deadline is None else
+                                  min(20, remaining(self.deadline, self.clock)), check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Refusal("nft unavailable; keep backend stopped") from exc
+        if proc.returncode:
+            raise Refusal("nft rejected command; protection retained where present: "
+                          + proc.stderr.decode(errors="replace")[:1000])
+        if len(proc.stdout) > LIMIT:
+            raise Refusal("nft output exceeds bounded size")
+        return proc.stdout
+
+    def live(self) -> list[dict] | None:
+        # Query tables first so unavailable is never confused with absence.
+        tables = decode(self.run(["-j", "list", "tables"]))
+        if not isinstance(tables.get("nftables"), list):
+            raise Refusal("invalid nft tables response")
+        present = False
+        for obj in tables["nftables"]:
+            if not isinstance(obj, dict):
+                raise Refusal("invalid nft tables object")
+            table = obj.get("table", {})
+            if not isinstance(table, dict):
+                raise Refusal("invalid nft table body")
+            if table.get("family") == "inet" and table.get("name") == TABLE:
+                present = True
+        if not present:
+            return None
+        live = effective_objects(decode(self.run(["-j", "list", "table", "inet", TABLE])))
+        table = next((o["table"] for o in live if "table" in o), {})
+        if table.get("comment") != MARKER:
+            raise Refusal("table name occupied without bootstrap ownership marker")
+        return live
+
+    def check(self, candidate: dict) -> None:
+        self.run(["-j", "-c", "-f", "-"], candidate)
+
+    def apply(self, candidate: dict) -> None:
+        self.run(["-j", "-f", "-"], candidate)
+
+    def ruleset(self) -> dict:
+        timeout = 20 if self.deadline is None else min(20, remaining(self.deadline, self.clock))
+        return bounded_json_command(["/usr/sbin/nft", "-j", "list", "ruleset"], timeout)
+
+
+def bounded_json_command(command: list[str], timeout: float) -> dict:
+    """Drain bounded stdout/stderr without buffering an unbounded host ruleset."""
+    deadline = time.monotonic() + timeout
+    try:
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=ENV) as process:
+            output = bytearray()
+            error_size = 0
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ, True)
+                    selector.register(process.stderr, selectors.EVENT_READ, False)
+                    while selector.get_map():
+                        events = selector.select(remaining(deadline))
+                        if not events:
+                            raise Refusal("read-only command deadline exceeded")
+                        for key, _ in events:
+                            chunk = os.read(key.fileobj.fileno(), 65536)
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                            elif key.data:
+                                output.extend(chunk)
+                            else:
+                                error_size += len(chunk)
+                            if len(output) > LIMIT or error_size > LIMIT:
+                                raise Refusal("read-only command output exceeds bound")
+                process.wait(timeout=remaining(deadline))
+                if process.returncode:
+                    raise Refusal("read-only topology command unavailable")
+                return decode(bytes(output))
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refusal("read-only topology command unavailable") from exc
+
+
+def no_dnat_conflict(value: dict, protected_port: int) -> None:
+    """Exclude interception of the protected TCP port, not all NAT or routing."""
+    # Audited xt callbacks do not rewrite original-direction destination fields.
+    # Stateful matches and source NAT are not claims of purity or isolation.
+    common_matches = {"addrtype", "comment", "conntrack", "set"}
+    common_targets = {"LOG", "NFLOG", "REJECT", "MASQUERADE"}
+    native_statements = {"match", "counter", "accept", "drop", "continue", "return",
+                         "jump", "goto", "reject", "log", "limit", "quota", "notrack",
+                         "snat", "masquerade"}
+    if not isinstance(value.get("nftables"), list):
+        raise Refusal("unavailable DNAT classification")
+    for obj in value["nftables"]:
+        if not isinstance(obj, dict):
+            raise Refusal("invalid ruleset object")
+        rule = obj.get("rule")
+        if rule is None:
+            continue
+        if not isinstance(rule, dict) or not isinstance(rule.get("expr"), list):
+            raise Refusal("invalid ruleset rule")
+        expressions = rule["expr"]
+        translations = []
+        for index, expression in enumerate(expressions):
+            if not isinstance(expression, dict) or len(expression) != 1:
+                raise Refusal("invalid ruleset expression")
+            if "match" in expression:
+                m = expression["match"]
+                if (not isinstance(m, dict) or set(m) != {"op", "left", "right"} or
+                        not isinstance(m["op"], str) or
+                        m["op"] not in ("==", "!=", "<", ">", "<=", ">=", "in")):
+                    raise Refusal("invalid native match expression")
+            if "xt" in expression:
+                xt = expression["xt"]
+                if (not isinstance(xt, dict) or set(xt) != {"type", "name"} or
+                        not isinstance(xt["type"], str) or not isinstance(xt["name"], str) or
+                        rule.get("family") not in ("ip", "ip6")):
+                    raise Refusal("unsupported xt schema or family; activation unsupported")
+                matches = common_matches | ({"icmp"} if rule["family"] == "ip" else {"icmp6", "hl", "rt"})
+                targets = common_targets | ({"CHECKSUM"} if rule["family"] == "ip" else set())
+                if xt == {"type": "target", "name": "DNAT"}:
+                    translations.append(index)
+                elif not ((xt["type"] == "match" and xt["name"] in matches) or
+                          (xt["type"] == "target" and xt["name"] in targets)):
+                    raise Refusal("unsupported xt extension; activation unsupported")
+            elif "dnat" in expression or "redirect" in expression:
+                translations.append(index)
+            elif "mangle" in expression:
+                assignment = expression["mangle"]
+                if (not isinstance(assignment, dict) or set(assignment) != {"key", "value"} or
+                        rule.get("family") not in ("ip", "ip6", "inet") or
+                        type(assignment["value"]) is not int):
+                    raise Refusal("unsupported native assignment schema")
+                # Marks can affect routing, but do not rewrite destination fields;
+                # MSS changes only the TCP option, not protocol or transport ports.
+                if assignment["key"] in ({"meta": {"key": "mark"}}, {"ct": {"key": "mark"}}):
+                    if not 0 <= assignment["value"] <= 0xffffffff:
+                        raise Refusal("invalid native mark assignment")
+                elif assignment["key"] == {"tcp option": {"name": "maxseg", "field": "size"}}:
+                    if not 1 <= assignment["value"] <= 65535:
+                        raise Refusal("invalid TCP MSS assignment")
+                else:
+                    raise Refusal("destination/protocol mutation unsupported")
+            elif "tproxy" in expression:
+                raise Refusal("destination/protocol mutation or interception unsupported")
+            elif next(iter(expression)) not in native_statements:
+                raise Refusal("unsupported native expression; activation unsupported")
+
+        for index in translations:
+            prefix = expressions[:index]
+            # Exclusion must precede each target. Unknown operations/control flow
+            # cannot be waived by a later predicate or an unrelated safe xt name.
+            if any(next(iter(e)) not in ("match", "counter", "xt") for e in prefix):
+                raise Refusal("unsupported expression before translation")
+            if any(e.get("xt", {}).get("type") == "target" and
+                   e["xt"]["name"] not in ("LOG", "NFLOG") for e in prefix if "xt" in e):
+                raise Refusal("unsupported target before translation")
+            original_ports = []
+            for expression in prefix:
+                m = expression.get("match", {})
+                if isinstance(m, dict) and m.get("left") == {"payload": {"protocol": "tcp", "field": "dport"}}:
+                    if (set(m) != {"op", "left", "right"} or m["op"] != "==" or
+                            type(m["right"]) is not int or not 1 <= m["right"] <= 65535):
+                        raise Refusal("unknown/dynamic translated TCP port; activation unsupported")
+                    original_ports.append(m["right"])
+            if any(isinstance(e.get("match"), dict) and
+                   e["match"].get("left") == {"meta": {"key": "l4proto"}} and
+                   e["match"].get("op") == "==" and
+                   e["match"].get("right") in ("udp", 17) for e in prefix):
+                continue  # Validate the prefix before using UDP to exclude TCP.
+            if len(original_ports) != 1:
+                raise Refusal("unknown/dynamic translated TCP port; activation unsupported")
+            if original_ports[0] == protected_port:
+                raise Refusal("DNAT conflicts with native host port")
+
+
+def static_caddy_identity(networks: dict, network: dict, config: dict) -> None:
+    """Require a reservation, not merely the current ephemeral container IP."""
+    if not isinstance(networks, dict) or len(networks) != 1:
+        raise Refusal("Caddy must have exactly one supported bridge attachment")
+    attachment = next(iter(networks.values()))
+    if not isinstance(attachment, dict):
+        raise Refusal("invalid Caddy attachment")
+    network_id = attachment.get("NetworkID")
+    if not isinstance(network_id, str) or not re.fullmatch(r"[a-f0-9]{64}", network_id):
+        raise Refusal("invalid Caddy network identity")
+    reservation = attachment.get("IPAMConfig")
+    if (not isinstance(reservation, dict) or
+            reservation.get("IPv4Address") != config["caddy_address"] or
+            attachment.get("IPAddress") != config["caddy_address"] or
+            ipaddress.ip_address(config["caddy_address"]).version != 4):
+        raise Refusal("Caddy static IPv4 reservation unproved; activation unsupported")
+    if (not isinstance(network, dict) or network.get("Id") != network_id or
+            network.get("Driver") != "bridge" or not isinstance(network.get("Options"), dict)):
+        raise Refusal("Caddy network is not a proved bridge")
+    bridge = network["Options"].get("com.docker.network.bridge.name", "br-" + network_id[:12])
+    if bridge != config["caddy_interface"]:
+        raise Refusal("Caddy bridge differs from root interface identity")
+
+
+class NativeTopology:
+    """Fixed read-only native topology boundary; offline tests inject functions."""
+
+    def __init__(self, nft) -> None:
+        self.nft = nft
+
+    def docker(self, args: list[str]) -> dict:
+        directory = Store(DOCKER_CONFIG)
+        try:
+            if os.listdir(directory.fd):
+                raise Refusal("Docker inspection config must remain empty")
+        finally:
+            os.close(directory.fd)
+        timeout = 10 if self.nft.deadline is None else min(10, remaining(self.nft.deadline, self.nft.clock))
+        return bounded_json_command(
+            ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
+             "--config", DOCKER_CONFIG, *args], timeout)
+
+    def check(self, p: dict, config: dict | None) -> None:
+        if p["purpose"] not in ("overlay_host_service", "caddy_host_backend"):
+            raise Refusal("activation transport unsupported")
+        if p["ingress_interface"] == "lo":
+            raise Refusal("loopback cannot be the private ingress interface")
+        try:
+            socket.if_nametoindex(p["ingress_interface"])
+        except OSError as exc:
+            raise Refusal("ingress interface absent") from exc
+        no_dnat_conflict(self.nft.ruleset(), p["port"])
+        if p["purpose"] == "caddy_host_backend":
+            if config is None:
+                raise Refusal("Caddy root identity absent")
+            networks = self.docker(["inspect", "caddy", "--format",
+                                    "{{json .NetworkSettings.Networks}}"])
+            if not isinstance(networks, dict) or len(networks) != 1:
+                raise Refusal("Caddy bridge attachment unsupported")
+            attachment = next(iter(networks.values()))
+            network_id = attachment.get("NetworkID") if isinstance(attachment, dict) else None
+            if not isinstance(network_id, str) or not re.fullmatch(r"[a-f0-9]{64}", network_id):
+                raise Refusal("Caddy network identity unavailable")
+            network = self.docker(["network", "inspect", network_id, "--format",
+                                   '{"Id":{{json .Id}},"Driver":{{json .Driver}},"Options":{{json .Options}}}'])
+            static_caddy_identity(networks, network, config)
+
+
+class Controller:
+    """Inject storage/nft objects in offline tests, never via privileged CLI/env."""
+
+    def __init__(self, store, nft, config: dict | None, cache=None, topology=None) -> None:
+        self.store, self.nft, self.config, self.cache = store, nft, config, cache
+        self.topology = NativeTopology(nft).check if topology is None else topology
+
+    def desired(self) -> dict:
+        value = self.store.read("state.json")
+        if value is None:
+            # Only an explicitly installed initial registry may be used.
+            raise Refusal("missing desired registry; do not clear existing protection")
+        return validate_state(unseal(value), self.config)
+
+    def journal(self, current: dict) -> dict | None:
+        value = self.store.read("journal.json")
+        if value is None:
+            return None
+        payload = unseal(value)
+        validate_transition(payload, self.config, current)
+        return payload
+
+    def report(self, state: dict) -> dict:
+        report = {"version": 1, "observed_at": int(time.time()), "desired": state,
+                  "pending_journal": False,
+                  "effective": None, "drift": None, "authoritative": True}
+        try:
+            report["pending_journal"] = self.store.read("journal.json") is not None
+            self.journal(state)
+            live = self.nft.live()
+            report["effective"] = live
+            report["effective_drift"] = live != objects(state)
+            report["drift"] = report["effective_drift"] or report["pending_journal"]
+            report["status"] = "drift" if report["drift"] else "converged"
+        except Refusal as exc:
+            report.update(status="unavailable", error=str(exc), authoritative=False)
+        return report
+
+    def finish(self, candidate: dict) -> None:
+        live = self.nft.live()
+        tx = transaction(candidate, live is not None)
+        self.nft.check(tx)
+        self.nft.apply(tx)
+        if self.nft.live() != objects(candidate):
+            raise Refusal("post-apply effective drift; journal retained, backend must stay stopped")
+        self.store.write("state.json", seal(candidate))
+        if self.cache is not None:
+            snapshot = self.report(candidate)
+            snapshot.update(authoritative=False, observed_status=snapshot["status"],
+                            status="cached-not-authoritative", drift=None,
+                            warning="stale possible; live socket/root inspection required")
+            self.cache.write("status.json", snapshot)
+        self.store.remove("journal.json")
+
+    def recover(self) -> None:
+        previous = self.desired()  # corruption never becomes empty rules
+        journal = self.journal(previous)
+        if journal is None:
+            return
+        candidate = validate_transition(journal, self.config, previous)
+        # Durable intent is roll-forward. Never replay a whole historical host ruleset.
+        self.finish(candidate)
+
+    def mutate(self, action: str, app: str | None = None, value: dict | None = None) -> dict:
+        with self.store.lock():
+            self.recover()
+            previous = self.desired()
+            candidate = copy.deepcopy(previous)
+            if action == "register":
+                p = policy(value, app, self.config)
+                old = candidate["apps"].get(app)
+                if old and (old["policy"]["owner"] != p["owner"] or
+                            old["policy"]["port"] != p["port"] or
+                            old["policy"]["purpose"] != p["purpose"]):
+                    raise Refusal("owner/port/purpose migration unsupported; tombstone old endpoint")
+                candidate["apps"][app] = {"policy": p, "tombstone": False}
+            elif action == "deregister":
+                if app not in candidate["apps"]:
+                    raise Refusal("unknown app")
+                candidate["apps"][app]["tombstone"] = True
+            elif action != "reconcile":
+                raise Refusal("unknown mutation")
+            validate_state(candidate, self.config)
+            live = self.nft.live()
+            tx = transaction(candidate, live is not None)
+            self.nft.check(tx)  # fail before durable intent on syntax/backend failure
+            if candidate == previous and live == objects(candidate):
+                return self.report(previous)
+            candidate["generation"] += 1
+            journal = {"version": 1, "previous": previous, "candidate": candidate,
+                       "action": action, "app": app}
+            validate_transition(journal, self.config, previous)
+            self.store.write("journal.json", seal(journal))
+            self.finish(candidate)
+            return self.report(candidate)
+
+    def inspect(self, app: str | None = None, *, explain: bool = False) -> dict:
+        with self.store.lock(False):
+            state = self.desired()
+            if app is not None and app not in state["apps"]:
+                raise Refusal("unknown app")
+            report = self.report(state)
+            if app is None:
+                return report
+            entry = state["apps"][app]
+            status = "protected" if report["status"] == "converged" else report["status"]
+            if status == "protected" and entry["tombstone"]:
+                status = "drift"
+            identity = None
+            if status == "protected":
+                try:
+                    self.topology(entry["policy"], self.config)
+                    if entry["policy"]["purpose"] == "caddy_host_backend":
+                        identity = {"address": self.config["caddy_address"],
+                                    "interface": self.config["caddy_interface"]}
+                except (Refusal, OSError) as exc:
+                    if explain:
+                        raise Refusal("native topology check failed: " + str(exc)) from exc
+                    status = "unavailable"
+            return {"version": 1, "app": app, "status": status,
+                    "authoritative": report["authoritative"] and status != "unavailable",
+                    "observed_at": report["observed_at"], "policy": entry["policy"],
+                    "tombstone": entry["tombstone"], "caller_identity": identity,
+                    "pending_journal": report["pending_journal"]}
+
+    def check_live(self, app: str) -> dict:
+        result = self.inspect(app, explain=True)
+        if result["pending_journal"] or result["status"] != "protected":
+            raise Refusal("no authoritative live protection; refuse backend activation")
+        if result["tombstone"]:
+            raise Refusal("app is deny tombstone; refuse backend activation")
+        return result
+
+
+def load_config() -> dict | None:
+    """Read root identity afresh; a changed identity refuses registry use."""
+    try:
+        return operator_config(decode(safe_read(CONFIG, trusted=True)))
+    except FileNotFoundError:
+        return None
+
+
+def unavailable_status(app: str | None = None) -> dict:
+    return {"version": 1, "app": app, "status": "unavailable",
+            "authoritative": False, "observed_at": int(time.time()),
+            "policy": None, "tombstone": None, "caller_identity": None,
+            "pending_journal": None}
+
+
+def status_request(data: bytes, factory: Callable[[], Controller],
+                   deadline=None, clock=time.monotonic) -> dict:
+    """Single read-only app request. Never expose other apps or registry errors."""
+    app = None
+    try:
+        if len(data) > REQUEST_LIMIT:
+            raise Refusal("request exceeds bound")
+        request = decode(data)
+        keys(request, {"app"})
+        app = identifier(request["app"])
+        controller = factory()
+        if deadline is not None:
+            remaining(deadline, clock)
+            controller.nft.deadline, controller.nft.clock = deadline, clock
+        response = controller.inspect(app)
+        if deadline is not None:
+            remaining(deadline, clock)
+        return response
+    except (Refusal, OSError):
+        return unavailable_status(app)
+
+
+def remaining(deadline: float, clock=time.monotonic) -> float:
+    budget = deadline - clock()
+    if budget <= 0:
+        raise Refusal("total request deadline exceeded")
+    return budget
+
+
+def receive_frame(connection, limit: int, deadline=None, clock=time.monotonic) -> bytes:
+    """One newline-delimited bounded JSON frame per connection."""
+    data = bytearray()
+    if deadline is None:
+        deadline = clock() + SOCKET_TIMEOUT
+    while len(data) <= limit:
+        connection.settimeout(remaining(deadline, clock))
+        chunk = connection.recv(min(65536, limit + 1 - len(data)))
+        remaining(deadline, clock)
+        if not chunk:
+            raise Refusal("incomplete socket frame")
+        data.extend(chunk)
+        if len(data) > limit:
+            raise Refusal("socket frame exceeds bound")
+        if b"\n" in data:
+            if data.count(b"\n") != 1 or not data.endswith(b"\n"):
+                raise Refusal("exactly one socket frame required")
+            return bytes(data[:-1])
+    raise Refusal("socket frame exceeds bound")
+
+
+def verify_socket_path() -> None:
+    """Reject writable parents, symlinks, and non-root replacement endpoints."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in ("run", "bootstrap-firewall"):
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                          dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            st = os.fstat(fd)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                raise Refusal("untrusted socket directory")
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o755:
+            raise Refusal("incorrect socket directory mode")
+        st = os.stat("status.sock", dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o666:
+            raise Refusal("untrusted status socket")
+    finally:
+        os.close(fd)
+
+
+def peer_credentials(connection) -> tuple[int, int, int]:
+    return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET,
+                                                    socket.SO_PEERCRED, 12))
+
+
+def handle_status_connection(connection, factory: Callable[[], Controller],
+                             clock=time.monotonic) -> None:
+    deadline = clock() + SOCKET_TIMEOUT
+    try:
+        pid, uid, gid = peer_credentials(connection)
+        if pid <= 0 or uid < 0 or gid < 0:
+            raise Refusal("invalid peer credentials")
+        # All local users may read one app's public policy. No mutation verbs.
+        response = status_request(receive_frame(connection, REQUEST_LIMIT, deadline, clock),
+                                  factory, deadline, clock)
+    except (Refusal, OSError, struct.error):
+        response = unavailable_status()
+    data = encode(response)
+    if len(data) > LIMIT:
+        data = encode(unavailable_status())
+    try:
+        connection.settimeout(remaining(deadline, clock))
+    except Refusal:
+        return  # Close rather than deliver a late observation or extend the budget.
+    connection.sendall(data)
+
+
+def serve_status(factory: Callable[[], Controller]) -> None:
+    """Only a fixed, root-owned systemd-activated listening descriptor is used."""
+    verify_socket_path()
+    with socket.socket(fileno=os.dup(3)) as listener:
+        if (listener.family != socket.AF_UNIX or listener.type != socket.SOCK_STREAM or
+                listener.getsockname() != STATUS_SOCKET or
+                listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1 or
+                os.fstat(listener.fileno()).st_uid != 0):
+            raise Refusal("root systemd status socket activation required")
+        while True:
+            connection, _ = listener.accept()
+            with connection:
+                try:
+                    handle_status_connection(connection, factory)
+                except OSError:
+                    # A disconnected observer cannot alter desired/effective state.
+                    continue
+
+
+def socket_inspect(app: str) -> dict:
+    """Query the root observer, with no cached-state fallback."""
+    identifier(app)
+    deadline = time.monotonic() + SOCKET_TIMEOUT
+    verify_socket_path()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(remaining(deadline))
+        connection.connect(STATUS_SOCKET)
+        _, uid, _ = peer_credentials(connection)
+        if uid != 0:
+            raise Refusal("status observer is not root")
+        connection.settimeout(remaining(deadline))
+        connection.sendall(encode({"app": app}))
+        response = decode(receive_frame(connection, LIMIT, deadline))
+    keys(response, {"version", "app", "status", "authoritative", "observed_at",
+                    "policy", "tombstone", "caller_identity", "pending_journal"})
+    if (type(response["version"]) is not int or response["version"] != 1 or
+            response["app"] != app or response["status"] not in ("protected", "drift", "unavailable") or
+            type(response["authoritative"]) is not bool or
+            type(response["observed_at"]) is not int):
+        raise Refusal("invalid live observer response")
+    if response["status"] == "protected" and (
+            not response["authoritative"] or response["tombstone"] is not False or
+            response["pending_journal"] is not False or not isinstance(response["policy"], dict)):
+        raise Refusal("inconsistent live protection response")
+    return response
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("add", "register", "validate", "preview"):
+        p = sub.add_parser(name)
+        p.add_argument("app")
+        p.add_argument("policy_file")
+    for name in ("deregister", "inspect", "check-live"):
+        p = sub.add_parser(name)
+        p.add_argument("app")
+        if name == "inspect":
+            p.add_argument("--json", action="store_true", required=True)
+    sub.add_parser("list")
+    sub.add_parser("reconcile")
+    sub.add_parser("serve-status")
+    initialize = sub.add_parser("initialize")
+    initialize.add_argument("initial_template")
+    args = parser.parse_args()
+    try:
+        if os.geteuid() != 0:
+            if args.command != "inspect":
+                raise Refusal("root operator required (no sudo grants installed)")
+            try:
+                response = socket_inspect(args.app)
+            except (Refusal, OSError):
+                response = unavailable_status(args.app)
+            print(encode(response).decode(), end="")
+            return 0 if response["status"] != "unavailable" else 1
+        os.environ.clear()
+        os.environ.update(ENV)
+        os.umask(0o077)
+        if args.command == "serve-status":
+            store = Store()
+            serve_status(lambda: Controller(store, Nft(), load_config()))
+            return 0
+        if args.command == "inspect":
+            output = status_request(encode({"app": args.app}),
+                                    lambda: Controller(Store(), Nft(), load_config()))
+            print(encode(output).decode(), end="")
+            return 0 if output["status"] != "unavailable" else 1
+        config = load_config()
+        controller = Controller(Store(), Nft(), config, Store(CACHE, 0o755))
+        if args.command == "initialize":
+            template = decode(safe_read(args.initial_template))
+            keys(template, {"version", "apps"})
+            if (type(template["version"]) is not int or template["version"] != 1 or
+                    not isinstance(template["apps"], dict) or template["apps"]):
+                raise Refusal("only the version-1 empty initialization template is accepted")
+            state = validate_state(empty_state(config), config)
+            controller.store.initialize(state, controller.nft)
+            output = {"version": 1, "status": "initialized-not-live", "authoritative": False}
+        elif args.command in ("add", "validate", "preview", "register"):
+            value = decode(safe_read(args.policy_file))
+            p = policy(value, args.app, config)
+            if args.command in ("validate", "preview"):
+                with controller.store.lock(False):
+                    state = copy.deepcopy(controller.desired())
+                    old = state["apps"].get(args.app)
+                    if old and any(old["policy"][k] != p[k] for k in ("owner", "port", "purpose")):
+                        raise Refusal("owner/port/purpose migration unsupported")
+                    state["apps"][args.app] = {"policy": p, "tombstone": False}
+                    validate_state(state, config)
+                    output = {"policy": p, "nonmutating": True,
+                              "live_backend_validated": False}
+                    if args.command == "preview":
+                        output["owned_objects"] = objects(state)
+            else:
+                output = controller.mutate("register", args.app, p)
+                if args.command == "add":
+                    try:
+                        output = controller.check_live(identifier(args.app))
+                    except (Refusal, OSError) as exc:
+                        raise Refusal("policy remains registered; backend activation refused: "
+                                      + str(exc)) from exc
+        elif args.command in ("deregister", "reconcile"):
+            output = controller.mutate(args.command, getattr(args, "app", None))
+        elif args.command == "check-live":
+            output = controller.check_live(identifier(args.app))
+        else:
+            output = controller.inspect()
+        print(encode(output).decode(), end="")
+        return 0
+    except (Refusal, OSError) as exc:
+        print("firewall-rule: " + str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -27,6 +27,10 @@ set -euo pipefail
 # DEV_PRE_UP_CMD (optional) runs once at the start of `dev up`, from the
 # project root — for project-specific dev-time setup (e.g. removing a stale
 # production frontend build so the dev backend doesn't serve it).
+# DEV_PRIVATE_MODE=1 (or true) requests explicit host_tcp frontend-only startup
+# with live Caddy-only protection inspection, pinned port and explicit hostname.
+# Unset, 0, or false retains legacy behavior; unsupported modes fail closed.
+# This runner never registers routes or firewall policy.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEVD_DIR="${SCRIPT_DIR}/dev.d"
@@ -52,6 +56,29 @@ if [[ ! -f "$PROJECT_DIR/docker-compose.yml" \
   echo "Error: not a project root: $PROJECT_DIR" >&2
   echo "  (looked for docker-compose.yml, .air.toml, backend/.air.toml, pyproject.toml, backend/pyproject.toml, $FRONTEND_DIR/package.json)" >&2
   exit 1
+fi
+
+# Refuse before hooks, step dispatch, or stale-port cleanup. A mock preflight
+# cannot establish runtime transport visibility or continuous protection.
+if [[ "${1:-}" == "up" || "${1:-}" == "start" ]]; then
+  case "${DEV_PRIVATE_MODE:-}" in
+    ""|0|false) ;;
+    1|true)
+      if [[ "${DEV_PRIVATE_TRANSPORT:-}" != "host_tcp" ]]; then
+        echo "Error: private transport or continuous backend protection is unsupported without explicit host_tcp configuration." >&2
+        echo "Cached status and preflight assertions cannot authorize startup." >&2
+        exit 1
+      fi
+      node "$DEVD_DIR/private-preflight.mjs" "$PROJECT_DIR" || exit 1
+      export DEV_HMR_HOST="$DEV_PRIVATE_HOSTNAME" DEV_HMR_PROTOCOL=wss DEV_HMR_CLIENT_PORT=443
+      export FRONTEND_HMR_HOST="$DEV_PRIVATE_HOSTNAME" FRONTEND_HMR_PROTOCOL=wss FRONTEND_HMR_CLIENT_PORT=443
+      ;;
+    *)
+      echo "Error: DEV_PRIVATE_MODE startup is unsupported: no verified private transport or continuous backend protection contract is implemented." >&2
+      echo "Do not start a private backend with this runner. Establish and implement verified Caddy reachability, caller isolation, and IPv4/IPv6 protection first; preflight assertions cannot authorize startup." >&2
+      exit 1
+      ;;
+  esac
 fi
 
 DETECTED_APP="$(basename "$PROJECT_DIR")"
@@ -80,7 +107,7 @@ FRONTEND_PORT="${FRONTEND_PORT:-}"
 FRONTEND_DEV_HOST="${FRONTEND_DEV_HOST:-::}"
 
 if [[ -n "${DEV_CADDY_HOST_PREFIX:-}" && -z "${FRONTEND_HMR_HOST:-}" ]]; then
-  caddy_config="$HOME/infra/caddy/central.json"
+  caddy_config="/opt/infra/caddy/central.json"
   if [[ ! -f "$caddy_config" ]]; then
     echo "Error: DEV_CADDY_HOST_PREFIX requires $caddy_config" >&2; exit 1
   fi
@@ -108,7 +135,7 @@ source "$DEVD_DIR/common.sh"
 # --- Status ---
 show_status() {
   local host infra_up=false backend_up=false vite_up=false
-  local backend_port="" vite_port="" svc svc_json
+  local backend_port="" vite_port="" svc svc_json vite_probe_host
   local -a infra_svcs=()
   host=$(hostname)
 
@@ -134,8 +161,10 @@ show_status() {
       && curl -sf "http://localhost:${backend_port}${DEV_HEALTH_PATH:-/healthz}" >/dev/null 2>&1; then
     backend_up=true
   fi
+  vite_probe_host="${FRONTEND_DEV_HOST:-localhost}"
+  case "$vite_probe_host" in ::|0.0.0.0) vite_probe_host=localhost ;; esac
   if [[ -n "$vite_port" && "$vite_port" =~ ^[0-9]+$ ]] \
-      && bash -c "exec 3<>/dev/tcp/localhost/${vite_port}" 2>/dev/null; then
+      && bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$vite_probe_host" "$vite_port" 2>/dev/null; then
     vite_up=true
   fi
 

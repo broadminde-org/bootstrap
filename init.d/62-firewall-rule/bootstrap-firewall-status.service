@@ -1,0 +1,17 @@
+[Unit]
+Description=Root read-only app firewall status observer
+Requires=bootstrap-firewall-status.socket
+After=bootstrap-firewall-status.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/firewall-rule serve-status
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK

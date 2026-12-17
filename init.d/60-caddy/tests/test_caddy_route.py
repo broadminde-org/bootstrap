@@ -1,0 +1,870 @@
+"""Injected stdlib source tests. NOT actual-adapter or packet-path acceptance.
+
+Run only with separate execution authorization:
+uv run --no-project python -m unittest discover -s init.d/60-caddy/tests -v
+Only the installed-launcher --help regression defines a launcher subprocess.
+No Docker daemon, host registry or runtime mock env switches.
+Scratch is retained for provisioned tmpfiles cleanup.
+"""
+
+import copy
+import fcntl
+import importlib.util
+import io
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager, redirect_stdout
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parents[1] / "stack/bin/caddy_route.py"
+SPEC = importlib.util.spec_from_file_location("route_engine", SOURCE)
+engine = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(engine)
+
+
+def private_policy():
+    return {"version": 1, "hostname": "app.example.invalid",
+            "allowed_sources": ["192.0.2.10/32", "2001:db8::10/128"],
+            "upstream": {"transport": "edge_tcp", "host": "app", "port": 5173}}
+
+
+def config(host="app.example.invalid", handles=None):
+    return {"apps": {"http": {"servers": {"srv0": {
+        "listen": [":443"], "routes": [{"match": [{"host": [host]}],
+        "handle": handles or [{"handler": "static_response", "status_code": 200}],
+        "terminal": True}]}}}}}
+
+
+def recorded_config(state):
+    """Known adapted-shape fixture, not a substitute for the real adapter."""
+    routes = []
+    for entry in state["entries"].values():
+        if entry["intent"] == "public":
+            host = entry["snippet"].split()[0]
+            handles = [{"handler": "static_response", "status_code": 200}]
+        else:
+            p = entry["policy"]
+            host = p["hostname"]
+            denial = {"handler": "static_response", "status_code": 403}
+            if entry["intent"] == "deny":
+                handles = [denial]
+            else:
+                target = p["upstream"]["host"]
+                target = f"[{target}]" if ":" in target else target
+                dial = f"{target}:{p['upstream']['port']}"
+                handles = [{"handler": "subroute", "routes": [
+                    {"match": [{"remote_ip": {"ranges": p["allowed_sources"]}}],
+                     "group": "g0", "handle": [{"handler": "reverse_proxy",
+                                                  "upstreams": [{"dial": dial}]}]},
+                    {"group": "g0", "handle": [denial]}]}]
+        routes.extend(config(host, handles)["apps"]["http"]["servers"]["srv0"]["routes"])
+    return {"fixture": copy.deepcopy(state), "apps": {"http": {"servers": {
+        "srv0": {"listen": [":443"], "strict_sni_host": True, "routes": routes}}}}}
+
+
+class Boundary:
+    """Transactions use prebuilt adapted JSON; no pretend Caddy parser."""
+    def __init__(self):
+        self.live = {}
+        self.failures = 0
+        self.ambiguous = False
+        self.loads = []
+
+    def effective(self):
+        return copy.deepcopy(self.live)
+
+    def load(self, value):
+        self.loads.append(copy.deepcopy(value))
+        if self.failures:
+            self.failures -= 1
+            if self.ambiguous:
+                self.live = copy.deepcopy(value)
+            raise engine.RouteError("injected load failure")
+        self.live = copy.deepcopy(value)
+
+
+class SchemaTests(unittest.TestCase):
+    def test_example(self):
+        example = SOURCE.parent.parent / "private-policy.example.json"
+        engine.policy(engine.decode(engine.snapshot(example)))
+
+    def test_strict_schema(self):
+        variants = []
+        for key, value in [("version", True), ("version", 2),
+                           ("hostname", "APP.example.invalid"),
+                           ("hostname", "app.example.invalid."),
+                           ("hostname", "https://app.example.invalid"),
+                           ("hostname", "*.example.invalid"),
+                           ("hostname", "app.example.invalid:443"),
+                           ("allowed_sources", []),
+                           ("allowed_sources", ["192.0.2.1/24"])]:
+            p = private_policy()
+            p[key] = value
+            variants.append(p)
+        p = private_policy()
+        p["unknown"] = 1
+        variants.append(p)
+        for value in variants:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                engine.policy(value)
+        with self.assertRaises(ValueError):
+            engine.decode(b'{"version":1,"version":1}')
+
+    def test_broad_overlay_sources_preserve_gate(self):
+        for source in ["100.64.0.0/10", "10.0.0.0/8", "fd00::/8", "2001:db8::/32"]:
+            with self.subTest(source=source):
+                p = private_policy()
+                p["allowed_sources"] = [source]
+                normalized = engine.policy(p)
+                self.assertEqual(normalized["allowed_sources"], [source])
+                text = engine.private_snippet({"intent": "private", "policy": normalized})
+                self.assertIn(f"remote_ip {source}", text)
+                self.assertIn('respond "Forbidden" 403', text)
+
+    def test_transports_and_injection(self):
+        p = private_policy()
+        for target in ["app:8080", "app\nrespond 200", "app.invalid", "${SECRET}"]:
+            p["upstream"]["host"] = target
+            with self.assertRaises(ValueError):
+                engine.policy(p)
+        p["upstream"] = {"transport": "host_tcp", "host": "192.0.2.20", "port": 5173}
+        self.assertEqual(engine.policy(p)["upstream"]["host"], "192.0.2.20")
+        p["upstream"]["host"] = "0.0.0.0"
+        with self.assertRaises(ValueError):
+            engine.policy(p)
+        p["upstream"]["host"] = 3221226004
+        with self.assertRaises(ValueError):
+            engine.policy(p)
+
+    def test_generated_all_paths_gate(self):
+        entry = {"intent": "private", "policy": engine.policy(private_policy())}
+        text = engine.private_snippet(entry)
+        self.assertIn("remote_ip", text)
+        self.assertNotIn("header", text)
+        self.assertNotIn("path", text)
+        self.assertLess(text.index("handle @authorized"), text.index("reverse_proxy"))
+        self.assertTrue(text.endswith(' respond "Forbidden" 403\n }\n}\n'))
+        entry["intent"] = "deny"
+        self.assertNotIn("reverse_proxy", engine.private_snippet(entry))
+
+    def test_semantic_gate_rejects_ungated_proxy(self):
+        entry = {"intent": "private", "policy": engine.policy(private_policy())}
+        handlers = [{"handler": "subroute", "routes": [
+            {"match": [{"remote_ip": {"ranges": entry["policy"]["allowed_sources"]}}],
+             "group": "g0", "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "app:5173"}]}]},
+            {"group": "g0", "handle": [{"handler": "static_response", "status_code": 403}]}]}]
+        engine.assert_gate(config(handles=handlers), entry)
+        handlers[0]["routes"][0].pop("match")
+        with self.assertRaises(ValueError):
+            engine.assert_gate(config(handles=handlers), entry)
+
+    def test_host_claims_listener_catchall_wildcard(self):
+        self.assertEqual(engine.claims(config()), {"app.example.invalid"})
+        for mutate in [lambda s: s.update(listen=[":8443"]),
+                       lambda s: s["routes"][0].pop("match"),
+                       lambda s: s.update(trusted_proxies={"source": "static"})]:
+            c = config()
+            mutate(c["apps"]["http"]["servers"]["srv0"])
+            with self.assertRaises(ValueError):
+                engine.claims(c)
+        wildcard = config("*.example.invalid")
+        with self.assertRaises(ValueError):
+            engine.claims(wildcard)
+        engine.claims(wildcard, managed=True)
+        wildcard["apps"]["http"]["servers"]["srv0"]["routes"][0]["handle"] = [{"handler": "reverse_proxy"}]
+        with self.assertRaises(ValueError):
+            engine.claims(wildcard, managed=True)
+
+    def test_merge_preserves_global_tls_and_strict_sni(self):
+        global_config = {"admin": {"listen": "unix//run/caddy-admin.sock"},
+                         "apps": {"tls": {"automation": {"policies": [
+                             {"issuers": [{"module": "acme", "email": "operator@example.invalid"}]}]}}}}
+        merged = engine.merge(global_config, config())
+        self.assertEqual(merged["apps"]["tls"], global_config["apps"]["tls"])
+        self.assertTrue(merged["apps"]["http"]["servers"]["srv0"]["strict_sni_host"])
+        self.assertEqual(merged["admin"], global_config["admin"])
+
+    def test_merge_enables_request_logs_and_removes_site_overrides(self):
+        global_config = {"logging": {"logs": {
+            "access": {"writer": {"output": "file", "filename": "/data/logs/access.log"},
+                       "encoder": {"format": "json"}, "include": ["http.log.access"]},
+            "default": {"writer": {"output": "stderr"}, "exclude": ["http.log.access"]}}}}
+        for intent in ("public", "private", "deny"):
+            with self.subTest(intent=intent):
+                state = {"entries": {"app": {"intent": intent,
+                    "snippet": "app.example.invalid { respond 200 }",
+                    "policy": engine.policy(private_policy())}}}
+                app_config = {"apps": recorded_config(state)["apps"]}
+                servers = app_config["apps"]["http"]["servers"]
+                servers["srv1"] = copy.deepcopy(servers["srv0"])
+                for server in servers.values():
+                    server["logs"] = {"skip_hosts": ["app.example.invalid"],
+                        "skip_unmapped_hosts": True, "should_log_credentials": True,
+                        "logger_names": {"app.example.invalid": ["other"]}}
+                original = copy.deepcopy(app_config)
+                merged = engine.merge(global_config, app_config)
+                self.assertEqual(merged["logging"], global_config["logging"])
+                self.assertEqual(app_config, original)
+                for name, server in merged["apps"]["http"]["servers"].items():
+                    self.assertEqual(server["logs"], {"default_logger_name": "access"})
+                    self.assertTrue(server["strict_sni_host"])
+                    self.assertEqual(server["routes"], original["apps"]["http"]["servers"][name]["routes"])
+                    if intent != "public":
+                        engine.assert_gate({"apps": {"http": {"servers": {name: server}}}},
+                                           state["entries"]["app"])
+
+    def test_empty_merge_does_not_create_http_server(self):
+        global_config = {"admin": {"listen": "unix//run/caddy-admin.sock"},
+                         "logging": {"logs": {"access": {"include": ["http.log.access"]}}}}
+        self.assertEqual(engine.merge(global_config, {}), global_config)
+
+    def test_request_logging_variable_overrides_rejected_nested(self):
+        for variable, value in (("log_skip", True), ("log_skip", False),
+                                ("access_logger_names", []),
+                                ("access_logger_names", ["other"])):
+            with self.subTest(variable=variable, value=value):
+                site = config(handles=[{"handler": "subroute", "routes": [
+                    {"handle": [{"handler": "vars", variable: value}]}]}])
+                with self.assertRaisesRegex(ValueError, "logging is centrally owned"):
+                    engine.claims(site)
+        self.assertEqual(engine.claims(config(handles=[
+            {"handler": "vars", "ordinary": "value"},
+            {"handler": "static_response", "status_code": 200}])), {"app.example.invalid"})
+
+    def test_global_template_separates_runtime_and_request_namespaces(self):
+        text = (SOURCE.parent.parent / "Caddyfile.tmpl").read_text()
+        self.assertIn("log default {\n\t\toutput stderr", text)
+        self.assertIn("exclude http.log.access", text)
+        self.assertIn("log access {", text)
+        self.assertIn("output file /data/logs/access.log", text)
+        self.assertIn("include http.log.access", text)
+        self.assertEqual(text.count("format json"), 2)
+        self.assertIn("roll_size 100mb", text)
+        self.assertIn("roll_keep 5", text)
+
+    def test_public_host_tcp_alias_ports_and_dynamic_forms(self):
+        for dial in ("host.docker.internal:5173", "192.0.2.20:5173",
+                     "other.example.invalid:5173", "[2001:db8::20]:5173"):
+            with self.subTest(dial=dial), self.assertRaises(ValueError):
+                engine.public_upstreams({"handler": "reverse_proxy", "upstreams": [{"dial": dial}]}, {5173})
+        self.assertEqual(engine.public_upstreams({"handler": "reverse_proxy", "upstreams": [
+            {"dial": "host.docker.internal:8080"}]}, {5173}),
+            [{"host": "host.docker.internal", "port": 8080}])
+        for proxy in ({"dynamic_upstreams": {"source": "srv"}},
+                      {"upstreams": [{"dial": "{http.request.host}:8080"}]},
+                      {"upstreams": [{"dial": "host.docker.internal:{env.PORT}"}]},
+                      {"upstreams": [{"dial": "service:8080", "lookup_srv": True}]},
+                      {"upstreams": [{"dial": "unix//run/backend.sock"}]},
+                      {"upstreams": []}):
+            proxy["handler"] = "reverse_proxy"
+            with self.subTest(proxy=proxy), self.assertRaises(ValueError):
+                engine.public_upstreams(proxy, {5173})
+        # No private native-backend reservation: unresolved legacy proxies
+        # remain supported, with no endpoint-resolution security claim.
+        self.assertEqual(engine.public_upstreams({"handler": "reverse_proxy",
+                         "dynamic_upstreams": {}}, set()), [{"unresolved": True}])
+
+    def test_full_registry_host_tcp_denied_tombstone_reserves_port(self):
+        state = {"version": 1, "entries": {}, "legacy": {}}
+        p = engine.policy(private_policy())
+        p["upstream"] = {"transport": "host_tcp", "host": "192.0.2.20", "port": 5173}
+        state["entries"]["private"] = {"intent": "deny", "policy": p}
+        c = recorded_config(state)
+        public = config("public.example.invalid", [{"handler": "subroute", "routes": [
+            {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "host.docker.internal:5173"}]}]}]}])
+        c["apps"]["http"]["servers"]["srv0"]["routes"].extend(
+            public["apps"]["http"]["servers"]["srv0"]["routes"])
+        with self.assertRaises(ValueError):
+            engine.assert_public_backend_ownership(state, c)
+        for node in engine.walk(c):
+            if node.get("handler") == "reverse_proxy":
+                node["upstreams"][0]["dial"] = "host.docker.internal:8080"
+        engine.assert_public_backend_ownership(state, c)
+        state["entries"]["private"]["policy"]["upstream"]["transport"] = "edge_tcp"
+        self.assertEqual(engine.host_tcp_ports(state), set())
+
+
+class TransactionTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path.home() / ".tmpdir"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="caddy-engine-", dir=scratch))
+        (self.root / "Caddyfile").write_text("{}\n")
+        (self.root / "routes.d").mkdir()
+        self.boundary = Boundary()
+        self.registry = engine.Registry(self.root, self.boundary)
+        self.prior = {"version": 1, "entries": {}, "legacy": {}}
+        self.candidate = copy.deepcopy(self.prior)
+        self.candidate["entries"]["app"] = {"intent": "private", "policy": engine.policy(private_policy())}
+        # Compilation itself is tested separately; transactional fixture contains
+        # desired state verbatim so loss of any metadata is observable.
+        self.registry.compile = lambda state: (recorded_config(state), {})
+
+    def test_failed_first_private_retains_deny_intent(self):
+        self.boundary.failures = 1
+        with self.assertRaises(engine.RouteError):
+            self.registry.transact(self.prior, self.candidate)
+        state = self.registry.state()
+        self.assertEqual(state["entries"]["app"]["intent"], "deny")
+        self.assertEqual(self.boundary.live["fixture"], state)
+
+    def test_ambiguous_load_compensated(self):
+        self.boundary.failures, self.boundary.ambiguous = 1, True
+        with self.assertRaises(engine.RouteError):
+            self.registry.transact(self.prior, self.candidate)
+        self.assertEqual(self.boundary.live["fixture"]["entries"]["app"]["intent"], "deny")
+
+    def test_replacement_failure_keeps_prior_private(self):
+        prior = copy.deepcopy(self.candidate)
+        self.candidate["entries"]["app"]["policy"]["allowed_sources"][0] = "192.0.2.11/32"
+        self.boundary.failures = 1
+        with self.assertRaises(engine.RouteError):
+            self.registry.transact(prior, self.candidate)
+        self.assertEqual(self.registry.state(), prior)
+
+    def test_private_upstream_update_never_abandons_reservation(self):
+        prior = copy.deepcopy(self.candidate)
+        prior["entries"]["app"]["policy"]["upstream"] = {
+            "transport": "host_tcp", "host": "192.0.2.20", "port": 5173}
+        self.registry.write(".route-state.json", prior)
+        for field, value in (("port", 6000), ("host", "192.0.2.21"), ("transport", "edge_tcp")):
+            for intent in ("private", "deny"):
+                candidate = copy.deepcopy(prior)
+                candidate["entries"]["app"]["intent"] = intent
+                candidate["entries"]["app"]["policy"]["upstream"][field] = value
+                with self.subTest(field=field, intent=intent), self.assertRaises(ValueError):
+                    self.registry.transact(prior, candidate)
+                self.assertEqual(self.registry.state(), prior)
+                self.assertEqual(self.boundary.loads, [])
+                self.assertFalse((self.root / ".route-journal.json").exists())
+
+    def test_crash_before_disk_commit_journal_recovers_gate(self):
+        original = self.registry.write
+        def interrupted(name, value):
+            if name == ".route-state.json":
+                raise KeyboardInterrupt()
+            original(name, value)
+        self.registry.write = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            self.registry.transact(self.prior, self.candidate)
+        self.registry.write = original
+        self.registry.recover()
+        self.assertEqual(self.registry.state()["entries"]["app"]["intent"], "deny")
+
+    def test_failed_compensation_retains_journal(self):
+        self.boundary.failures = 2
+        with self.assertRaises(engine.RouteError):
+            self.registry.transact(self.prior, self.candidate)
+        self.assertTrue(self.registry.read(".route-journal.json", {}))
+        self.registry.recover()
+        self.assertEqual(self.registry.state()["entries"]["app"]["intent"], "deny")
+
+    def test_tampered_valid_json_recovery_never_loads_or_commits(self):
+        self.registry.write(".route-state.json", self.candidate)
+        prior_bytes = engine.snapshot(self.root / ".route-state.json")
+        journal = engine.seal_journal({"version": 1, "recovery": self.candidate,
+                                      "config": recorded_config(self.candidate)})
+        journal["config"]["apps"]["http"]["servers"]["srv0"]["strict_sni_host"] = False
+        self.registry.write(".route-journal.json", journal)
+        with self.assertRaises(ValueError):
+            self.registry.recover()
+        self.assertEqual(self.boundary.loads, [])
+        self.assertEqual(engine.snapshot(self.root / ".route-state.json"), prior_bytes)
+        self.assertEqual(self.registry.read(".route-journal.json", {}), journal)
+
+    def test_resealed_wrong_gate_or_upstream_rejected_without_mutable_files(self):
+        for change in ("gate", "upstream", "hostname", "handler"):
+            with self.subTest(change=change):
+                config = recorded_config(self.candidate)
+                route = config["apps"]["http"]["servers"]["srv0"]["routes"][0]
+                branch = route["handle"][0]["routes"][0]
+                if change == "gate":
+                    branch["match"][0]["remote_ip"]["ranges"] = ["192.0.2.99/32"]
+                elif change == "upstream":
+                    branch["handle"][0]["upstreams"][0]["dial"] = "other:5173"
+                elif change == "hostname":
+                    route["match"][0]["host"] = ["other.example.invalid"]
+                else:
+                    branch["handle"].append({"handler": "file_server"})
+                self.registry.write(".route-journal.json", engine.seal_journal({
+                    "version": 1, "recovery": self.candidate, "config": config}))
+                with self.assertRaises(ValueError):
+                    self.registry.recover()
+                self.assertEqual(self.boundary.loads, [])
+                self.assertFalse((self.root / ".route-state.json").exists())
+
+    def test_old_unversioned_journal_rejected(self):
+        self.registry.write(".route-journal.json", {"recovery": self.prior, "config": {}})
+        with self.assertRaises(ValueError):
+            self.registry.recover()
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_manifest_disk_checksum_is_removed_only_after_verification(self):
+        self.registry.write(".route-state.json", self.candidate)
+        disk = engine.decode(engine.snapshot(self.root / ".route-state.json"))
+        self.assertEqual(set(disk), {"version", "entries", "legacy", "checksum"})
+        engine.verify_journal(disk)
+        self.assertEqual(self.registry.read(".route-state.json", {}), self.candidate)
+        self.assertNotIn("checksum", self.registry.state())
+
+    def test_valid_json_manifest_cidr_or_app_loss_rejected_before_load(self):
+        for change in ("cidr", "remove-app"):
+            self.registry.write(".route-state.json", self.candidate)
+            disk = engine.decode(engine.snapshot(self.root / ".route-state.json"))
+            if change == "cidr":
+                disk["entries"]["app"]["policy"]["allowed_sources"][0] = "192.0.2.99/32"
+            else:
+                del disk["entries"]["app"]
+            corrupted = engine.encoded(disk)
+            (self.root / ".route-state.json").write_bytes(corrupted)
+            with patch.object(engine, "Registry", return_value=self.registry), \
+                    patch.object(self.registry, "write", side_effect=AssertionError("corrupt state wrote")):
+                self.assertEqual(engine.main(["reconcile"]), 1)
+            self.assertEqual(self.boundary.loads, [])
+            self.assertEqual(engine.snapshot(self.root / ".route-state.json"), corrupted)
+
+    def test_unsealed_manifest_requires_explicit_migration(self):
+        (self.root / ".route-state.json").write_bytes(engine.encoded(self.candidate))
+        with self.assertRaisesRegex(ValueError, "migration"):
+            self.registry.state()
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_initialized_lost_state_never_reimports_old_public_snippet(self):
+        old = self.root / "routes.d/app.caddy"
+        old.write_text("app.example.invalid { respond public 200 }\n")
+        prior = self.registry.state()
+        candidate = copy.deepcopy(prior)
+        candidate["entries"]["app"] = self.candidate["entries"]["app"]
+        self.registry.transact(prior, candidate)
+        self.assertTrue(self.registry.initialized())
+        (self.root / ".route-state.json").unlink()
+        before = len(self.boundary.loads)
+        with self.assertRaisesRegex(ValueError, "manifest missing"):
+            self.registry.state()
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["reconcile"]), 1)
+        self.assertEqual(len(self.boundary.loads), before)
+        self.assertEqual(old.read_text(), "app.example.invalid { respond public 200 }\n")
+        self.assertEqual(self.boundary.live["fixture"]["entries"]["app"]["intent"], "private")
+
+    def test_valid_pending_journal_reconstructs_initialized_lost_state(self):
+        self.registry.transact(self.prior, self.candidate)
+        self.registry.write(".route-journal.json", engine.seal_journal({
+            "version": 1, "recovery": self.candidate,
+            "config": recorded_config(self.candidate)}))
+        (self.root / ".route-state.json").unlink()
+        self.registry.recover()
+        self.assertEqual(self.registry.state(), self.candidate)
+        engine.verify_journal(engine.decode(engine.snapshot(self.root / ".route-state.json")))
+        self.assertEqual(self.boundary.live["fixture"], self.candidate)
+
+    def test_initial_marker_is_durable_after_journal_before_first_load(self):
+        original_load = self.boundary.load
+        def checked_load(config):
+            self.assertTrue(self.registry.initialized())
+            self.assertTrue(self.registry.route_journal())
+            original_load(config)
+        with patch.object(self.boundary, "load", side_effect=checked_load):
+            self.registry.transact(self.prior, self.candidate)
+        self.assertEqual(self.registry.state(), self.candidate)
+
+    def test_first_ever_legacy_import_requires_no_state_or_marker(self):
+        (self.root / "routes.d/app.caddy").write_text("app.example.invalid { respond public 200 }\n")
+        self.assertFalse(self.registry.initialized())
+        self.assertEqual(self.registry.state()["entries"]["app"]["intent"], "public")
+        (self.root / ".route-initialized").write_text("{}\n")
+        with self.assertRaisesRegex(ValueError, "marker"):
+            self.registry.state()
+
+    def test_effective_drift_no_hash_shortcut(self):
+        self.registry.transact(self.prior, self.candidate)
+        self.assertEqual(self.registry.inspect(self.candidate)["status"], "effective")
+        self.boundary.live = {"changed": True}
+        self.assertEqual(self.registry.inspect(self.candidate)["status"], "drift")
+        with patch.object(self.boundary, "effective", side_effect=engine.RouteError("offline")):
+            self.assertEqual(self.registry.inspect(self.candidate)["status"], "unavailable")
+
+    def test_list_clean_and_pending_are_read_only_with_explicit_flags(self):
+        self.registry.transact(self.prior, self.candidate)
+        before = len(self.boundary.loads)
+        for pending in (False, True):
+            if pending:
+                self.registry.write(".route-journal.json", engine.seal_journal({
+                    "version": 1, "recovery": self.candidate,
+                    "config": recorded_config(self.candidate)}))
+            output = io.StringIO()
+            with patch.object(engine, "Registry", return_value=self.registry), \
+                    patch.object(self.registry, "recover", side_effect=AssertionError("list recovered")), \
+                    patch.object(self.registry, "recover_provision", side_effect=AssertionError("list recovered provision")), \
+                    patch.object(self.registry, "write", side_effect=AssertionError("list wrote")), \
+                    redirect_stdout(output):
+                self.assertEqual(engine.main(["list", "--json"]), 1 if pending else 0)
+            report = engine.decode(output.getvalue().encode())
+            self.assertIs(report["pending_provision"], False)
+            self.assertIs(report["pending_recovery"], pending)
+            self.assertEqual(report["status"], "unavailable" if pending else "effective")
+            self.assertEqual(len(self.boundary.loads), before)
+
+    def test_public_workflow_and_private_downgrade_guard(self):
+        source = self.root / "input.caddy"
+        source.write_text("app.example.invalid { respond 200 }\n")
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["register", "app", str(source)]), 0)
+            self.assertEqual(self.registry.state()["entries"]["app"]["intent"], "public")
+            self.registry.transact(self.registry.state(), self.candidate)
+            self.assertEqual(engine.main(["register", "app", str(source)]), 1)
+            self.assertEqual(engine.main(["convert-public", "app", str(source)]), 1)
+            self.assertEqual(engine.main(["deregister", "app"]), 0)
+            self.assertEqual(self.registry.state()["entries"]["app"]["intent"], "deny")
+            with patch.object(self.boundary, "adapt", return_value=config(), create=True):
+                self.assertEqual(engine.main(["convert-public", "app", str(source)]), 0)
+            self.assertEqual(self.registry.state()["entries"]["app"]["intent"], "public")
+
+    def test_legacy_public_files_preserved_and_suppressed(self):
+        file = self.root / "routes.d/app.caddy"
+        file.write_text("app.example.invalid { respond 200 }\n")
+        prior = self.registry.state()
+        candidate = copy.deepcopy(prior)
+        del candidate["entries"]["app"]
+        self.registry.transact(prior, candidate)
+        self.assertNotIn("app", self.registry.state()["entries"])
+        self.assertEqual(file.read_text(), "app.example.invalid { respond 200 }\n")
+        file.write_text("changed\n")
+        with self.assertRaises(ValueError):
+            self.registry.state()
+
+    def test_duplicate_host_rejected_before_load(self):
+        registry = engine.Registry(self.root, self.boundary)
+        self.boundary.adapt = lambda text: config() if text is not None else {}
+        state = copy.deepcopy(self.prior)
+        for app in ("one", "two"):
+            state["entries"][app] = {"intent": "public", "snippet": "app.example.invalid { respond 200 }"}
+        with self.assertRaises(ValueError):
+            registry.compile(state)
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_temporary_public_registration_compiles_logs_then_returns_to_empty(self):
+        # Isolated registry plus recorded adapter shapes, never a real HTTP load.
+        registry = engine.Registry(self.root, self.boundary)
+        candidate = copy.deepcopy(self.prior)
+        snippet = "app.example.invalid { respond fixture 200 }\n"
+        source = self.root / "input.caddy"
+        source.write_text(snippet)
+        candidate["entries"]["app"] = {"intent": "public",
+            "snippet": engine.snapshot(source).decode()}
+        self.boundary.adapt = lambda text: {} if text == "{}\n" else config()
+        registry.transact(self.prior, candidate)
+        self.assertEqual(registry.state()["entries"], candidate["entries"])
+        self.assertEqual(self.boundary.live["apps"]["http"]["servers"]["srv0"]["logs"],
+                         {"default_logger_name": "access"})
+        registry.transact(candidate, self.prior)
+        self.assertEqual(self.boundary.live, {})
+        self.assertEqual(registry.state()["entries"], {})
+        self.assertEqual(registry.state()["legacy"], {})
+
+    def test_production_compile_checks_full_combined_public_backend(self):
+        state = copy.deepcopy(self.prior)
+        p = engine.policy(private_policy())
+        p["upstream"] = {"transport": "host_tcp", "host": "192.0.2.20", "port": 5173}
+        state["entries"]["private"] = {"intent": "deny", "policy": p}
+        state["entries"]["public"] = {"intent": "public", "snippet": "public.example.invalid { reverse_proxy host.docker.internal:8080 }"}
+        private_only = copy.deepcopy(state)
+        del private_only["entries"]["public"]
+        private_config = {"apps": recorded_config(private_only)["apps"]}
+        registry = engine.Registry(self.root, self.boundary)
+        combined_conflict = False
+        def adapt(text):
+            if text == "{}\n":
+                return {}
+            has_private = "app.example.invalid" in text
+            has_public = "public.example.invalid" in text
+            public = config("public.example.invalid", [{"handler": "reverse_proxy",
+                "upstreams": [{"dial": "host.docker.internal:5173" if has_private and combined_conflict else "host.docker.internal:8080"}]}])
+            if not has_private:
+                return public
+            result = copy.deepcopy(private_config)
+            if has_public:
+                result["apps"]["http"]["servers"]["srv0"]["routes"].extend(
+                    public["apps"]["http"]["servers"]["srv0"]["routes"])
+            return result
+        self.boundary.adapt = adapt
+        compiled, _ = registry.compile(state)
+        self.assertTrue(compiled["apps"]["http"]["servers"]["srv0"]["strict_sni_host"])
+        report = registry.inspect(state)
+        public = next(row for row in report["routes"] if row["app"] == "public")
+        self.assertEqual(public["upstreams"], [{"host": "host.docker.internal", "port": 8080}])
+        combined_conflict = True
+        with self.assertRaises(ValueError):
+            registry.compile(state)
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_resealed_recovery_public_alias_conflict_never_loads(self):
+        state = copy.deepcopy(self.candidate)
+        state["entries"]["app"]["policy"]["upstream"] = {
+            "transport": "host_tcp", "host": "192.0.2.20", "port": 5173}
+        c = recorded_config(state)
+        public = config("public.example.invalid", [{"handler": "reverse_proxy",
+                         "upstreams": [{"dial": "host.docker.internal:5173"}]}])
+        c["apps"]["http"]["servers"]["srv0"]["routes"].extend(
+            public["apps"]["http"]["servers"]["srv0"]["routes"])
+        self.registry.write(".route-journal.json", engine.seal_journal({
+            "version": 1, "recovery": state, "config": c}))
+        with self.assertRaises(ValueError):
+            self.registry.recover()
+        self.assertEqual(self.boundary.loads, [])
+        self.assertFalse((self.root / ".route-state.json").exists())
+
+    def test_snapshot_symlink_components_and_bounds(self):
+        source = self.root / "input"
+        source.write_text("hello")
+        link = self.root / "link"
+        link.symlink_to(source)
+        with self.assertRaises(OSError):
+            engine.snapshot(link)
+        directory = self.root / "directory"
+        directory.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(OSError):
+            engine.snapshot(directory / "input")
+        source.write_bytes(b"x" * (engine.LIMIT + 1))
+        with self.assertRaises(ValueError):
+            engine.snapshot(source)
+
+    def test_lock_serializes_threads_and_inherited_descriptor(self):
+        reached = threading.Event()
+        def acquire():
+            with self.registry.locked():
+                reached.set()
+        with self.registry.locked():
+            worker = threading.Thread(target=acquire)
+            worker.start()
+            self.assertFalse(reached.wait(0.05))
+        worker.join(timeout=2)
+        self.assertTrue(reached.is_set())
+        with (self.root / ".routes.lock").open("a") as inherited:
+            fcntl.flock(inherited, fcntl.LOCK_EX)
+            with patch.dict(os.environ, CADDY_ROUTE_LOCK_FD=str(inherited.fileno())):
+                with self.registry.locked():
+                    pass
+
+    def test_installed_launcher_symlink_chain_finds_adjacent_engine(self):
+        installed = self.root / "installed stack/bin"
+        installed.mkdir(parents=True)
+        launcher = installed / "caddy-route"
+        shutil.copyfile(SOURCE.parent / "caddy-route", launcher)
+        launcher.chmod(0o700)
+        shutil.copyfile(SOURCE, installed / "caddy_route.py")
+        local = self.root / "local bin"
+        local.mkdir()
+        intermediate = local / "route-link"
+        intermediate.symlink_to(launcher)
+        command = local / "caddy-route"
+        command.symlink_to("route-link")
+        # Source-only definition. This subprocess must not be executed by an
+        # agent until separate test execution authorization is granted.
+        result = subprocess.run([str(command), "--help"], capture_output=True,
+                                text=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("register-private", result.stdout)
+        self.assertNotIn("can't open file", result.stderr)
+
+
+class ProvisionTests(unittest.TestCase):
+    setUp = TransactionTests.setUp
+    @contextmanager
+    def inherited(self):
+        with (self.root / ".routes.lock").open("a") as descriptor:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with patch.dict(os.environ, CADDY_ROUTE_LOCK_FD=str(descriptor.fileno())):
+                with self.registry.locked():
+                    yield
+
+    def begin(self):
+        self.boundary.live = self.registry.compile(self.registry.state())[0]
+        self.registry.begin_provision()
+
+    def test_begin_requires_inherited_lock(self):
+        with patch.dict(os.environ):
+            os.environ.pop("CADDY_ROUTE_LOCK_FD", None)
+            with self.assertRaises(ValueError):
+                self.registry.begin_provision()
+
+    def test_abort_restores_bytes_modes_manifest_and_live(self):
+        wildcard = self.root / "routes.d/zone-wildcard.caddy"
+        wildcard.write_text("*.example.invalid { respond placeholder 200 }\n")
+        wildcard.chmod(0o640)
+        (self.root / "Caddyfile").chmod(0o640)
+        with self.inherited():
+            self.begin()
+            prior = self.registry.provision_journal()["state"]
+            (self.root / "Caddyfile").write_text("changed global\n")
+            wildcard.write_text("changed wildcard\n")
+            new = self.root / "routes.d/new-wildcard.caddy"
+            new.write_text("*.new.example.invalid { respond 200 }\n")
+            self.registry.recover_provision()
+        self.assertEqual((self.root / "Caddyfile").read_text(), "{}\n")
+        self.assertEqual((self.root / "Caddyfile").stat().st_mode & 0o777, 0o640)
+        self.assertEqual(wildcard.stat().st_mode & 0o777, 0o640)
+        self.assertFalse(new.exists())
+        self.assertEqual(self.registry.state(), prior)
+        self.assertEqual(self.boundary.live, self.registry.compile(prior)[0])
+
+    def test_finish_new_and_dropped_wildcard_only(self):
+        old = self.root / "routes.d/old-wildcard.caddy"
+        old.write_text("*.old.example.invalid { respond 200 }\n")
+        public = self.root / "routes.d/public.caddy"
+        public.write_text("public.example.invalid { respond 200 }\n")
+        with self.inherited():
+            self.begin()
+            old.unlink()
+            new = self.root / "routes.d/new-wildcard.caddy"
+            new.write_text("*.new.example.invalid { respond 200 }\n")
+            self.registry.finish_provision()
+        state = self.registry.state()
+        self.assertNotIn("old-wildcard", state["entries"])
+        self.assertNotIn("old-wildcard", state["legacy"])
+        self.assertIn("new-wildcard", state["entries"])
+        self.assertEqual(state["legacy"]["new-wildcard"], new.read_text())
+        self.assertEqual(state["entries"]["public"]["snippet"], public.read_text())
+
+    def test_finish_refreshes_changed_wildcard_baseline(self):
+        wildcard = self.root / "routes.d/zone-wildcard.caddy"
+        wildcard.write_text("*.old.example.invalid { respond 200 }\n")
+        with self.inherited():
+            self.begin()
+            wildcard.write_text("*.new.example.invalid { respond 200 }\n")
+            self.registry.finish_provision()
+        state = self.registry.state()
+        self.assertEqual(state["legacy"]["zone-wildcard"], wildcard.read_text())
+        self.assertEqual(state["entries"]["zone-wildcard"]["snippet"], wildcard.read_text())
+
+    def test_finish_rejects_unrelated_public_change_and_restores(self):
+        public = self.root / "routes.d/public.caddy"
+        public.write_text("public.example.invalid { respond 200 }\n")
+        with self.inherited():
+            self.begin()
+            public.write_text("changed public\n")
+            with self.assertRaises(ValueError):
+                self.registry.finish_provision()
+        # Unowned public edits are not reverted. Recovery remains visibly pending.
+        self.assertTrue(self.registry.provision_journal())
+
+    def test_restore_failure_retains_journal_and_retry(self):
+        with self.inherited():
+            self.begin()
+            (self.root / "Caddyfile").write_text("changed\n")
+            with patch.object(self.registry, "restore_file", side_effect=OSError("injected")):
+                with self.assertRaises(OSError):
+                    self.registry.recover_provision()
+            self.assertTrue(self.registry.provision_journal())
+            self.registry.recover_provision()
+            self.assertFalse(self.registry.provision_journal())
+
+    def test_failed_finish_load_compensates_prior_gate(self):
+        self.registry.write(".route-state.json", self.candidate)
+        with self.inherited():
+            self.begin()
+            self.boundary.failures, self.boundary.ambiguous = 1, True
+            with self.assertRaises(engine.RouteError):
+                self.registry.finish_provision()
+        self.assertEqual(self.registry.state(), self.candidate)
+        self.assertEqual(self.boundary.live["fixture"], self.candidate)
+
+    def test_crash_after_load_next_normal_command_recovers(self):
+        with self.inherited():
+            self.begin()
+            prior = self.registry.provision_journal()["state"]
+            original = self.registry.write
+            def interrupted(name, value):
+                if name == ".route-state.json":
+                    raise KeyboardInterrupt()
+                original(name, value)
+            with patch.object(self.registry, "write", side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.registry.finish_provision()
+        with patch.object(engine, "Registry", return_value=self.registry):
+            before = len(self.boundary.loads)
+            self.assertEqual(engine.main(["list", "--json"]), 1)
+            self.assertEqual(len(self.boundary.loads), before)
+            self.assertTrue(self.registry.provision_journal())
+            self.assertEqual(engine.main(["reconcile"]), 0)
+        self.assertEqual(self.registry.state(), prior)
+        self.assertFalse(self.registry.provision_journal())
+
+    def test_missing_caddyfile_after_crash_recovers(self):
+        with self.inherited():
+            self.begin()
+            (self.root / "Caddyfile").unlink()
+        with self.registry.locked():
+            self.registry.recover_provision()
+        self.assertEqual((self.root / "Caddyfile").read_text(), "{}\n")
+
+    def test_corrupt_provision_journal_never_loads_or_changes_files(self):
+        with self.inherited():
+            self.begin()
+            journal = self.registry.provision_journal()
+            journal["version"] = True
+            self.registry.write(".provision-journal.json", journal)
+            before = (self.root / "Caddyfile").read_bytes()
+            with self.assertRaises(ValueError):
+                self.registry.recover_provision()
+            self.assertEqual((self.root / "Caddyfile").read_bytes(), before)
+            self.assertEqual(self.boundary.loads, [])
+
+    def test_validation_pending_provision_and_route_journals_is_read_only(self):
+        source = self.root / "input.caddy"
+        source.write_text("app.example.invalid { respond 200 }\n")
+        with self.inherited():
+            self.begin()
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["validate", "app", str(source)]), 1)
+        self.assertTrue(self.registry.provision_journal())
+        self.assertEqual(self.boundary.loads, [])
+        self.registry.recover_provision()
+        self.registry.write(".route-journal.json", {"recovery": self.prior, "config": {}})
+        before = len(self.boundary.loads)
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["validate", "app", str(source)]), 1)
+        self.assertEqual(len(self.boundary.loads), before)
+
+    def test_boolean_manifest_version_rejected(self):
+        invalid = copy.deepcopy(self.prior)
+        invalid["version"] = True
+        (self.root / ".route-state.json").write_bytes(engine.encoded(engine.seal_journal(invalid)))
+        with self.assertRaises(ValueError):
+            self.registry.state()
+
+
+class SharedPermissionsTests(unittest.TestCase):
+    def test_atomic_state_is_group_writable_under_restrictive_caller_umask(self):
+        scratch = Path.home() / ".tmpdir"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="caddy-shared-", dir=scratch))
+        registry = engine.Registry(root, Boundary())
+        previous = os.umask(0o077)
+        try:
+            registry.write(".test-state.json", {"version": 1})
+            registry.write(".test-state.json", {"version": 2})
+        finally:
+            os.umask(previous)
+        self.assertEqual((root / ".test-state.json").stat().st_mode & 0o777, 0o660)
+
+    def test_cli_umask_makes_new_lock_group_writable(self):
+        scratch = Path.home() / ".tmpdir"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="caddy-lock-", dir=scratch))
+        registry = engine.Registry(root, Boundary())
+        previous = os.umask(0o007)
+        try:
+            with registry.locked():
+                self.assertEqual((root / ".routes.lock").stat().st_mode & 0o777, 0o660)
+        finally:
+            os.umask(previous)
+
+
+if __name__ == "__main__":
+    unittest.main()
