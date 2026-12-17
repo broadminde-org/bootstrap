@@ -1,5 +1,25 @@
 # caddy-route Security Review
 
+**HISTORICAL REVIEW, NOT A CURRENT SECURITY CERTIFICATION.** The dated findings
+below describe the old user-tier helper and are preserved as evidence.
+
+## Current Disposition
+
+Current source is `init.d/60-caddy/stack/bin/caddy_route.py`; see
+[the operator guide](central-caddy.md). Canonical default-HTTPS443 public sites
+are constrained: hostname ownership and private hostname/upstream reservations
+are enforced; catchalls, redirects and alternate listeners require migration.
+Sealed manifest authority, journals and full effective-state inspection replace
+the old file-only model. Private removal retains a deny tombstone.
+
+Residual risks remain: trusted admins/Docker operators are root-equivalent;
+public snippets are not a safe file-root/environment-secret sandbox; checksums
+do not resist deliberate resealing; compensation and inspection do not certify
+crash/lifecycle safety or immediate WebSocket revocation. Certificate issuance,
+logging secrecy and actor-attributed audit coverage still require operator review.
+No new live security acceptance is claimed. The old no-ownership/catchall claims
+and proposed directive allowlist below are not the current contract.
+
 Date: 2026-10-06
 Subject: `~/infra/caddy/bin/caddy-route` (source: `user/init.d/60-caddy/stack/bin/caddy-route`)
 

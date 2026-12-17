@@ -21,7 +21,9 @@ or run staging. Docker access is not an escalation workaround.
 1. Obtain disposable-VM/staging approval, recovery console and public/SSH/NetBird
    baseline. Use only a bootstrap-owned disposable fixture, never another app.
 2. Select a canonical exact hostname and explicit authorized peer IPs/CIDRs. An
-   entire overlay, `100.64.0.0/10`, gateway or bridge-wide allowance is invalid.
+   entire overlay, `100.64.0.0/10`, gateway or bridge-wide allowance violates the
+   onboarding policy. Caddy's schema accepts broad ranges; narrow selection is
+   the operator's responsibility, not a claimed source-validation guarantee.
 3. Operator configures split DNS to the current overlay address and least-privilege
    NetBird ACLs manually. DNS is naming, not authorization.
 4. Prove Caddy sees distinct authorized/unauthorized peer connection IPs through
@@ -47,9 +49,11 @@ until mount, permission, target, restart and teardown support exists and is test
 
 ## Operator Prerequisites
 
-Run root-tier provisioning before user-tier Caddy provisioning. The step numbers
+Run root-tier provisioning before user-tier Caddy context installation. The step numbers
 belong to separate runners: root `62-firewall-rule` installs the CLI before user
-`60-caddy` when the root tier is run first. On an approved host, an operator can
+`60-caddy-context` when the root tier is run first. Root `60-caddy` precedes step 62
+and only warns if firewall tooling is missing; that warning does not authorize
+private backend startup. On an approved host, an operator can
 install just the prerequisite from a root shell in the bootstrap repository:
 
 ```bash
@@ -118,7 +122,8 @@ protection. Local host users/processes are within the trust boundary.
 Private route JSON has exactly `version`, `hostname`, `allowed_sources` and
 `upstream` (`transport`, `host`, integer `port`). `host_tcp` uses an explicit IP;
 `edge_tcp` uses a service label and does not prove shared-edge isolation. CIDRs
-must be explicit and narrow; unknown fields, duplicate keys and unsupported forms
+must be explicit; operators must select narrow sources because Caddy accepts broad
+ranges. Unknown fields, duplicate keys and unsupported forms
 reject. Public compatibility is restricted to canonical default-HTTPS site blocks;
 alternate listeners, catchalls, redirects/imports and unsafe wildcard handlers need
 explicit migration. No arbitrary private snippets or ordinary public downgrade.

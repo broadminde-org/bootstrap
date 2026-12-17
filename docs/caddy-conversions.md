@@ -1,7 +1,17 @@
 # Caddy instance conversions — existing stacks → dual-mode snippets
 
-Status: **ready for Phase 2 execution** (after `_plans/central-caddy.md` Phase 1
-lands and is verified on a host). Surveyed 2026-08-01 from the live repo files.
+Status: **HISTORICAL, NON-RUNNABLE. Do not execute the recipes below.**
+Surveyed 2026-08-01; retained as design evidence, not an execution queue.
+Current authority is [central-caddy.md](central-caddy.md) and
+[private-dev-routing.md](private-dev-routing.md). The current public subset is
+canonical default HTTPS443: no redirects, catchalls or alternate listeners.
+Old publication/DOCKER-USER firewall recipes, home-directory paths, credential
+restart advice and per-site logger/query-redaction recipes are not supported
+current instructions. Central logging replaces site logger mappings; do not infer
+query-token redaction. Any migration needs a new operator-reviewed plan.
+The original specification is available via
+`git show 4019187:_plans/central-caddy.md`; references to its sections below are
+historical, not missing current workspace files.
 
 This document converts the three existing Caddy instances into **dual-mode
 snippets**: one file per app that works unchanged
@@ -11,7 +21,7 @@ snippets**: one file per app that works unchanged
 - **central** — `caddy-route register <app> <file>` into the host's central
   Caddy (`bootstrap/user/init.d/60-caddy`).
 
-Conversion inventory (from `_plans/central-caddy.md` §1):
+Conversion inventory (from the historical specification above, §1):
 
 | Instance | Repo | Today | Migration |
 |---|---|---|---|

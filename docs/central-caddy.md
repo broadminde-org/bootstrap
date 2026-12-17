@@ -122,19 +122,17 @@ A snippet is a **Caddyfile fragment with site blocks only**:
 myapp.host.broadminde.org {
 	reverse_proxy myapp:8080
 }
-
-:5001 {
-	root * /srv/www/artifacts
-	file_server
-}
 ```
 
 (`/srv/www` inside the container is a read-only mount of `/opt/infra/www` on
 the host — drop static assets there from any app stack.)
 
-- **Supported**: site blocks and site-level directives such as matchers, `handle`,
-  `route`, `tls`, `log`, `header`, `respond`, `redir`, `reverse_proxy`, and
-  `file_server`.
+- **Supported public subset**: canonical lowercase DNS site addresses on default
+  HTTPS port 443, with host-scoped handlers such as matchers, `handle`, `route`,
+  `tls`, `header`, `respond`, `reverse_proxy`, and `file_server`.
+  Request logging is centrally owned; do not add site logger configuration.
+  Explicit HTTP/alternate ports, catchalls, redirects and imports require migration;
+  successful standalone adaptation alone does not establish registry acceptance.
 - **Forbidden**: global blocks `({ ... })` — ACME email, storage, admin, CrowdSec, and
   logging are owned centrally. The register command rejects global blocks.
 - `{env.VAR}` placeholders resolve inside the container (secrets only — e.g.
@@ -142,8 +140,9 @@ the host — drop static assets there from any app stack.)
   be **rendered into the snippet by the app repo** (envsubst) before registration.
 - Dual-mode: a snippet is also a valid `import` target for any standalone Caddy.
 
-Registration does **not** enforce a directive allowlist, hostname ownership, or
-safe file roots. Treat anyone who can register a snippet as fully trusted to
+Registration enforces hostname ownership and private hostname/upstream reservations,
+but does **not** provide a general safe-directive or safe-file-root sandbox.
+Treat anyone who can register a snippet as fully trusted to
 control the edge, including access to files and environment inside Caddy. See
 `docs/caddy-route-security-review.md` in the bootstrap checkout before granting
 app pipelines access.
@@ -151,9 +150,9 @@ app pipelines access.
 ## Registration
 
 ```bash
-caddy-route register <app> <file.caddy>   # validate → routes.d → reconcile
-caddy-route deregister <app>              # rm routes.d/<app>.caddy → reconcile
-caddy-route list                          # routes.d files vs live server names
+caddy-route register <app> <file.caddy>   # validate → verified load → manifest commit
+caddy-route deregister <app>              # public removal; private deny tombstone
+caddy-route list --json                   # desired/effective inspection (JSON)
 caddy-route reconcile                     # manual replay (root run.sh does this when running)
 ```
 
@@ -176,12 +175,14 @@ caddy-route deregister myapp
 caddy-route list
 ```
 
-Deregistration removes `/opt/infra/caddy/routes.d/myapp.caddy`, immediately
-reconciles the live configuration, and reports `Not registered` when the file is
-already absent. If reconciliation fails, the command restores the route file and
-attempts to restore the previous live configuration. During application
-teardown, deregister before removing the backend where practical, then verify
-that the hostname no longer reaches the application.
+Deregistration removes a public entry from the sealed manifest and loads the
+result. An absent entry is an idempotent reconciliation, not a `Not registered`
+message. Legacy source files are retained and suppressed by their recorded
+baseline, not deleted or reimported. Private deregistration instead retains the
+hostname and upstream reservation as a terminal-403 deny tombstone, as does
+`deny APP`. Public conversion requires a separate successful `deny`, then explicit
+`convert-public APP snippet.caddy`. On failure, inspect pending recovery and effective
+state before further teardown; journal compensation is not proof of live recovery.
 
 ## Backend reachability
 
@@ -242,6 +243,10 @@ or `docker restart` may retain the old mount after atomic file replacement:
 cd /opt/infra
 docker compose up -d --no-build --force-recreate caddy
 ```
+
+This is a manual operator action. An existing private or corrupt registry requires
+an approved recovery window with backends stopped and a reviewed gated recovery
+generation; do not blindly recreate shared Caddy or resume an older public config.
 
 One `acmedns-register` run yields one acme-dns account. Each zone label
 requires its own `_acme-challenge` CNAME pointing at the same fulldomain:
@@ -336,7 +341,7 @@ services:
 - **Start**: `cd /opt/infra && docker compose up -d caddy` — always an explicit
   operator action; the provisioning step never starts a stopped container.
   When the container is already running, re-running the step applies updates
-  in place (rebuild + recreate on change) and replays routes.d. Private/corrupt
+  in place (rebuild + recreate on change) and reconciles the sealed manifest. Private/corrupt
   registry state refuses automatic recreation; use the approved recovery window.
   An existing registry on stopped Caddy refuses provisioning before managed writes;
   start and reconcile its current configuration first, or use clean redeployment.
@@ -344,11 +349,22 @@ services:
 - **Stop**: `cd /opt/infra && docker compose stop caddy` — stays down across
   step re-runs. Compose uses `restart: unless-stopped`; a manually stopped
   container stays stopped across daemon restarts until explicitly started.
-- **Restart**: safe — Caddy resumes its autosaved configuration; `routes.d/` remains
-  the source of truth and `caddy-route reconcile` can replay it if needed.
-- **Rebuild**: an operator runs `sudo ./init.sh 60-caddy` (wipes autosave, replays routes.d
+- **Restart**: Caddy resumes its autosaved configuration; inspect and reconcile
+  against the sealed manifest. Private recovery requires the approved gated window.
+- **Rebuild**: an operator runs `sudo ./init.sh 60-caddy` (wipes autosave, reconciles the manifest
   when running; a fresh uninitialized stack remains stopped). Failed image updates
   retain `.image-update-pending`, so an identical rerun retries build/application.
+- **Compose retry**: owned Compose/environment writes first record
+  `/opt/infra/caddy/.compose-update-pending`. Failed application or postconditions
+  retain it; an identical rerun retries the running-stack update without a rebuild.
+  It clears only after running-stack reconciliation and postconditions succeed.
+  Fresh stopped stacks retain it until an operator starts Caddy and reruns the step;
+  existing stopped registries and private/corrupt recreation still refuse updates.
+  For private state, an operator may remove this marker only after applying the
+  exact pending service/environment changes in the approved recovery window and
+  verifying live service settings, health and gated registry convergence. Merely
+  reconciling routes is not proof that service/environment changes were applied.
+  The marker persists across failed reruns; it is not a power-loss-safe transaction.
 - **Logs**: `docker logs caddy --tail 50` or read `/opt/infra/caddy/logs/access.log`
   (JSON, rotated 100MB×5)
 
@@ -439,18 +455,23 @@ Use an application endpoint that exists when `/healthz` is not provided.
 
 | Symptom | Checks and likely cause |
 |---|---|
-| Route absent from disk | Run `caddy-route list`; confirm the expected file exists in `/opt/infra/caddy/routes.d/`; register it again if appropriate |
-| Route on disk but not live | Run `caddy-route reconcile`, then `caddy-route list`; inspect runtime logs if reconcile fails |
+| Desired route absent | Run `caddy-route list --json`; inspect manifest identity, then register if appropriate |
+| Desired route not effective | Inspect pending flags and errors; use approved recovery/reconcile, then inspect again |
 | HTTP 404 | Confirm the request hostname exactly matches the site address; inspect the live config and test with `curl --resolve` |
 | HTTP 502 | Test the upstream from inside Caddy; verify the container name, port, health, and `edge` network membership |
 | Host upstream unreachable | Ensure the service binds to `0.0.0.0`, not only `127.0.0.1`; test `host.docker.internal:<port>` from Caddy |
 | TLS or certificate failure | Verify A/AAAA/CNAME records, inspect `docker logs caddy --tail 100`, then inspect certificate configuration |
 | Caddy unavailable | Run `docker inspect caddy --format '{{json .State}}' \| jq .`, then inspect runtime logs and port conflicts |
 
-`caddy-route list` compares the disk registry with live server names, but an
-empty live section can also mean that the Admin API was unreachable. Confirm
-container health and query the live config directly before concluding that no
-servers are loaded.
+`caddy-route list` and `list --json` both print JSON. `status` is `effective`,
+`drift` or `unavailable`; the full compiled desired configuration is compared
+internally with the Admin API, without printing secret-bearing configs. Reports
+include route identities, `desired`, `effective`, `pending_provision` and
+`pending_recovery`. Pending transactions report empty routes, `desired:
+pending-transaction` and `effective: unverified`, not an empty healthy registry.
+Exit is zero only for effective state with no pending transaction; drift,
+unavailability or pending state exits nonzero. Invalid/corrupt state can instead
+fail with stderr and no JSON. Inspection is read-only and does not repair journals.
 
 ### Fallback: standalone import
 
@@ -725,8 +746,12 @@ cscli bouncers list          # is caddy-edge registered?
 - **Ports**: shared 80 and 443 on IPv4/IPv6. Private hostname authorization must
   be enforced at Caddy without globally restricting public services. Discover
   UDP/HTTP3 publication as well; backend protection is a separate boundary.
-- **Registry**: `/opt/infra/caddy/routes.d/<app>.caddy` is the source of truth on
-  disk. Reconcile replays it into the running config.
+- **Registry**: sealed `/opt/infra/caddy/.route-state.json` is the desired-state
+  authority. Initial legacy `routes.d/*.caddy` inputs are recorded and retained;
+  matching managed entries supersede them, and removed entries suppress them.
+  Changed legacy bytes require migration. Loss of an initialized manifest is a
+  hard error, not permission to reimport legacy files. Checksums detect corruption,
+  not tampering by trusted operators who can rewrite and reseal state.
 - **Static assets**: `/opt/infra/www/` on the host mounts to `/srv/www` (ro) in
   the container — the conventional root for `file_server` snippets.
 
@@ -773,10 +798,9 @@ Confirm access before treating a missing file as unprovisioned infrastructure.
 - `user/init.d/60-caddy-context/run.sh` — user-only skills/context installation
 - `init.d/60-caddy/stack/` — Dockerfile, host compose, templates, helpers
 - `init.d/60-caddy/stack/wildcard.caddy.tmpl` — config-driven wildcard zone template
-- `_plans/done/central-caddy.md` — historical specification and design rationale;
+- `git show 4019187:_plans/central-caddy.md` — historical specification;
   home-directory paths and ownership are superseded by this guide
-- `_plans/caddy-conversions.md` — historical Phase 2 plan: converting the existing ci,
-  netbird, and artifacts Caddy instances into dual-mode snippets
+- [caddy-conversions.md](caddy-conversions.md) — historical, non-runnable survey
 - `init.d/53-fail2ban/run.sh` — SSH-only protection, no Caddy request-log dependency
 - `init.d/54-crowdsec/run.sh` — LAPI + bouncer; grants the deploy
   user `crowdsec` group membership for config diagnostics; management remains root-only

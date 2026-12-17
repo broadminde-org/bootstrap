@@ -40,19 +40,27 @@ absence as unprovisioned; do not silently start a standalone public proxy.
 
 ## Snippet Contract
 
-Snippets are **Caddyfile fragments with site blocks only**.
+Public snippets are **canonical lowercase DNS site blocks on default HTTPS443**.
+No HTTP/alternate listeners, catchalls, redirects or imports. Standalone adaptation
+is not proof of acceptance by the registry.
 
 **Allowed:** site blocks, `reverse_proxy`, `file_server`, `handle`, `route`,
-`tls`, `log`, `header`, `respond`, `redir`, matchers (`path`, `remote_ip`,
+`tls`, `header`, `respond`, matchers (`path`, `remote_ip`,
 `header`, etc.)
 
 **Forbidden:** global blocks (`{ ... }`), global options (`email`, `admin`,
 `storage`, `crowdsec`). The register command validates and rejects these.
 
+Hostname ownership and private hostname/upstream reservations are enforced, but
+public snippets are not a safe-file-root or environment-secret sandbox. Only
+trusted operators may register them. Central request logging replaces site logger
+mappings; do not rely on per-site query-token redaction or log skipping.
+
 **App name constraints:**
-- Characters: `[a-zA-Z0-9._-]+` (no spaces, no slashes)
+- Starts with an ASCII letter or digit; remaining characters are `[a-zA-Z0-9._-]`
+- Maximum length: 128 characters (no spaces or slashes)
 - Must NOT end in `-wildcard` (reserved for zone management)
-- Must be unique — the name becomes `routes.d/<name>.caddy`
+- Identifies a manifest entry; re-registration updates that entry, not a route file
 
 ## TLS
 
@@ -89,6 +97,8 @@ publication. Do not authorize every bridge container or a NAT gateway.
 Private hostname access requires a terminal-deny Caddy `remote_ip` gate around
 every upstream handler. DNS, wildcard TLS and backend firewall rules are not
 substitutes. Never allow the entire overlay or trust spoofable forwarded headers.
+The Caddy schema accepts broad source ranges; selecting narrow peer sources is
+the operator's responsibility, not an enforced narrowness guarantee.
 The source private contract uses `register-private APP policy.json`; the root
 firewall executor supports native TCP policies and live inspection. Executable
 source/offline and historical adapter evidence are recorded in the acceptance
@@ -188,6 +198,12 @@ caddy-route deregister <app-name>
 caddy-route list
 ```
 
+Sealed `/opt/infra/caddy/.route-state.json` is authoritative. Legacy `routes.d/`
+files are retained and suppressed after replacement/removal; changed bytes require
+migration. Missing initialized manifests must not be reconstructed from old files.
+Private `deregister` and `deny` retain terminal-403 hostname/upstream tombstones;
+public conversion needs a separate successful `deny`, then `convert-public`.
+
 Registration uses adaptation and `POST /load` to the Admin API. API rejection,
 desired-state rollback and durable crash recovery are different boundaries.
 Do not claim automatic complete recovery or immediate upgraded-socket revocation;
@@ -221,16 +237,23 @@ ${APP_HOST} {
 ```
 
 Public route teardown uses `caddy-route deregister myapp` after operator approval.
-Private teardown requires terminal denial, backend retirement and direct-access
-proof before protection removal; ordinary deregistration is not sufficient.
+Private deregistration retains terminal denial, but teardown still requires backend
+retirement and both-family direct-access proof; do not erase protection or restore
+an older public upstream. Private/corrupt container recreation needs an approved
+gated recovery window, not a blind restart.
 
 ## Verification
 
 ```bash
-caddy-route list                    # registered routes vs live config
+caddy-route list --json             # desired/effective inspection
 docker logs caddy --tail 50         # container logs
 dig +short myapp.dev.broadminde.org # DNS resolution
 ```
+
+`list` also prints JSON: `effective`, `drift` or `unavailable` status, route
+identities and pending flags. Exit is zero only for effective state with no pending
+transaction. Pending reports have empty routes and unverified effective state;
+corrupt state can fail on stderr without JSON. Inspection does not repair state.
 
 ## References
 
@@ -240,5 +263,5 @@ dig +short myapp.dev.broadminde.org # DNS resolution
   contract for this host
 - **User-installed docs**: `~/.local/share/bootstrap/caddy/docs/` — copies
   installed by user `60-caddy-context`, not proof of live installed consistency
-- **Historical spec**: `_plans/done/central-caddy.md` in the bootstrap checkout —
+- **Historical spec**: `git show 4019187:_plans/central-caddy.md` in the bootstrap checkout —
   design rationale only; old home-directory paths are not current instructions

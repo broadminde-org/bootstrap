@@ -117,16 +117,20 @@ via `caddy-route`:
 
 ```bash
 caddy-route register myapp ./myapp.caddy   # add a site
-caddy-route deregister myapp               # remove it
-caddy-route list                           # see what's running
+caddy-route deregister myapp               # public removal; private deny tombstone
+caddy-route list --json                    # desired/effective status; nonzero on drift
 ```
 
-Snippets are plain Caddyfile site blocks (no global options — ACME email,
-logging, CrowdSec, and Admin API are owned centrally). Start the provisioned
+Public snippets are canonical default-HTTPS443 DNS site blocks, with no redirects,
+catchalls, alternate ports or imports. Hostname ownership and private endpoint
+reservations are enforced, but trusted snippets are not a secret/file-root sandbox.
+Global options, logging, CrowdSec and Admin API are owned centrally. Start the provisioned
 stack explicitly with `cd /opt/infra && docker compose up -d caddy`; the
 provisioning step never starts a stopped container. Caddy resumes its autosaved
-configuration across restarts, while `routes.d/` remains the source of truth
-and `caddy-route reconcile` replays it when needed.
+configuration across restarts, while sealed `.route-state.json` is authoritative.
+Legacy `routes.d/` files are retained/suppressed, not ongoing authority; changed
+legacy bytes require migration. `list` also prints JSON and exits zero only for
+effective state without pending transactions; corruption can fail without JSON.
 Provisioning an existing stopped registry refuses before managed updates; start
 and reconcile its current configuration first, or follow clean redeployment.
 
