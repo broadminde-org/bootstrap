@@ -109,6 +109,21 @@ done
 # takes precedence over bootstrap.conf.yml when both exist.
 CAPS_CONFIG="$(resolve_conf_file || true)"
 
+if [[ -z "$CAPS_CONFIG" ]]; then
+  example_config="$SCRIPT_DIR/example.bootstrap.conf.yml"
+  default_config="$SCRIPT_DIR/bootstrap.conf.yml"
+  if [[ ! -f "$example_config" ]]; then
+    echo "ERROR: bootstrap config and example template missing. Re-pull the repository from the remote before re-running." >&2
+    exit 1
+  fi
+  if ! cp -n -- "$example_config" "$default_config"; then
+    echo "ERROR: could not create $default_config from the example template." >&2
+    exit 1
+  fi
+  echo "ERROR: bootstrap config missing. Created $default_config from the example template; review and configure it before re-running." >&2
+  exit 1
+fi
+
 # Export the runner-selected file so step subshells that re-source conf.sh
 # and call load_conf with no arguments resolve the same config (see conf.sh).
 if [[ -n "$CAPS_CONFIG" ]]; then
