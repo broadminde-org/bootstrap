@@ -2,6 +2,9 @@
   "$schema": "https://app.kilo.ai/config.json",
   "instructions": ["~/.config/kilo/rules/*.md"],
   "permission": {
+    "skill": {
+      "package-version-lookup": "allow"
+    },
     "bash": {
       "*": "allow",
 
