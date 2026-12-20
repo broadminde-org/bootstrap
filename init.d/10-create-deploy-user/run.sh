@@ -20,17 +20,19 @@
 #      only fire on a TTY; otherwise the step fails loudly with
 #      instructions.
 #
-# A deploy user needs at least one working login path before
-# 51-ssh-hardening will disable root login: a password OR an enrolled
-# SSH public key (BOOTSTRAP_SSH_PUBKEY, installed append-if-absent
-# into ~/.ssh/authorized_keys, 0700/0600, correct ownership).
+# This step supports password-only account creation for sudo/console.
+# 51-ssh-hardening separately requires a usable enrolled SSH public key;
+# it disables SSH password and keyboard-interactive login from the outset.
+# BOOTSTRAP_SSH_PUBKEY is installed append-if-absent into
+# ~/.ssh/authorized_keys, 0700/0600, correct ownership.
 #
 # Idempotent: an existing non-system user is left in place; sudo group
 # membership is enforced; the password is (re)applied when provided.
 #
 # Auto-skip: when a real non-root user invoked sudo and no different
 # BOOTSTRAP_USER was requested, that account already IS the deploy
-# user (bootstrap on an existing machine) — creation is skipped.
+# user (bootstrap on an existing machine) — creation and key enrollment are
+# skipped. Set BOOTSTRAP_USER explicitly when that account needs enrollment.
 #
 # Run as root (./init.sh 10-create-deploy-user).
 
@@ -104,8 +106,8 @@ if [[ -z "$BOOTSTRAP_PASSWORD" && -z "$BOOTSTRAP_SSH_PUBKEY" ]]; then
     fi
     if [[ -z "$BOOTSTRAP_PASSWORD" ]]; then
       echo "ERROR: provide BOOTSTRAP_PASSWORD or BOOTSTRAP_SSH_PUBKEY (env or .env)." >&2
-      echo "       The deploy user needs at least one working login path before" >&2
-      echo "       51-ssh-hardening disables root login." >&2
+      echo "       Password-only creation supports sudo/console, not SSH hardening." >&2
+      echo "       51-ssh-hardening separately requires a usable enrolled SSH key." >&2
       exit 1
     fi
   fi

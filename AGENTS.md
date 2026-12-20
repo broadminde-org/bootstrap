@@ -206,6 +206,34 @@ resolved project files and profiles, and accepts Compose config flags. Treat
 its output as potentially sensitive because Compose interpolation can include
 secret values; do not capture or publish it in result artifacts.
 
+## SSH Server Policy
+
+Root step 51 owns `/etc/ssh/sshd_config.d/00-bootstrap-sshd.conf` from its
+single tracked template. SSH is key-only from the outset: password and
+keyboard-interactive authentication and root login are disabled. Step 10's
+optional account password remains for sudo/console, not a step-51 prerequisite.
+Fresh-host hardening requires `BOOTSTRAP_SSH_PUBKEY` unless a usable key is
+already enrolled. Adopting the invoking account can skip step-10 enrollment;
+set `BOOTSTRAP_USER` explicitly when enrollment is needed. Step 51 checks actual
+enrollment and safe ownership/permissions without writing the deploy home.
+
+Only marked legacy `60-auth.conf`, `61-hardening.conf`,
+`00-bootstrap-auth.conf`, and `01-bootstrap-hardening.conf` are migrated;
+edits in marked files are bootstrap-owned and may be replaced/removed.
+Unmarked `10-userlimit.conf` and `20-hardening.conf` require operator review,
+backup, and manual cleanup. Never rewrite the base config or unrelated Match
+blocks to resolve a conflict. Step 65's restricted `Match User bmcluster`
+policy remains separate and must be preserved byte-for-byte.
+
+Validate merged syntax and effective deploy/root contexts before activation;
+retain rollback through changed-only reload and service-health verification.
+Automatic contexts use numeric addresses and refuse `UseDNS yes`; hostname-based
+Match qualification is operator-only rather than inferred from numeric contexts.
+Offline tests and retained SSH sessions do not prove a fresh key login; Match
+contexts are not exhaustively qualified and multi-file migration is not
+crash-proof. README's SSH rollout documents operator-only backup, acceptance,
+cleanup, and console recovery. Agents must never execute these privileged steps.
+
 ## Runner CLI (both tiers, identical)
 
 ```bash

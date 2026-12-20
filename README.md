@@ -169,10 +169,10 @@ $EDITOR bootstrap.conf.yml
 # root's shell history.
 cat > .env <<'EOF'
 BOOTSTRAP_USER=luke
+# Optional: account password for sudo/console, not SSH authentication.
 BOOTSTRAP_PASSWORD='…'
-# Optional but recommended: enroll an SSH key so the deploy user can
-# log in even after password auth is disabled in a later round.
-# BOOTSTRAP_SSH_PUBKEY=ssh-ed25519 AAAA… you@your-workstation
+# Required for fresh-host hardening unless a usable key is already enrolled.
+BOOTSTRAP_SSH_PUBKEY='ssh-ed25519 <your-public-key> you@your-workstation'
 EOF
 chmod 600 .env
 
@@ -189,6 +189,149 @@ cd user
 cd ../<app>            # or wherever the app repo lives
 ./init.sh
 ```
+
+### SSH policy rollout and recovery
+
+Step 51 owns one file, `/etc/ssh/sshd_config.d/00-bootstrap-sshd.conf`.
+It disables root, password, and keyboard-interactive SSH login immediately;
+public-key login and TCP/agent forwarding remain enabled, with
+`LoginGraceTime 20`. Account passwords from step 10 remain optional for
+sudo/console only. Password-only account creation cannot satisfy step 51.
+On a fresh host provide `BOOTSTRAP_SSH_PUBKEY`; on reruns usable existing
+enrollment suffices without retaining bootstrap credentials. When step 10
+adopts the invoking sudo account without an explicit `BOOTSTRAP_USER`, it
+skips enrollment too. Set that account explicitly in `.env` and run step 10
+when enrollment is needed. Step 51 checks actual keys and safe ownership and
+permissions, rejects unsupported effective key paths and conflicting access
+policy, and never changes the deploy home.
+Its automatic contexts use numeric peer addresses and require `UseDNS no`
+(OpenSSH's default). `UseDNS yes` is refused with guidance for operator
+qualification rather than guessing hostname-dependent `Match Host` behavior.
+
+Only legacy `60-auth.conf`, `61-hardening.conf`, `00-bootstrap-auth.conf`,
+and `01-bootstrap-hardening.conf` bearing
+`Managed by bootstrap/init.d/51-ssh-hardening` are automatically migrated.
+Edits inside marked files are bootstrap-owned and can be replaced/removed.
+Unmarked files, including `10-userlimit.conf` and `20-hardening.conf`, are
+never automatically removed. The base `sshd_config`, Include ordering, and
+unrelated Match blocks are not rewritten. Step 65's restricted
+`Match User bmcluster` policy is separate and must remain byte-for-byte intact.
+
+**All commands below are manual operator actions, never agent execution.**
+First qualify on a disposable Debian/Ubuntu host with console access. Retain
+an existing SSH session throughout. Substitute your actual client key, host,
+deploy account and management connection addresses; do not paste placeholders.
+From a separate management-client terminal, working directory `$HOME`, test:
+
+```bash
+ssh -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes \
+  -o PreferredAuthentications=publickey -o PasswordAuthentication=no \
+  -o KbdInteractiveAuthentication=no -o ControlMaster=no -o ControlPath=none \
+  deploy@HOST 'id -un'
+```
+
+Expected: a new connection prints the deploy username with no password or
+keyboard-interactive fallback. An existing connection is not acceptance.
+
+In the retained host session, working directory `/opt/bootstrap` (or your
+repository root), create a root-only backup **outside** the included directory
+and inspect any existing unmarked files in full:
+
+```bash
+backup="/root/bootstrap-sshd-backup-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo install -d -m 0700 "$backup"
+sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d "$backup/"
+printf 'Recovery backup: %s\n' "$backup"
+sudo test ! -f /etc/ssh/sshd_config.d/10-userlimit.conf || sudo cat /etc/ssh/sshd_config.d/10-userlimit.conf
+sudo test ! -f /etc/ssh/sshd_config.d/20-hardening.conf || sudo cat /etc/ssh/sshd_config.d/20-hardening.conf
+sudo ./init.sh 51-ssh-hardening
+sudo /usr/sbin/sshd -t
+sudo stat -c '%U:%G %a %n' /etc/ssh/sshd_config.d/00-bootstrap-sshd.conf
+```
+
+Expected: successful validation; one managed file with `root:root 644`, owned
+legacy files removed, unmarked files retained. Leave 10/20 present for this
+first migration; if their full policy conflicts, stop and review rather than
+rewriting unrelated configuration. Record the backup path for console recovery.
+Use the actual management connection context, not just loopback:
+
+```bash
+deploy_user=deploy
+read -r client_addr client_port server_addr server_port <<< "$SSH_CONNECTION"
+client_host=CLIENT_HOSTNAME
+context="host=$client_host,addr=$client_addr,laddr=$server_addr,lport=$server_port"
+sudo /usr/sbin/sshd -T -C "user=$deploy_user,$context"
+sudo /usr/sbin/sshd -T -C "user=root,$context"
+if systemctl cat ssh.service >/dev/null 2>&1; then ssh_service=ssh.service; else ssh_service=sshd.service; fi
+systemctl is-active "$ssh_service"
+```
+
+Set `client_host` to the hostname applicable to any `Match Host` policy. If
+`SSH_CONNECTION` is unavailable (console), supply all four actual connection
+fields manually before these checks. Expected deploy policy:
+`pubkeyauthentication yes`, `passwordauthentication no`,
+`kbdinteractiveauthentication no`, `permitrootlogin no`, `usepam yes`,
+`allowtcpforwarding yes`, `allowagentforwarding yes`, `x11forwarding no`,
+`clientalivecountmax 2`, `loglevel VERBOSE`, `maxauthtries 5`, `maxsessions 3`,
+`tcpkeepalive no`, `logingracetime 20`; root must have `permitrootlogin no`.
+Check AuthenticationMethods and account access restrictions too. Expected
+service state: `active`. Neither these contexts nor offline tests exhaust all
+possible Match contexts or prove authentication.
+
+Repeat the separate-client fresh-login command before closing any session.
+Only after confirming every custom directive in the backed-up unmarked 10/20
+files is covered or intentionally retired, manually remove **only those two**:
+
+```bash
+# Same retained host shell, repository root; backup and ssh_service remain set.
+sudo rm -f /etc/ssh/sshd_config.d/10-userlimit.conf /etc/ssh/sshd_config.d/20-hardening.conf
+sudo /usr/sbin/sshd -t && sudo systemctl reload "$ssh_service"
+systemctl is-active "$ssh_service"
+sudo /usr/sbin/sshd -T -C "user=$deploy_user,$context"
+sudo /usr/sbin/sshd -T -C "user=root,$context"
+sudo ./init.sh 51-ssh-hardening
+```
+
+Expected: validation and reload succeed, service stays active, effective policy
+is unchanged, another fresh client login succeeds, and the rerun reports no
+managed changes or reload. Do not delete cloud-init or unrelated drop-ins.
+On the disposable host only, also run `sudo ./init.sh --from 51` from the
+repository root with its configured capabilities. If cluster is enabled, check
+`sudo /usr/sbin/sshd -T -C "user=bmcluster,$context"` against the separate
+restrictions in [docs/cluster.md](docs/cluster.md), and verify its base-config
+block is unchanged. Never broadly resume production merely to test a selector.
+
+On any acceptance failure, keep the original session open. Step 51 retains
+transaction rollback through reload and health checks, but multi-file migration
+is not crash-proof. Rollback restores contents, ownership, modes and saved
+timestamps; filesystem change-time/history is not reversible. A failed rollback requires operator recovery; do not assume
+the active daemon matches disk. From the retained shell, or a provider console
+root shell if SSH/rollback activation fails, working directory `/opt/bootstrap`,
+restore the exact pre-rollout configuration (no concurrent SSH edits may be
+discarded without review). Run recovery commands one at a time and stop on
+any failure; in particular, do not move the live directory unless both backup
+checks succeed:
+
+```bash
+# Set to the recorded path, not a new timestamp.
+backup=/root/bootstrap-sshd-backup-RECORDED_TIMESTAMP
+sudo test -f "$backup/sshd_config" && sudo test -d "$backup/sshd_config.d"
+# Move the failed directory outside Include; preserve it for diagnosis.
+failed="/root/bootstrap-sshd-failed-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo mv /etc/ssh/sshd_config.d "$failed"
+sudo cp -a "$backup/sshd_config.d" /etc/ssh/sshd_config.d
+sudo cp -a "$backup/sshd_config" /etc/ssh/sshd_config
+sudo /usr/sbin/sshd -t && sudo systemctl reload "$ssh_service"
+systemctl is-active "$ssh_service"
+```
+
+At a root console omit `sudo` and reselect `ssh_service` using the earlier
+service-selection command. Expected: exact prior files/metadata restored,
+syntax valid, selected service active, and a new client connection works under
+the prior policy. If validation/reload fails, retain console access and both
+backup directories; inspect service errors with `journalctl -u "$ssh_service"`
+and correct the restored configuration before another reload. Do not restart
+sshd or close the retained session as a substitute for fresh-login acceptance.
 
 Run a single step (e.g. just Docker):
 
@@ -645,7 +788,7 @@ bootstrap/
 │   │   └── profile.snippet           # idempotent ~/.local/bin + ~/.kilo/bin PATH block
 │   ├── 45-woodpecker-local.disabled/ # RETIRED: local agent runs as deploy user via ci/init.d/20-agent-local
 │   ├── 50-docker/                    # installs Docker CE + Compose plugin, merges daemon.json
-│   ├── 51-ssh-hardening/             # PermitRootLogin no via 00-bootstrap-*.conf drop-ins; sshd -t + effective-value assertions
+│   ├── 51-ssh-hardening/             # one 00-bootstrap-sshd.conf; key-only SSH, validated changed-only reload + rollback
 │   ├── 52-ufw/                       # ufw staging + gated enable (ufw.mgmt_ssh_cidr in bootstrap conf)
 │   ├── 53-fail2ban/                  # fail2ban with SSH-only managed jail
 │   ├── 54-crowdsec/                  # gateway-bound LAPI + edge-only INPUT guard + bouncer

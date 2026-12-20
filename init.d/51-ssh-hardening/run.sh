@@ -1,256 +1,266 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
+# shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/user.sh"
-
-# 51-ssh-hardening — Harden the OpenSSH daemon configuration.
-#
-# sshd configuration is FIRST-MATCH-WINS per keyword, and Debian's stock
-# /etc/ssh/sshd_config has `Include /etc/ssh/sshd_config.d/*.conf` at the
-# top — so the lexicographically FIRST drop-in that sets a keyword wins.
-# cloud-init writes 50-cloud-init.conf; this step's drop-ins are named
-# 00-bootstrap-*.conf so they sort before it (and before any distro or
-# package drop-in) and win:
-#
-#   00-bootstrap-auth.conf       — auth methods (Round 1: password still
-#                                  enabled; disable in a later round once
-#                                  keys are enrolled)
-#   01-bootstrap-hardening.conf  — connection limits and forwarding policy
-#
-# Performs two complementary actions:
-#
-#   1. Patches the base /etc/ssh/sshd_config in-place using tolerant sed
-#      patterns (commented, whitespace-, or `=`-separated forms are all
-#      normalized). The base file is backed up to
-#      /etc/ssh/sshd_config.bootstrap.bak before the first edit.
-#
-#   2. Installs the drop-ins into /etc/ssh/sshd_config.d/ using
-#      compare-before-write; legacy 60-auth.conf / 61-hardening.conf
-#      drop-ins from earlier revisions (which sorted AFTER cloud-init
-#      and silently lost) are removed when they carry our marker.
-#
-# Safety model — a bad config can never reach the live daemon:
-#
-#   a. On any pre-reload failure, restore the on-disk SSH files as well as
-#      leaving the running daemon untouched.
-#   b. `sshd -t` validates the merged config before any reload.
-#   c. Lockout gate: PermitRootLogin no is only activated when the
-#      deploy user has a working non-root login path — an enrolled
-#      authorized_keys entry, or a set password with effective
-#      `passwordauthentication yes`.
-#   d. Post-condition assertions: effective values are read back with
-#      `sshd -T -C user=<deploy>` (full merged config, Match blocks
-#      applied) BEFORE the reload, so a failed assertion aborts the
-#      step while the running daemon is still untouched. Round 1
-#      requires: permitrootlogin no, passwordauthentication yes.
-#   e. After reload the daemon's active state is confirmed.
-#
-# sshd is reloaded (never restarted), so active sessions survive.
-# The reload is skipped entirely when nothing changed.
-#
-# Run as root (sudo ./init.sh 51-ssh-hardening).
 
 SSHD_CONFIG=/etc/ssh/sshd_config
 DROP_IN_DIR=/etc/ssh/sshd_config.d
 STEP_DIR="$(dirname "$0")"
-
 require_deploy_user
 
-changed=0
+# BEGIN SSH transaction
+MARKER='Managed by bootstrap/init.d/51-ssh-hardening'
+fail() { echo "ERROR: $*" >&2; exit 1; }
+for cmd in sshd ssh-keygen getent stat systemctl; do
+  command -v "$cmd" >/dev/null || fail "Required command missing: $cmd"
+done
+DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
+DEPLOY_UID="$(id -u "$DEPLOY_USER")"
+[[ "$DEPLOY_HOME" == /* && "$DEPLOY_HOME" != / ]] || fail 'Cannot resolve a safe deploy home.'
+KEY_FILE="$DEPLOY_HOME/.ssh/authorized_keys"
+[[ -f "$KEY_FILE" && ! -L "$KEY_FILE" ]] || fail "Enroll a public key in $KEY_FILE through step 10 or an authorized operator session."
+# StrictModes checks every ancestor, not just .ssh and the key file.
+path="$KEY_FILE"
+while :; do
+  [[ ! -L "$path" ]] || fail "Unsafe symlink: $path"
+  read -r owner mode < <(stat -c '%u %a' "$path")
+  [[ "$owner" == 0 || "$owner" == "$DEPLOY_UID" ]] || fail "Unsafe ownership: $path"
+  (( (8#$mode & 0022) == 0 )) || fail "Remove group/world write permissions from $path."
+  [[ "$path" == / ]] && break
+  path="$(dirname "$path")"
+done
+ssh-keygen -l -f "$KEY_FILE" >/dev/null 2>&1 || fail "No recognizable public key in $KEY_FILE; run step 10 with BOOTSTRAP_USER and BOOTSTRAP_SSH_PUBKEY."
 
-# Preserve the exact pre-run files until all checks pass. A failed check must
-# not leave an unsafe configuration that sshd would load on the next reboot.
-SSH_SNAPSHOT="$(mktemp -d /etc/ssh/.bootstrap-ssh.XXXXXX)"
-SSH_FILES=("$SSHD_CONFIG" "$DROP_IN_DIR/60-auth.conf" "$DROP_IN_DIR/61-hardening.conf"
-           "$DROP_IN_DIR/00-bootstrap-auth.conf" "$DROP_IN_DIR/01-bootstrap-hardening.conf")
+CONTEXTS=('host=127.0.0.1,addr=127.0.0.1,laddr=127.0.0.1,lport=22'
+          'host=::1,addr=::1,laddr=::1,lport=22')
+valid_address() {
+  local address="$1" octet remainder count=0
+  local -a parts
+  if [[ "$address" == *:* ]]; then
+    [[ "$address" =~ ^[0-9a-fA-F:]+$ && "$address" != *:::* ]] || return 1
+    remainder="${address/::/}"
+    [[ "$remainder" != *::* ]] || return 1
+    IFS=: read -r -a parts <<< "$address"
+    for octet in "${parts[@]}"; do
+      [[ -z "$octet" ]] && continue
+      [[ "$octet" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+      count=$((count + 1))
+    done
+    if [[ "$address" == *::* ]]; then
+      (( count < 8 ))
+    else
+      [[ "$address" != :* && "$address" != *: ]] && (( count == 8 ))
+    fi
+  else
+    [[ "$address" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    for octet in ${address//./ }; do (( 10#$octet <= 255 )) || return 1; done
+  fi
+}
+if [[ -n "${SSH_CONNECTION:-}" ]]; then
+  [[ "$SSH_CONNECTION" != *$'\n'* && "$SSH_CONNECTION" != *$'\r'* ]] || fail 'Invalid multiline SSH_CONNECTION.'
+  read -r remote remote_port local_address local_port extra <<< "$SSH_CONNECTION"
+  if ! { [[ -z "$extra" && "$remote_port" =~ ^[0-9]{1,5}$ && "$local_port" =~ ^[0-9]{1,5}$ ]] \
+    && (( 10#$remote_port > 0 && 10#$remote_port <= 65535 && 10#$local_port > 0 && 10#$local_port <= 65535 )) \
+    && valid_address "$remote" && valid_address "$local_address"; }; then
+    fail 'Invalid SSH_CONNECTION; refusing to guess the management context.'
+  fi
+  CONTEXTS+=("host=$remote,addr=$remote,laddr=$local_address,lport=$local_port")
+fi
+effective_value() { awk -v key="$1" '$1 == key { $1=""; sub(/^ /, ""); print; exit }' <<< "$EFFECTIVE"; }
+check_key_path() {
+  local paths entry usable=0
+  paths="$(effective_value authorizedkeysfile)"
+  for entry in $paths; do
+    case "$entry" in
+      .ssh/authorized_keys|%h/.ssh/authorized_keys|"$KEY_FILE") usable=1 ;;
+      .ssh/authorized_keys2) ;; # Stock secondary path need not exist.
+      *) fail "Unsupported AuthorizedKeysFile '$entry'; use the checked $KEY_FILE or review policy manually." ;;
+    esac
+  done
+  (( usable )) || fail "Effective AuthorizedKeysFile cannot use $KEY_FILE; external-only authentication is unsupported."
+}
+# Check effective enrollment paths before any managed writes, even on reruns.
+for context in "${CONTEXTS[@]}"; do
+  EFFECTIVE="$(sshd -T -C "user=$DEPLOY_USER,$context")"
+  [[ "$(effective_value usedns)" != yes ]] || fail 'UseDNS yes requires operator qualification of hostname-dependent Match policy; numeric connection contexts are insufficient.'
+  check_key_path
+done
+
+[[ ! -L "$DROP_IN_DIR" && ( ! -e "$DROP_IN_DIR" || -d "$DROP_IN_DIR" ) ]] || fail "Unsafe drop-in directory: $DROP_IN_DIR"
+path="$(dirname "$DROP_IN_DIR")"
+while :; do
+  [[ -d "$path" && ! -L "$path" ]] || fail "Unsafe managed-path ancestor: $path"
+  [[ "$path" == / ]] && break
+  path="$(dirname "$path")"
+done
+DEST="$DROP_IN_DIR/00-bootstrap-sshd.conf"
+SSH_FILES=("$DEST")
+for name in 60-auth.conf 61-hardening.conf 00-bootstrap-auth.conf 01-bootstrap-hardening.conf; do
+  path="$DROP_IN_DIR/$name"
+  [[ ! -L "$path" ]] || fail "Unsafe legacy symlink: $path"
+  if [[ -e "$path" ]]; then
+    [[ -f "$path" ]] || fail "Not a regular drop-in: $path"
+    if grep -qF "$MARKER" "$path"; then SSH_FILES+=("$path"); fi
+  fi
+done
+[[ ! -L "$DEST" ]] || fail "Unsafe managed symlink: $DEST"
+if [[ -e "$DEST" ]]; then
+  if [[ ! -f "$DEST" ]] || ! grep -qF "$MARKER" "$DEST"; then
+    fail "Refusing unmarked destination: $DEST"
+  fi
+fi
+changed=0
+reload_attempted=0
+committed=0
+candidate=''
 SSH_PRESENT=()
+SSH_TOUCHED=()
+dir_present=0
+dir_touched=0
+if [[ -d "$DROP_IN_DIR" ]]; then
+  dir_present=1
+  read -r dir_uid dir_gid dir_mode < <(stat -c '%u %g %a' "$DROP_IN_DIR")
+fi
+# Recovery data is outside the included *.conf directory.
+SSH_SNAPSHOT="$(mktemp -d "$(dirname "$DROP_IN_DIR")/.bootstrap-ssh.XXXXXX")"
+if (( dir_present )); then
+  touch -r "$DROP_IN_DIR" "$SSH_SNAPSHOT/directory-times"
+fi
 for i in "${!SSH_FILES[@]}"; do
-  if [[ -e "${SSH_FILES[$i]}" || -L "${SSH_FILES[$i]}" ]]; then
+  SSH_TOUCHED[i]=0
+  if [[ -e "${SSH_FILES[$i]}" ]]; then
     cp -a "${SSH_FILES[$i]}" "$SSH_SNAPSHOT/$i"
     SSH_PRESENT[i]=1
   else
     SSH_PRESENT[i]=0
   fi
 done
-
-restore_ssh_files() {
-  local status=$? i restore_failed=0
-  if (( status != 0 )); then
-    echo 'Restoring pre-run SSH configuration after failed validation.' >&2
+rollback() {
+  local status=$? i recovery_failed=0
+  trap - EXIT INT TERM
+  if (( ! committed )); then
+    (( status != 0 )) || status=1
+    echo 'Restoring pre-run SSH configuration.' >&2
     for i in "${!SSH_FILES[@]}"; do
-      if ! rm -f "${SSH_FILES[$i]}"; then
-        restore_failed=1
-        continue
-      fi
-      if (( SSH_PRESENT[i] )) && ! cp -a "$SSH_SNAPSHOT/$i" "${SSH_FILES[$i]}"; then
-        restore_failed=1
+      (( SSH_TOUCHED[i] )) || continue
+      if (( SSH_PRESENT[i] )); then
+        cp -a "$SSH_SNAPSHOT/$i" "${SSH_FILES[$i]}" || recovery_failed=1
+      else
+        rm -f "${SSH_FILES[$i]}" || recovery_failed=1
       fi
     done
+    if [[ -n "$candidate" ]]; then
+      rm -f "$candidate" || recovery_failed=1
+      candidate=''
+    fi
+    if (( dir_touched )); then
+      if (( dir_present )); then
+        chown "$dir_uid:$dir_gid" "$DROP_IN_DIR" || recovery_failed=1
+        chmod "$dir_mode" "$DROP_IN_DIR" || recovery_failed=1
+      else
+        rmdir "$DROP_IN_DIR" || recovery_failed=1
+      fi
+    fi
+    if (( dir_present )); then
+      touch -r "$SSH_SNAPSHOT/directory-times" "$DROP_IN_DIR" || recovery_failed=1
+    fi
+    if (( reload_attempted )); then
+      if (( recovery_failed )) || ! sshd -t; then
+        recovery_failed=1
+      else
+        systemctl reload "$SSH_SERVICE" || recovery_failed=1
+        systemctl is-active --quiet "$SSH_SERVICE" || recovery_failed=1
+      fi
+    fi
   fi
-  if (( restore_failed )); then
-    echo "ERROR: SSH restore incomplete; recover original files from $SSH_SNAPSHOT before reboot." >&2
+  [[ -z "$candidate" ]] || rm -f "$candidate" || recovery_failed=1
+  if (( recovery_failed )); then
+    echo "ERROR: Recovery failed. Keep your session open; use console access and originals in $SSH_SNAPSHOT to restore, validate and reload SSH before reboot." >&2
+    status=1
   else
     rm -rf "$SSH_SNAPSHOT"
   fi
+  exit "$status"
 }
-trap restore_ssh_files EXIT
+trap rollback EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-echo "=== 51-ssh-hardening: patching base sshd_config ==="
-
-# ---------------------------------------------------------------------------
-# Step 1: Fix base /etc/ssh/sshd_config in-place (backup first).
-# ---------------------------------------------------------------------------
-
-BACKUP="$SSHD_CONFIG.bootstrap.bak"
-if [[ -f "$SSHD_CONFIG" && ! -f "$BACKUP" ]]; then
-  cp -a "$SSHD_CONFIG" "$BACKUP"
-  echo "Backed up $SSHD_CONFIG -> $BACKUP"
-fi
-
-before_sum="$(sha256sum "$SSHD_CONFIG" | awk '{print $1}')"
-
-# Tolerant patterns: match commented-out, whitespace-padded, and
-# `=`-separated forms (`PermitRootLogin yes`, `#PermitRootLogin yes`,
-# `PermitRootLogin=yes`, ...) and normalize to the hardened value.
-sed -i -E 's/^[#[:space:]]*PermitRootLogin[[:space:]=].*$/PermitRootLogin no/' "$SSHD_CONFIG"
-sed -i -E 's/^[#[:space:]]*X11Forwarding[[:space:]=].*$/X11Forwarding no/' "$SSHD_CONFIG"
-
-after_sum="$(sha256sum "$SSHD_CONFIG" | awk '{print $1}')"
-if [[ "$before_sum" != "$after_sum" ]]; then
+if (( ! dir_present )) || [[ "$dir_uid:$dir_gid:$dir_mode" != 0:0:755 ]]; then
+  dir_touched=1
+  install -d -o root -g root -m 0755 "$DROP_IN_DIR"
   changed=1
-  echo "Base sshd_config patched (PermitRootLogin, X11Forwarding)"
-else
-  echo "ok: base sshd_config already hardened"
 fi
-
-# ---------------------------------------------------------------------------
-# Step 2: Install the hardening drop-ins (compare-before-write).
-# ---------------------------------------------------------------------------
-
-install -m 0755 -d "$DROP_IN_DIR"
-
-# Migration: remove the pre-rename drop-ins — they sorted after
-# cloud-init's 50-cloud-init.conf and silently lost. Only remove when
-# they carry our marker so a hand-edited file is never deleted.
-for legacy in 60-auth.conf 61-hardening.conf; do
-  if [[ -f "$DROP_IN_DIR/$legacy" ]] \
-    && grep -qF 'Managed by bootstrap/init.d/51-ssh-hardening' "$DROP_IN_DIR/$legacy"; then
-    rm -f "$DROP_IN_DIR/$legacy"
-    changed=1
-    echo "Removed legacy drop-in $legacy (superseded by 00-bootstrap-*.conf)"
-  fi
+if [[ ! -f "$DEST" ]] || ! cmp -s "$STEP_DIR/00-bootstrap-sshd.conf" "$DEST" \
+  || [[ "$(stat -c '%u:%g:%a' "$DEST")" != 0:0:644 ]]; then
+  candidate="$(mktemp "$DROP_IN_DIR/.bootstrap-sshd.XXXXXX")"
+  install -o root -g root -m 0644 "$STEP_DIR/00-bootstrap-sshd.conf" "$candidate"
+  SSH_TOUCHED[0]=1
+  mv -f "$candidate" "$DEST"
+  candidate=''
+  changed=1
+fi
+for i in "${!SSH_FILES[@]}"; do
+  (( i != 0 )) || continue
+  SSH_TOUCHED[i]=1
+  rm -f "${SSH_FILES[$i]}"
+  changed=1
 done
-
-for conf in 00-bootstrap-auth.conf 01-bootstrap-hardening.conf; do
-  if [[ ! -f "$DROP_IN_DIR/$conf" ]] || ! cmp -s "${STEP_DIR}/${conf}" "$DROP_IN_DIR/$conf"; then
-    install -m 0644 "${STEP_DIR}/${conf}" "$DROP_IN_DIR/$conf"
-    changed=1
-    echo "Installed ${DROP_IN_DIR}/${conf}"
-  else
-    echo "ok:   ${DROP_IN_DIR}/${conf} (unchanged)"
-  fi
+sshd -t || fail 'Merged SSH syntax invalid; refusing activation.'
+check_access() {
+  local methods key values pattern group matched groups
+  methods="$(effective_value authenticationmethods)"
+  [[ " $methods " == *' any '* || " $methods " == *' publickey '* ]] || fail 'AuthenticationMethods requires unsupported authentication beyond a public key.'
+  [[ "$(effective_value refuseconnection)" != yes ]] || fail 'Effective RefuseConnection excludes the deploy account.'
+  [[ "$(effective_value disableforwarding)" != yes ]] || fail 'Effective DisableForwarding conflicts with forwarding policy.'
+  groups="$(id -nG "$DEPLOY_USER")"
+  for key in allowusers denyusers allowgroups denygroups; do
+    values="$(effective_value "$key")"
+    [[ -n "$values" ]] || continue
+    matched=0
+    for pattern in $values; do
+      [[ "$pattern" != *'@'* && "$pattern" != '!'* ]] || fail "Review unsupported $key restriction manually."
+      if [[ "$key" == *users ]]; then
+        # Intentional shell pattern matching for OpenSSH's simple allow/deny globs.
+        # shellcheck disable=SC2053
+        if [[ "$DEPLOY_USER" == $pattern ]]; then matched=1; fi
+      else
+        for group in $groups; do
+          # shellcheck disable=SC2053
+          if [[ "$group" == $pattern ]]; then matched=1; fi
+        done
+      fi
+    done
+    if [[ "$key" == allow* ]]; then
+      (( matched )) || fail "$key excludes $DEPLOY_USER."
+    else
+      (( ! matched )) || fail "$key excludes $DEPLOY_USER."
+    fi
+  done
+}
+for context in "${CONTEXTS[@]}"; do
+  EFFECTIVE="$(sshd -T -C "user=$DEPLOY_USER,$context")"
+  check_key_path
+  check_access
+  while read -r key want; do
+    [[ -n "$key" && "$key" != \#* ]] || continue
+    got="$(effective_value "${key,,}")"
+    [[ "${got,,}" == "${want,,}" ]] || fail "Effective $key is '${got:-unset}', expected '${want,,}' for $context; inspect $SSHD_CONFIG and drop-ins without rewriting operator policy."
+  done < "$STEP_DIR/00-bootstrap-sshd.conf"
+  EFFECTIVE="$(sshd -T -C "user=root,$context")"
+  [[ "$(effective_value permitrootlogin)" == no ]] || fail "Root login not denied for $context."
 done
-
-# ---------------------------------------------------------------------------
-# Step 3: Validate the merged config BEFORE touching the running daemon.
-# ---------------------------------------------------------------------------
-
-if ! sshd -t; then
-  echo "ERROR: sshd -t failed — the merged config is invalid." >&2
-  echo "       Refusing to reload; the running daemon is untouched." >&2
-  exit 1
-fi
-echo "sshd -t: merged config is valid"
-
-# ---------------------------------------------------------------------------
-# Step 4: Read back effective values for the deploy user's login class.
-# `sshd -T -C` applies Match blocks the way a real connection would, so
-# a competing drop-in overriding us is caught here — before activation.
-# ---------------------------------------------------------------------------
-
-EFFECTIVE="$(sshd -T -C "user=${DEPLOY_USER},host=localhost,addr=127.0.0.1")"
-
-effective_value() {
-  awk -v key="$1" '$1 == key { print $2; exit }' <<<"$EFFECTIVE"
-}
-
-assert_effective() {
-  local key="$1" want="$2" got
-  got="$(effective_value "$key")"
-  if [[ "$got" != "$want" ]]; then
-    echo "ERROR: post-condition failed — effective ${key} is '${got:-<unset>}'," >&2
-    echo "       expected '${want}'. Another drop-in is overriding" >&2
-    echo "       00-bootstrap-*.conf; inspect $DROP_IN_DIR and $SSHD_CONFIG." >&2
-    exit 1
-  fi
-  echo "  PASS: ${key} ${got}"
-}
-
-assert_effective permitrootlogin no
-assert_effective passwordauthentication yes   # Round 1 — see 00-bootstrap-auth.conf
-
-# ---------------------------------------------------------------------------
-# Step 5: Lockout gate — activate PermitRootLogin no only when the deploy
-# user has a working non-root login path: an enrolled SSH key, or a set
-# password + effective password auth (asserted yes above).
-# ---------------------------------------------------------------------------
-
-DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
-key_enrolled=0
-[[ -n "$DEPLOY_HOME" && -s "$DEPLOY_HOME/.ssh/authorized_keys" ]] && key_enrolled=1
-
-pw_status="$(passwd -S "$DEPLOY_USER" 2>/dev/null | awk '{print $2}')"
-password_set=0
-[[ "$pw_status" == "P" ]] && password_set=1
-
-if (( ! key_enrolled )) && (( ! password_set )); then
-  echo "ERROR: refusing to activate 'PermitRootLogin no':" >&2
-  echo "       deploy user '$DEPLOY_USER' has neither an enrolled SSH key" >&2
-  echo "       ($DEPLOY_HOME/.ssh/authorized_keys) nor a usable password" >&2
-  echo "       (passwd status: ${pw_status:-unknown}). Activating would lock" >&2
-  echo "       every login path off this host. Enroll a key via" >&2
-  echo "       BOOTSTRAP_SSH_PUBKEY in .env (step 10) or set a password first." >&2
-  exit 1
-fi
-if (( key_enrolled )); then
-  echo "  PASS: deploy user has an enrolled SSH key"
-else
-  echo "  PASS: deploy user has a usable password (password auth enabled)"
-fi
-
-# All checks passed; a later service failure cannot make this validated
-# on-disk configuration unsafe to load at boot.
-trap - EXIT INT TERM
-rm -rf "$SSH_SNAPSHOT"
-
-# ---------------------------------------------------------------------------
-# Step 6: Reload sshd to apply changes without dropping active sessions.
-# The unit is sshd.service on Debian, ssh.service on Ubuntu — detect it.
-# ---------------------------------------------------------------------------
-
+if systemctl cat ssh.service >/dev/null 2>&1; then SSH_SERVICE=ssh.service
+elif systemctl cat sshd.service >/dev/null 2>&1; then SSH_SERVICE=sshd.service
+else fail 'No installed SSH service found.'; fi
 if (( changed )); then
-  if systemctl cat sshd.service >/dev/null 2>&1; then
-    systemctl reload sshd
-  else
-    systemctl reload ssh
-  fi
-  echo "sshd reloaded"
+  reload_attempted=1
+  systemctl reload "$SSH_SERVICE"
 else
-  echo "No config changes — skipping sshd reload."
+  echo 'No config changes; skipping SSH reload.'
 fi
-
-# Confirm the daemon survived (reload of a bad binary state can kill it).
-if systemctl is-active --quiet sshd 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null; then
-  echo "  PASS: ssh daemon is active"
-else
-  echo "ERROR: ssh daemon is not active after reload." >&2
-  exit 1
-fi
-
-echo "51-ssh-hardening complete."
-echo "NOTE: PasswordAuthentication is still enabled (Round 1)."
-echo "      Once a key is enrolled for the deploy user, disable it by"
-echo "      setting PasswordAuthentication no in 00-bootstrap-auth.conf"
-echo "      and re-running this step."
+systemctl is-active --quiet "$SSH_SERVICE" || fail 'Selected SSH service is not active.'
+committed=1
+echo '51-ssh-hardening complete: key-only policy validated; SSH service is active.'
+# END SSH transaction
