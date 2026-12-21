@@ -2,7 +2,9 @@
 set -euo pipefail
 printf 'curl %s\n' "$*" >> "$TEST_LOG"
 [[ "${TEST_CURL_FAIL:-0}" == 0 ]] || exit 1
-if [[ "$*" == *api.github.com* ]]; then
+if [[ "$*" == *github.com/astral-sh/uv/releases/latest* ]]; then
+  printf 'https://github.com/astral-sh/uv/releases/tag/0.13.5\n'
+elif [[ "$*" == *api.github.com* ]]; then
   printf '{"tag_name":"0.13.5"}\n'
 else
   while [[ "$1" != -o ]]; do shift; done

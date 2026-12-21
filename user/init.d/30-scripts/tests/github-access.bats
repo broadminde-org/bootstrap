@@ -104,7 +104,10 @@ setup() {
     '//npm.pkg.github.com/:_authToken=fixture-packages' \
     '# unrelated //npm.pkg.github.com/:_authToken=keep' > "$fixture_home/.npmrc"
   printf '%s\n' '{"auths":{"ghcr.io":{"auth":"operator-owned"}}}' > "$fixture_home/.docker/config.json"
+  # Variables expand when the generated stubs run.
+  # shellcheck disable=SC2016
   printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >> "$DOCKER_CALLS"' > "$fixture_bin/docker"
+  # shellcheck disable=SC2016
   printf '%s\n' '#!/usr/bin/env bash' \
     'case "$*" in' \
     '  "auth status --hostname github.com") [[ "${GH_AUTH_FAIL:-}" != 1 ]] ;;' \

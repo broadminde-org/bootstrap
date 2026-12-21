@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+TEST_BASH="$BASH"
 export TEST_FIXTURES="$REPO_ROOT/user/init.d/22-python-dev/tests/fixtures"
 [[ "$EUID" != 0 ]] || { echo 'Run these tests as a non-root user.' >&2; exit 1; }
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/python-provisioning.XXXXXX")"
@@ -12,6 +13,7 @@ repo="$scratch/repo"
 mkdir -p "$repo/user/init.d/lib" "$repo/init.d/lib" "$scratch/bin"
 cp "$REPO_ROOT/user/init.sh" "$repo/user/init.sh"
 cp "$REPO_ROOT/user/init.d/lib/common.sh" "$repo/user/init.d/lib/"
+cp "$REPO_ROOT/user/init.d/lib/os.sh" "$repo/user/init.d/lib/"
 cp "$REPO_ROOT/init.d/lib/conf.sh" "$repo/init.d/lib/"
 cp "$REPO_ROOT/example.bootstrap.conf.yml" "$repo/"
 cp -R "$REPO_ROOT/user/init.d/20-python" "$REPO_ROOT/user/init.d/22-python-dev" "$repo/user/init.d/"
@@ -27,6 +29,14 @@ cp "$TEST_FIXTURES/python" "$TEST_STATE/python"
 chmod +x "$TEST_STATE/python"
 output="$scratch/output"
 checks=0
+
+file_hash() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1"
+  else
+    shasum -a 256 "$1"
+  fi
+}
 
 fail() { echo "FAIL: $*" >&2; cat "$output" >&2; exit 1; }
 contains() { grep -Fq -- "$2" "$1" || fail "missing '$2' in $1"; }
@@ -48,9 +58,9 @@ reset() {
   config true
 }
 local_uv() { cp "$TEST_FIXTURES/uv" "$HOME/.local/bin/uv"; chmod +x "$HOME/.local/bin/uv"; }
-python_step() { bash "$repo/user/init.d/20-python/run.sh"; }
-ruff_step() { bash "$repo/user/init.d/22-python-dev/run.sh"; }
-runner() { bash "$repo/user/init.sh" "$@"; }
+python_step() { "$TEST_BASH" "$repo/user/init.d/20-python/run.sh"; }
+ruff_step() { "$TEST_BASH" "$repo/user/init.d/22-python-dev/run.sh"; }
+runner() { "$TEST_BASH" "$repo/user/init.sh" "$@"; }
 
 # Missing prerequisites are tested directly, independently of runner gating.
 reset
@@ -116,9 +126,9 @@ printf '3.13.5\n' > "$TEST_STATE/managed"
 printf 'ruff==0.1.0\n' > "$TEST_STATE/receipt"
 run_ok ruff_step
 [[ "$(< "$TEST_STATE/receipt")" == ruff ]] || fail 'old pin survived'
-before="$(sha256sum "$TEST_STATE/installs")"
+before="$(file_hash "$TEST_STATE/installs")"
 run_ok ruff_step
-[[ "$(sha256sum "$TEST_STATE/installs")" == "$before" ]] || fail 'current Ruff unnecessarily reinstalled'
+[[ "$(file_hash "$TEST_STATE/installs")" == "$before" ]] || fail 'current Ruff unnecessarily reinstalled'
 contains "$output" 'ruff 0.14.0'
 export EE_PYTHON_VERSION=latest
 run_ok ruff_step
@@ -136,10 +146,10 @@ reset
 local_uv
 printf '3.13.5\n' > "$TEST_STATE/managed"
 cp "$TEST_FIXTURES/python" "$HOME/.local/bin/ruff"
-before="$(sha256sum "$HOME/.local/bin/ruff")"
+before="$(file_hash "$HOME/.local/bin/ruff")"
 run_fail ruff_step
 contains "$output" 'Executable already exists'
-[[ "$(sha256sum "$HOME/.local/bin/ruff")" == "$before" ]] || fail 'unmanaged executable changed'
+[[ "$(file_hash "$HOME/.local/bin/ruff")" == "$before" ]] || fail 'unmanaged executable changed'
 
 # Real runner selectors, allowlist gating, preservation when skipped, ordering,
 # and continued prerequisite failure after step 20 fails.
@@ -151,11 +161,11 @@ run_ok runner 22-python-dev
 for dev in false omitted; do
   config "$dev"
   : > "$TEST_LOG"
-  before="$(sha256sum "$HOME/.local/bin/ruff")"
+  before="$(file_hash "$HOME/.local/bin/ruff")"
   run_ok runner 22
   contains "$output" 'capability not enabled'
   [[ ! -s "$TEST_LOG" ]] || fail 'disabled step called uv'
-  [[ "$(sha256sum "$HOME/.local/bin/ruff")" == "$before" ]] || fail 'disabled step removed Ruff'
+  [[ "$(file_hash "$HOME/.local/bin/ruff")" == "$before" ]] || fail 'disabled step removed Ruff'
 done
 reset
 local_uv
