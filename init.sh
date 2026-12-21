@@ -128,12 +128,28 @@ done
 # takes precedence over bootstrap.conf.yml when both exist.
 CAPS_CONFIG="$(resolve_conf_file || true)"
 
+if [[ -z "$CAPS_CONFIG" ]]; then
+  example_config="$SCRIPT_DIR/example.bootstrap.conf.yml"
+  default_config="$SCRIPT_DIR/bootstrap.conf.yml"
+  if [[ ! -f "$example_config" ]]; then
+    echo "ERROR: bootstrap config and example template missing. Re-pull the repository from the remote before re-running." >&2
+    exit 1
+  fi
+  if ! cp -n -- "$example_config" "$default_config"; then
+    echo "ERROR: could not create $default_config from the example template." >&2
+    exit 1
+  fi
+  echo "ERROR: bootstrap config missing. Created $default_config from the example template; review and configure it before re-running." >&2
+  exit 1
+fi
+
 # Export the runner-selected file so step subshells that re-source conf.sh
 # and call load_conf with no arguments resolve the same config (see conf.sh).
 if [[ -n "$CAPS_CONFIG" ]]; then
   export BOOTSTRAP_CONFIG_FILE="$CAPS_CONFIG"
 fi
 
+validate_capabilities "$CAPS_CONFIG"
 load_conf "$CAPS_CONFIG"
 
 # ---------------------------------------------------------------------------
@@ -169,12 +185,12 @@ if [[ ${#steps_by_num[@]} -eq 0 ]]; then
   exit 0
 fi
 
+validate_step_requirements "${steps_by_num[@]}" "$SCRIPT_DIR"/user/init.d/[0-9]*
+
 # ---------------------------------------------------------------------------
 # Run steps in numeric order
 # ---------------------------------------------------------------------------
 
-failed=0
-declare -a failed_names=()
 selector_matched=0
 
 mapfile -t sorted_nums < <(printf "%s\n" "${!steps_by_num[@]}" | sort -n)
@@ -233,22 +249,22 @@ for num in "${sorted_nums[@]}"; do
 
   echo "==> Running $name"
   if [[ -n "$run_script" ]]; then
-    chmod +x "$path/$run_script"
-    if (cd "$path" && "$BASH" "./$run_script"); then
+    if chmod +x "$path/$run_script" && (cd "$path" && "$BASH" "./$run_script"); then
       echo "    done."
     else
-      echo "    FAILED (exit $?)." >&2
-      (( failed++ )) || true
-      failed_names+=("$name")
+      step_status=$?
+      echo "    FAILED (exit $step_status)." >&2
+      echo "    Stopping provisioning after failed step $name." >&2
+      exit "$step_status"
     fi
   else
-    chmod +x "$path"
-    if "$BASH" "$path"; then
+    if chmod +x "$path" && "$BASH" "$path"; then
       echo "    done."
     else
-      echo "    FAILED (exit $?)." >&2
-      (( failed++ )) || true
-      failed_names+=("$name")
+      step_status=$?
+      echo "    FAILED (exit $step_status)." >&2
+      echo "    Stopping provisioning after failed step $name." >&2
+      exit "$step_status"
     fi
   fi
   echo ""
@@ -259,15 +275,6 @@ if [[ -n "$only_number" && "$selector_matched" -eq 0 ]]; then
   echo "Available steps:" >&2
   for num in "${sorted_nums[@]}"; do
     echo "  $(basename "${steps_by_num[$num]}")" >&2
-  done
-  exit 1
-fi
-
-if [[ "$failed" -gt 0 ]]; then
-  echo "" >&2
-  echo "$failed script(s) failed:" >&2
-  for name in "${failed_names[@]}"; do
-    echo "  - $name" >&2
   done
   exit 1
 fi

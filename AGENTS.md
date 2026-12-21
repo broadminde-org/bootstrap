@@ -6,7 +6,7 @@ Host provisioning for fresh Debian/Ubuntu cloud VPSes. Two tiers, each an
 | Tier | Runs as | Runner | Purpose |
 |------|---------|--------|---------|
 | root | root (via `sudo`) | `./init.sh` | Host provisioning: apt, packages, deploy user, groups, sudo, SSH hardening, ufw, fail2ban, Docker, KVM, CrowdSec |
-| user | deploy user (NOT root) | `./user/init.sh` | Per-user tooling into `$HOME`: uv/Python, Go, Node, kilo CLI, direnv, scripts, central Caddy |
+| user | deploy user (NOT root) | `./user/init.sh` | Per-user tooling into `$HOME`: uv/Python, Go, Node, kilo CLI, direnv, scripts, Caddy context |
 
 Privilege separation is strict and enforced: the root runner refuses non-root,
 the user runner refuses root. A step that needs root belongs in `init.d/`;
@@ -48,8 +48,8 @@ Rules:
   **non-interactive**. Root-tier steps source `../lib/common.sh` (enforces
   root + apt non-interactive); user-tier steps source `../lib/common.sh`
   (enforces non-root + loads config + exports version pins).
-- Fail loudly: non-zero exit on error. The runner collects failures and
-  reports them by name at the end.
+- Fail loudly: non-zero exit on error. The root runner stops at the first
+  failed step; the user runner collects failures and reports them at the end.
 
 macOS (Darwin) conventions:
 
@@ -81,23 +81,28 @@ capability stops its steps from running but never uninstalls anything.
 - A step with **no `.requires`** always runs.
 - A step with `.requires` (one capability name per line, `#` comments and
   blank lines OK) runs only when **every** listed capability is `true`.
+  For multiple entries, put prerequisites first and the selecting feature
+  last (`docker`, then `caddy`); an enabled feature with a missing prerequisite
+  fails preflight.
 - Capabilities are defined in the `capabilities:` section of the conf file:
 
 ```yaml
 # bootstrap.conf.yml  (gitignored — copy from example.bootstrap.conf.yml)
 capabilities:
   docker: true      # 50-docker, 55-lazydocker
-  caddy: true       # user/60-caddy (also requires docker → .requires lists both)
+  caddy: true       # root 60-caddy + user 60-caddy-context (both also require docker)
   kvm: false        # 57-kvm
-  dev: false        # 06-playwright-deps + user/98-npm-shared, user/99-go-shared
+  dev: false        # 06-playwright-deps + user/22-python-dev, user/25-go, user/39-playwright,
+                    # user/97-gh-auth-instructions, user/98-npm-shared, user/99-go-shared
   public: false     # 54-crowdsec (internet-facing hosts only)
+  cluster: false    # 65-bmcluster (signed prebuilt release; no auto-activation)
 ```
 
-- **Unlisted capabilities are disabled** (allowlist gating: a capability is
-  enabled only when listed and set `true`, so a typo'd key or a newly
-  introduced capability can never silently activate). Host confs should list
-  every capability explicitly — `example.bootstrap.conf.yml` does. A missing
-  conf file also disables everything, and versions default to `"latest"`.
+- **Unlisted capabilities are disabled** (allowlist gating). Host confs may
+  omit disabled features; `example.bootstrap.conf.yml` is the canonical list of
+  valid names. Both runners fail before any step on a missing config or
+  `capabilities:` block, malformed/unknown/duplicate capability entries, or
+  unknown active `.requires` names. Other config sections remain optional.
 - Config resolution: `<hostname>.conf.yml` (repo root) takes precedence over
   `bootstrap.conf.yml`. Both runners resolve the file the same way and export
   it as `BOOTSTRAP_CONFIG_FILE`, so step subshells that re-source `conf.sh`
@@ -112,18 +117,59 @@ Current capability map (verify against `*/.requires` files before editing):
 
 | Capability | Gated steps |
 |---|---|
-| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `user/init.d/50-docker-plugins`, `user/init.d/60-caddy` |
-| `caddy` | `user/init.d/60-caddy` (with `docker`) |
+| `docker` | `init.d/50-docker`, `init.d/55-lazydocker`, `user/init.d/50-docker-plugins`, `init.d/60-caddy`, `user/init.d/60-caddy-context` |
+| `caddy` | `init.d/60-caddy`, `user/init.d/60-caddy-context` (with `docker`) |
 | `kvm` | `init.d/57-kvm` |
-| `dev` | `init.d/06-playwright-deps`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
+| `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
 | `public` | `init.d/54-crowdsec` |
-| `woodpecker` | `init.d/45-woodpecker-local` |
+| `cluster` | `init.d/65-bmcluster` (independent of `docker` and `dev`) |
+| `woodpecker` | RETIRED — `init.d/45-woodpecker-local.disabled`; the local backend agent runs as the deploy user via a user systemd unit provisioned by the ci repo's `init.d/20-agent-local` |
+
+Optional `host.hostname` is applied by root `01-hostname` before
+`02-apt-update-upgrade`. Empty/omitted leaves identity unchanged; configured
+values must be lowercase short DNS labels (1-63 characters, not all numeric).
+The step reconciles `/etc/hosts` and tells installed cloud-init to preserve the
+hostname. The runner pins its config for this run; rename hostname-specific
+config files to match the new name before the next run, or use `bootstrap.conf.yml`.
 
 The conf file also has `versions:` (toolchain pins: uv, python, kilo, go,
-node — `"latest"`, `"24"`, `"1.26"`, or `"1.26.4"`), `skills:` (npx skills
-agent targets), `caddy:` (wildcard zone config), and `github:` (host
-credential role for the access walk: `packages_write` / `source_rw`).
+node, caddy — `"latest"` or exact versions; partial versions for python/go/node;
+bmcluster requires an exact release tag), `skills:` (npx skills
+agent targets), `caddy:` (wildcard zone config + `acme_email` for the ACME
+account, rendered into the Caddyfile by root/60-caddy), `ufw:` (required
+`mgmt_ssh_cidr` for step 52), `github:` (host credential
+role for the access walk), and `portal:` (`mode: dev | image`, published to
+`central.json` for app deployment steps), and `cluster:` (release trust and
+private-interface binding; required only when `cluster` is enabled).
 See `example.bootstrap.conf.yml` for the annotated template.
+
+Step 52 takes its SSH source policy only from `ufw.mgmt_ssh_cidr`, not the old
+`MGMT_SSH_CIDR` environment/.env key. Missing/empty/invalid values fail before
+mutations. All-source CIDRs must be explicit and rely on trusted upstream
+firewall access control; adding a new allowance never removes existing SSH rules.
+
+### Python tooling
+
+- `user/init.d/20-python` is unconditional: install/update uv under its existing
+  version policy, then ensure uv-managed CPython. Python accepts numeric major,
+  major.minor, or exact requests; reuse a matching managed interpreter without
+  a patch upgrade. System Python cannot satisfy this check. Resolve `latest`
+  from the selected uv's stable CPython catalog only after uv installation;
+  fail if no candidate is available, with no hardcoded fallback.
+- `user/init.d/22-python-dev` requires only `dev` and provisions only Ruff.
+  Use `uv tool install --upgrade --python "$managed_python" --no-python-downloads ruff`
+  with an explicit existing managed interpreter matching the Python request
+  (installed managed CPython discovery for `latest`). Do not download Python,
+  fall back to system Python, invoke step 20, or use `--force`. Missing uv or
+  managed Python must fail with guidance to run `./user/init.sh 20-python`.
+- Ruff is unpinned: uv resolves the latest compatible release on each enabled
+  run, without unnecessarily reinstalling an already-current tool. Add no Ruff
+  version key or pin. Registry, installation, and executable-collision failures
+  remain nonzero. Disabling or omitting `dev` skips provisioning but leaves
+  existing tools installed.
+- Tool environments stay isolated under the deploy user's home. mypy, pytest,
+  coverage, and project dependencies remain project-owned; do not modify
+  project environments or lockfiles, or prune older managed interpreters.
 
 ## Configuration & secrets
 
@@ -141,6 +187,51 @@ See `example.bootstrap.conf.yml` for the annotated template.
 - No step currently generates host secret files; if one ever does, generate
   it in-step, write it outside the repo or under a gitignored `secrets/`
   (0700/0600), and never commit it.
+
+### Shared project scripts
+
+The shared `dev` and `build` commands source a project's root `.env` as trusted
+Bash. Docker Compose reads `.env` using dotenv interpolation rules instead;
+Compose values must not rely on Bash expansion, command substitution, or other
+shell syntax. Keep shared values in syntax accepted by both consumers. `stack`
+must not introduce another incompatible `.env` parser. Never print secrets or
+copy secret values into logs, generated reports, or other result artifacts.
+In `build`, explicit caller environment wins over `.env` for the `IMAGE_*`
+family (`IMAGE_REGISTRY`, `IMAGE_NAME`, `IMAGE_TAG`, `IMAGE_ALIAS_TAGS`), so a
+throwaway-registry test can override `IMAGE_REGISTRY` without editing `.env`.
+
+The shared script configuration variables below are optional. Unset values
+retain the pre-migration behavior; examples are illustrative and belong in a
+project's local `.env` (not this repository):
+
+| Variable | Default and behavior | Example |
+|---|---|---|
+| `FRONTEND_DEV_HOST` | `::`; dual-stack Vite bind default (pre-existing behavior) | `127.0.0.1` |
+| `FRONTEND_PORT` | Unset; Vite auto-selects a port and shared `dev` parses/exports it. When set, Vite uses that strict port. | `5173` |
+| `FRONTEND_HMR_HOST` | Unset; preserves the project's existing HMR behavior | `portal.dev.example.net` |
+| `FRONTEND_HMR_PROTOCOL` | Unset; preserves the project's existing HMR behavior | `wss` |
+| `FRONTEND_HMR_CLIENT_PORT` | Unset; preserves the project's existing HMR behavior | `443` |
+| `DEV_CADDY_HOST_PREFIX` | Unset; no central-Caddy discovery. When set, derives `FRONTEND_HMR_HOST` from `central.json` unless the host is explicit. | `portal.dev` |
+| `CI_TEST_GO_DIR` | `.`; root-level Go detection | `backend` |
+| `CI_TEST_NODE_DIR` | `.`; root-level Node detection | `frontend` |
+| `CI_TEST_PYTHON_DIR` | `.`; root-level Python detection | `python` |
+| `CI_TEST_NODE_CHECK_SCRIPT` | `check`; default Node check script | `lint` |
+| `CI_TEST_NODE_BUILD_SCRIPT` | `build`; default Node build script | `build:ci` |
+| `CI_TEST_NODE_E2E_SCRIPT` | `test:e2e`; default Node E2E script | `test:browser` |
+| `BUILD_SWAG_VERSION` | Unset; preserves existing Swagger executable selection | `v1.16.4` |
+| `BUILD_SWAG_DIR` | `backend`; Swagger working directory | `api` |
+| `BUILD_SWAG_MAIN` | `main.go`; Swagger entry point | `cmd/server.go` |
+| `BUILD_SWAG_OUTPUT` | `docs/swagger`; generated output directory | `api/openapi` |
+| `BUILD_SWAG_PARSE_DEPENDENCY` | `true`; preserves existing dependency parsing | `false` |
+| `BUILD_SWAG_PARSE_INTERNAL` | `true`; preserves existing internal parsing | `false` |
+| `BUILD_SWAG_REQUIRED_PATHS` | Empty; no additional required path checks. Separate multiple exact paths with commas. | `/api/health,/api/config` |
+| `BUILD_GENERATE_STRICT` | `false`; generation failures retain compatibility behavior | `true` |
+| `IMAGE_ALIAS_TAGS` | Empty; no extra image aliases. Separate aliases with commas. | `main,stable` |
+
+`stack config` prints Docker Compose's effective configuration using the
+resolved project files and profiles, and accepts Compose config flags. Treat
+its output as potentially sensitive because Compose interpolation can include
+secret values; do not capture or publish it in result artifacts.
 
 ## Runner CLI (both tiers, identical)
 
@@ -174,15 +265,78 @@ a missing/non-numeric `--from` operand.
 
 ## Testing
 
-No automated test suite — verify by running steps on a disposable VM.
-Every step must be safe to re-run. Test both selectors:
+Focused source-owned regression tests exist; see README and adjacent `tests/`
+directories. Offline tests do not prove live firewall or packet-path behavior.
+Verify provisioning on a disposable VM as a manual operator action.
+Every step must be safe to re-run. The operator manually tests both selectors:
 
 ```bash
 sudo ./init.sh 50-docker     # single step
 sudo ./init.sh --from 50     # resume from a point
 ```
 
+For Python, manually run as the non-root deploy user from the repository root
+on a disposable development host with `dev: true`:
+
+```bash
+./user/init.sh 20-python
+./user/init.sh 22-python-dev
+uv python list --only-installed --managed-python
+uv tool list
+ruff --version
+ruff check --help
+ruff format --help
+./user/init.sh 20-python
+./user/init.sh 22-python-dev
+uv python list --only-installed --managed-python
+uv tool list
+ruff --version
+```
+
+Compare inventories and Ruff's version between runs: an already-current rerun
+should retain the version. With an isolated config where `dev` is false or
+omitted, verify step 22 is skipped and the existing Ruff still appears in the
+inventory and runs. Verify tools through their CLI and uv inventory, not Python
+imports or an `uv run` command that could create a project environment.
+
 ## Conventions
+
+- Central Caddy is root-tier `60-caddy`: one host Compose project `infra` at
+  `/opt/infra/compose.yaml`, Caddy files `/opt/infra/caddy`, assets `/opt/infra/www`.
+  User `60-caddy-context` installs skills/docs only. Root never touches `$HOME`.
+  `admins` are fully trusted host operators; Docker authorization is explicitly
+  root-equivalent. Enroll trusted accounts in both `admins` and `docker`.
+  Shared directories are setgid `2770`, atomic state/locks and secrets `0660`;
+  never make secrets world-readable or shared state root-only `0600`.
+  Enrollment requires a new login to activate both groups; plain child bash
+  inherits old groups. `newgrp admins` can activate admins when docker is already
+  active. Verify process membership with `id -nG`, not `id -nG ACCOUNT`.
+  See `docs/central-caddy.md` for manual clean deployment and volume restoration.
+
+- Docker step `50-docker` owns creation and validation of `edge` after the daemon
+  is running: retain the former step 60 random non-overlapping `/16` allocator
+  within `172.16.0.0/12`, and validate rather than replace an existing network.
+  Step 54 only discovers Docker's default-bridge IPv4 gateway as the LAPI
+  destination and edge's actual bridge interface/subnet as permitted sources;
+  no manual `CROWDSEC_LAPI_HOST_IPV4` configuration key is supported. Step 60
+  consumes edge and preserves Caddy's subnet-plus-two reservation. Caddy remains
+  edge-only with `host.docker.internal:host-gateway`; unsupported host-gateway
+  overrides are rejected. The endpoint-specific nftables INPUT guard permits
+  loopback and all edge callers only to the discovered gateway on TCP 8080,
+  with a narrow UFW allowance. There is no localhost translation. Redeployment
+  and packet-path acceptance are manual operator root-shell actions, never agent
+  actions; see `docs/central-caddy.md#manual-lapi-redeployment-and-acceptance`.
+
+- Private dev routing: see `docs/private-dev-routing.md` and its linked acceptance
+  record. Shared ingress requires a Caddy connection-source IP gate; DNS,
+  certificates and backend firewall rules alone do not make a hostname private.
+
+  Do not trust forwarded headers without explicit approval and observed evidence.
+  Unsupported private transports must fail before backend startup.
+- App firewall tooling lives in root-tier `62-firewall-rule`; it owns only its
+  dedicated nftables app table, never Docker/UFW/NetBird tables. Installing the
+  CLI or listing desired policy does not prove effective protection. Mutations
+  remain operator-only; agents must not execute sudo or use Docker as escalation.
 
 - Steps and libs carry `shellcheck` annotations; keep them clean.
 - Compare-before-write for any managed file (sudoers, profile blocks,

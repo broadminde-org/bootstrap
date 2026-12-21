@@ -26,7 +26,7 @@ class ContextFilesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
-        self.root = Path(self.scratch.name)
+        self.root = Path(self.scratch.name).resolve()
         self.step = self.root / "repo/user/init.d/37-kilo-settings"
         self.home = self.root / "home"
         self.home.mkdir()

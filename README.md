@@ -20,11 +20,12 @@ installed, and — depending on the capability flags set in
 
 After the root tier finishes, log in as the deploy user and run the
 **user tier** (`./user/init.sh`). It installs per-user
-tooling into `$HOME/.local/bin/` — `uv`, a uv-managed Python, the
+tooling under `$HOME`, with CLIs exposed through the user PATH — `uv`,
+uv-managed CPython, Ruff when `dev` is enabled, the
 `kilo` CLI, Go toolchain, Node.js, direnv, and wrappers for the
 `llmdocs` and user scripts that ship in this repo — and, when the
-`caddy` capability is enabled, provisions the host's central Caddy
-reverse proxy at `~/infra/caddy/`. The user tier is **not**
+`caddy` capability is enabled, installs context for the root-provisioned
+central Caddy at `/opt/infra/caddy/`. The user tier is **not**
 capability-gated as a whole; individual steps declare their own
 `.requires`.
 
@@ -32,32 +33,116 @@ After both tiers finish, individual apps (e.g. `apps/<app>/` in
 their own repository) take over and run their own `init.sh` as the
 deploy user.
 
+### Python tooling (20-python, 22-python-dev)
+
+`20-python` always runs, independently of `dev`. It installs or updates uv
+according to the existing version policy, then ensures **uv-managed CPython**.
+Numeric major (`3`), major.minor (`3.13`), and exact (`3.13.2`) requests match
+literal version components. An existing matching managed interpreter is reused;
+a partial request does not trigger a patch upgrade. System Python does not
+satisfy the check. For `latest`, resolve a stable CPython candidate from the
+selected uv's catalog only after uv installation/update; fail clearly if none
+is available, rather than using a hardcoded fresh-host fallback. Existing
+environment-over-configuration precedence remains unchanged. Older managed
+interpreters, system Python, and user-created executable links are not pruned.
+
+`22-python-dev` requires **only `dev`** and installs **only Ruff**, in an
+isolated uv tool environment under the deploy user's home. It requires uv and
+an existing managed CPython matching the configured request; for `latest`, it
+discovers an installed managed CPython after step 20. It passes that interpreter
+explicitly with the equivalent of
+`uv tool install --upgrade --python "$managed_python" --no-python-downloads ruff`.
+It neither runs step 20 nor downloads Python or falls back to system Python.
+Missing prerequisites fail with guidance to run `./user/init.sh 20-python`
+from the repository root, including when step 20 failed earlier in a full run.
+
+Ruff has **no version pin or configuration key**. Each enabled provisioning run
+lets uv resolve the latest release compatible with the selected interpreter;
+an already-current tool is not unnecessarily reinstalled. The unversioned
+install request also replaces a previous uv tool pin. Changing Python series
+requires rerunning 20 then 22 to bind Ruff to the selected interpreter.
+Registry access is required: resolution, installation, and offline failures
+remain visible and nonzero even if an older Ruff still works. An unrelated
+executable collision fails rather than overwriting it with `--force`.
+
+mypy, pytest, coverage, and project dependencies remain **project-owned**.
+Bootstrap does not add pyright, install these tools into project `.venv`s, or
+change project lockfiles. Disabling or omitting `dev` skips step 22's
+provisioning; it does not uninstall existing Ruff or other development tools.
+
+Manual validation, as the **non-root deploy user** from the repository root on
+a disposable development host with `dev: true` (not a live bootstrap run):
+
+```bash
+./user/init.sh 20-python
+./user/init.sh 22-python-dev
+uv python list --only-installed --managed-python
+uv tool list
+ruff --version
+ruff check --help
+ruff format --help
+
+# Repeat in the same order and compare the inventories/version.
+./user/init.sh 20-python
+./user/init.sh 22-python-dev
+uv python list --only-installed --managed-python
+uv tool list
+ruff --version
+```
+
+Expect matching managed CPython to be reused and an already-current Ruff version
+to remain unchanged. In an isolated fixture with `dev: false` or omitted, run
+the step-22 selector and verify it is skipped while `uv tool list` and
+`ruff --version` still show the existing tool. Use CLI and uv inventories for
+validation, not imports through `uv run --no-project -- python`, which do not
+verify isolated tools and can create an environment.
+
+Focused regression tests use stubbed uv/network commands and a disposable home
+under `${TMPDIR:-/tmp}`; they do not provision the host:
+
+```bash
+bash user/init.d/22-python-dev/tests/test-provisioning.sh
+```
+
 ### Central Caddy (60-caddy)
 
-When both `docker` and `caddy` capabilities are enabled, the user tier
-installs **one Caddy reverse proxy per host** at `~/infra/caddy/`
-(everything deploy-user owned — the step runs as the deploy user and
-needs only docker group membership). It listens on 80/443 and serves
+When both `docker` and `caddy` capabilities are enabled, root-tier `60-caddy`
+installs **one host Compose project**, `infra`, at `/opt/infra/compose.yaml`.
+Caddy files live at `/opt/infra/caddy`, static assets at `/opt/infra/www`,
+and the CLI is `/usr/local/bin/caddy-route`. The root-created `admins` group
+is fully trusted with shared configuration and Docker access (root-equivalent).
+User-tier `60-caddy-context` installs only per-user skills and context.
+It listens on 80/443 and serves
 TLS for every app on the host. App stacks register Caddyfile snippets
 via `caddy-route`:
 
 ```bash
 caddy-route register myapp ./myapp.caddy   # add a site
-caddy-route deregister myapp               # remove it
-caddy-route list                           # see what's running
+caddy-route deregister myapp               # public removal; private deny tombstone
+caddy-route list --json                    # desired/effective status; nonzero on drift
 ```
 
-Snippets are plain Caddyfile site blocks (no global options — ACME email,
-logging, CrowdSec, and Admin API are owned centrally). Start the provisioned
-stack explicitly with `cd ~/infra/caddy && docker compose up -d`; the
+Public snippets are canonical default-HTTPS443 DNS site blocks, with no redirects,
+catchalls, alternate ports or imports. Hostname ownership and private endpoint
+reservations are enforced, but trusted snippets are not a secret/file-root sandbox.
+Global options, logging, CrowdSec and Admin API are owned centrally. Start the provisioned
+stack explicitly with `cd /opt/infra && docker compose up -d caddy`; the
 provisioning step never starts a stopped container. Caddy resumes its autosaved
-configuration across restarts, while `routes.d/` remains the source of truth
-and `caddy-route reconcile` replays it when needed.
+configuration across restarts, while sealed `.route-state.json` is authoritative.
+Legacy `routes.d/` files are retained/suppressed, not ongoing authority; changed
+legacy bytes require migration. `list` also prints JSON and exits zero only for
+effective state without pending transactions; corruption can fail without JSON.
+Provisioning an existing stopped registry refuses before managed updates; start
+and reconcile its current configuration first, or follow clean redeployment.
 
 Full documentation: [docs/central-caddy.md](docs/central-caddy.md)
 
 Wildcard zones are configured via the `caddy:` section of `bootstrap.conf.yml`
-(`base_domain` + `wildcards` labels). They render only after acme-dns
+(`base_domain` + `wildcards` labels, with optional `host_wildcard: true` to add
+`<host.hostname>.<base_domain>` and `*.<host.hostname>.<base_domain>`);
+optional `caddy.acme_email` supplies the
+ACME account contact directly to the Caddyfile, not `/opt/infra/.env`.
+Wildcard snippets render only after acme-dns
 registration; see [Wildcard zones](docs/central-caddy.md#wildcard-zones).
 
 ---
@@ -65,16 +150,16 @@ registration; see [Wildcard zones](docs/central-caddy.md#wildcard-zones).
 ## Quick start
 
 Fresh hosts provision in two phases. Step 10 — which creates the deploy
-user — runs as **root** on the fresh VPS; everything after it runs as
-the **deploy user** via `sudo` (the remaining root-tier steps resolve
-the deploy user through the shared account resolver). Root-tier commands below
-are manual operator actions, never commands for an LLM to execute.
+user — runs as **root** on the fresh VPS. Run the remaining root-tier
+steps via `sudo` as the deploy user; they resolve `BOOTSTRAP_USER` from
+the environment or `.env`, falling back to `SUDO_USER`.
+Root-tier commands below are manual operator actions, never commands for an LLM.
 
 ```bash
 # ---- Phase 1: as root on the freshly provisioned VPS ----
 apt-get install -y git
-git clone https://github.com/<your-org>/bootstrap.git
-cd bootstrap
+git clone https://github.com/<your-org>/bootstrap.git /opt/bootstrap
+cd /opt/bootstrap
 
 # Configure capabilities for this host.
 cp example.bootstrap.conf.yml bootstrap.conf.yml
@@ -94,9 +179,10 @@ EOF
 chmod 600 .env
 
 ./init.sh 10          # creates the deploy user (as root)
+chown -R luke:luke /opt/bootstrap  # use the BOOTSTRAP_USER from .env
 
 # ---- Phase 2: log out, log back in as the deploy user ----
-cd bootstrap
+cd /opt/bootstrap
 sudo ./init.sh        # all remaining root-tier steps
 cd user
 ./init.sh             # user tier
@@ -213,7 +299,8 @@ each one that needs interactive credentials:
   the conf's `github:` section: `packages_write: true` collects
   `write:packages` on publish hosts, `source_rw: true` collects the source RW
   PAT — the walk reads the conf instead of asking per run.
-- **caddy** — the ACME account email for `~/infra/caddy/.env`, plus acme-dns
+- **caddy** — checks the optional `caddy.acme_email` contact in the selected
+  bootstrap conf without prompting or writing `/opt/infra/.env`, plus acme-dns
   account registration when `caddy.wildcards` declares zone labels (prints the
   `_acme-challenge` CNAMEs to add to DNS).
 
@@ -244,8 +331,8 @@ Credentials are intentionally split by blast radius:
 |---|---|---|---|
 | Operator `gh` auth | gh credential store | gh defaults | Human issue/PR/API workflows |
 | Per-repo deploy keys | `~/.ssh/` | read-only | Source fetches for shared repos |
-| `BROADMINDE_PACKAGES_TOKEN` | `~/.config/gh/broadminde-packages.token` → `~/.npmrc` | `read:packages` | npm/GHCR package pulls |
-| `BROADMINDE_PACKAGES_TOKEN` on publish hosts | `~/.config/gh/broadminde-packages.token` → `~/.npmrc` | `read:packages`, `write:packages` | npm/GHCR package pushes |
+| `BROADMINDE_PACKAGES_TOKEN` | `~/.config/gh/broadminde-packages.token` → `~/.npmrc` and, on Docker hosts, `~/.docker/config.json` | `read:packages` | npm package access and private GHCR image pulls |
+| `BROADMINDE_PACKAGES_TOKEN` on publish hosts | Same token file and client configs | `read:packages`, `write:packages` | Publish npm packages and GHCR images |
 | `BROADMINDE_SOURCE_RW_TOKEN` | `~/.config/gh/broadminde-source-rw.token` | `repo`, `workflow` | CI/source updates, pushes, issues, and PRs |
 
 The classic PATs live in dedicated mode-0600 files under `~/.config/gh/`,
@@ -282,53 +369,213 @@ Useful follow-ups:
 
 ## Configuration (`bootstrap.conf.yml`)
 
-`bootstrap.conf.yml` is a single file with five sections: `capabilities:` (which
+`bootstrap.conf.yml` is a single file with sections: `capabilities:` (which
 provisioning steps run), `versions:` (which toolchain versions to install),
 `skills:` (which agent targets receive npx-installed skills), `caddy:`
-(wildcard zone `base_domain` and `wildcards` labels), and `github:` (host
-credential role for the access walk).
+(wildcard zone `base_domain`, `wildcards` labels and optional `acme_email`),
+`ufw:` (explicit `mgmt_ssh_cidr` source policy), `github:` (host
+credential role for the access walk), `portal:` (the central-Caddy Portal
+mode, `dev` or `image`), and `cluster:` (opt-in release trust and private
+listener settings). The Caddy discovery file publishes the effective
+`base_domain` and `portal_mode` so app repositories consume one runtime
+contract instead of parsing bootstrap configuration.
+
+Step 52 reads `ufw.mgmt_ssh_cidr` from the selected conf, not `MGMT_SSH_CIDR`
+in the environment or repo-root `.env`. Missing/empty/invalid values fail before
+system changes. An explicit `0.0.0.0/0` delegates SSH restriction to trusted
+upstream/cloud firewall policy; verify that policy for every public address
+family. Changing the CIDR adds an allowance and does not remove existing SSH
+allow rules; review those separately as an operator.
 
 ### Capability flags
 
 Each step in `init.d/` may declare required capabilities via a `.requires` file;
-steps without one always run. A step is skipped when **any** of its required
-capabilities is disabled.
+steps without one always run. A step is skipped when its selecting capability
+is disabled. For multiple entries, list prerequisites first and the selecting
+feature last (e.g. `docker`, then `caddy`): enabling the feature without its
+prerequisites fails before any step runs.
 
 Malformed or unreadable configuration and requirements are errors, not disabled
 capabilities. Both runners collect step admission failures and exit nonzero;
 malformed host config fails before any step runs. The supported YAML subset uses
 top-level section names, two-space key indentation, plain or single/double-quoted
 scalars, and comments. Duplicate sections/keys and unsupported scalar forms are
-rejected. Missing configuration still disables optional capabilities and defaults
-tool versions to `latest`; unlisted capabilities remain disabled.
+rejected. Missing configuration or its `capabilities:` block fails admission;
+unlisted capabilities remain disabled.
 
 | Capability | Steps gated | Default |
 |---|---|---|
-| `caddy` | user-tier 60-caddy | `true` |
-| `docker` | 50-docker, 55-lazydocker, user-tier 50-docker-plugins + 60-caddy | `true` |
+| `caddy` | root-tier 60-caddy + user-tier 60-caddy-context | `true` |
+| `docker` | 50-docker, 55-lazydocker, user-tier 50-docker-plugins, root-tier 60-caddy + user-tier 60-caddy-context | `true` |
 | `kvm` | 57-kvm | `false` |
-| `dev` | 06-playwright-deps, user-tier 98-npm-shared + 99-go-shared | `false` |
+| `dev` | 06-playwright-deps, user-tier 22-python-dev, 25-go, 39-playwright, 97-gh-auth-instructions, 98-npm-shared + 99-go-shared | `false` |
 | `public` | 54-crowdsec | `false` |
-| `woodpecker` | 45-woodpecker-local | `false` |
+| `cluster` | 65-bmcluster (preparation only; no Docker/Go dependency) | `false` |
+| `woodpecker` | RETIRED — 45-woodpecker-local.disabled (local agent runs as deploy user via ci repo) | `false` |
 
-Always-run root-tier steps (no `.requires`): 01-apt, 05-packages, 10-user,
+Always-run root-tier steps (no `.requires`): 01-hostname, 02-apt, 05-packages, 10-user,
 20-groups, 30-sudo, 40-profile, 51-ssh-hardening, 52-ufw,
-53-fail2ban, 56-ssh-client, 58-mdns, 59-gh-cli. The user tier always runs;
-per-step gating applies (e.g. 60-caddy requires `docker` + `caddy`).
+53-fail2ban, 56-ssh-client, 58-mdns, 59-gh-cli, 62-firewall-rule. Step 62 installs
+root-owned app policy tooling; installation is not backend activation or proof of
+network enforcement. The user tier always runs;
+per-step gating applies (e.g. 22-python-dev requires only `dev`, while 20-python
+is unconditional; 60-caddy-context requires `docker` + `caddy`).
 
 Capabilities are an allowlist: a capability is enabled only when it is listed
-and set to `true`. Unlisted capabilities are disabled — a typo'd key or a
-newly introduced capability can never silently activate. Host confs should
-list every capability explicitly (the example conf does). If
-`bootstrap.conf.yml` is missing entirely, every capability is treated as
-disabled and versions default to `"latest"`.
+and set to `true`. Unlisted capabilities are disabled; host confs can omit
+disabled features. `example.bootstrap.conf.yml` defines the valid names. Both
+runners reject missing configs or `capabilities:` blocks, unknown/duplicate
+names, malformed entries, and unknown active `.requires` names before running
+any steps. Other sections (`versions`, `skills`, `caddy`, `github`, `portal`, `cluster`)
+remain optional and retain their existing defaults.
+
+The `ufw` section is required when step 52 is selected; its SSH source CIDR
+has no environment or `.env` fallback.
 
 A hostname-specific override (`<hostname>.conf.yml` in the repo root) takes
 precedence over `bootstrap.conf.yml` when present. Both tiers resolve it the
 same way: each runner selects the file and exports it as
 `BOOTSTRAP_CONFIG_FILE`, and step subshells that re-source `conf.sh` honor
-that export — so root-tier gating and user-tier steps (e.g. 60-caddy's
+that export — so root-tier gating and user-tier steps (e.g. 60-caddy-context's
 `public` check) never evaluate different capability sets.
+
+### Native IPv6 Ingress Policy
+
+Docker's native published-port DNAT normally uses FORWARD, not host INPUT.
+IPv6 host listeners/userland proxies can use INPUT instead. Root step `52-ufw`
+does not add HTTPS INPUT rules merely to duplicate Docker publications. Verify
+IPv4/IPv6 ban-chain ordering and enforcement on the actual traffic paths through
+the existing `53-fail2ban` and `54-crowdsec` owners; UFW INPUT bans alone do not
+prove protection of Docker DNAT. Caddy's HTTP bouncer does not protect STUN UDP.
+
+Normal step `53-fail2ban` provisioning manages SSH only, retaining its UFW action.
+The operator-only `--ban-policy-only` mode supports existing HTTP jails without
+reintroducing them into normal provisioning. Each such HTTP jail keeps UFW and adds one
+DOCKER-USER DROP action, restricted to TCP on its configured `port` (bootstrap
+default 443). Port matching sees the post-DNAT container port; verify the mapping before
+changing published ports. There is no extra Fail2ban FORWARD-wide or UDP/STUN
+action. Packets accepted earlier on `wt0` bypass this Docker action, and a
+packet-source ban cannot enforce a proxy-reported client address when those
+addresses differ. Detection remains HTTP-log based. Step
+`54-crowdsec` uses the bouncer's supported `.yaml.local` overlay to select INPUT,
+FORWARD and, when both Docker ban chains exist, DOCKER-USER in both families.
+Hosts without Docker ban chains use the tracked host-only overlay; a
+single-family Docker ban chain is rejected. FORWARD covers earlier overlay accepts;
+DOCKER-USER retains a ban path if Docker later prepends its forwarding jumps.
+No existing NetBird, Docker, SSH, ICMPv6 or LAPI allowance is rewritten.
+
+The tracked templates are `53-fail2ban/forward-bans.local`,
+`54-crowdsec/firewall-bouncer.yaml.local` and
+`54-crowdsec/firewall-bouncer-host.yaml.local` under `init.d/`. Different existing
+destination files are refused rather than overwriting local values/extras, except
+step 53 can upgrade the exact previously deployed two-hook template identified
+by its pinned SHA-256. The existing destination filename is retained. Local edits
+or extras do not match that identity and are preserved for operator review.
+The primary bouncer file and its exact credentials remain unchanged. Step 54
+installs the distro `python3-yaml` parser for secret-screened YAML validation.
+Do not use the bouncer's `-t` against a live installation: version 0.0.36
+initializes and cleans up firewall state even in test mode.
+
+After disposable-host qualification (or an explicit operator-authorized bypass)
+and root-policy application/recovery
+approval, the operator can apply only these policies from the bootstrap root:
+
+```bash
+sudo bash init.d/53-fail2ban/run.sh --ban-policy-only
+sudo bash init.d/54-crowdsec/run.sh --ban-policy-only
+```
+
+These commands require the installed services and active UFW. Step 53 validates
+the installed configuration and, when changed or not active, restarts only the
+HTTP jails without `--unban`, then asserts `ufw` and `docker` actions are present
+and the obsolete `forward` action is absent. Ordinary reload in the installed
+Fail2ban 1.1.0 was reproduced discarding newly added actions. An unchanged,
+already-active policy requires no jail restart. Verify restoration of existing
+unexpired HTTP bans after a restart; SSH and the daemon are not restarted. Step 54 restarts
+only the firewall bouncer when installing its overlay; decision hydration can
+leave a transient protection gap. Neither runs apt, edits UFW defaults/LAPI,
+restarts Docker/Caddy/Management/relay, or performs network migration. Presence
+of ban jumps is not proof of ordering or enforcement: verify both families before
+Docker/overlay accepts, existing decision hydration and controlled bans from a
+test source, never the operator's source. Recheck after other firewall writers.
+
+Before application, record whether each destination was absent and identify any
+pre-existing local override. Qualify apply/rerun and recovery on a disposable
+host unless the operator explicitly waives that test under AGENTS.md. Under
+separate root recovery approval, if an originally absent destination
+now matches its exact tracked template, remove only that generated file and
+reconcile the same HTTP jails or restart the bouncer as appropriate. Never remove
+a pre-existing/local-edited file or change credentials to force recovery.
+Reverting forwarding bans restores the known enforcement gap and blocks network
+migration/relay activation until policy is safe again.
+
+Offline policy/detection checks: `python3 init.d/lib/test_ban_policy.py` (requires
+installed fail2ban and distro PyYAML); these never call a live firewall or daemon.
+
+Before migration, confirm the intended exposure of existing IPv6 publications
+and obtain site-owner authorization contracts for private sites on shared Caddy.
+Public API success or unchanged route files do not prove private-site safety.
+Required host-policy changes must be operator-applied before unsafe native
+ingress is exposed. No blanket INPUT/FORWARD accepts or competing firewall owner.
+
+Step `50-docker` already provisions IPv6, ip6tables, userland proxy and kernel
+forwarding; inspect applied settings rather than restarting the daemon merely to
+reapply them. Native STUN remains a separately approved app activation after the
+network checkpoint. Verify exact UDP publications and FORWARD/NAT counters and
+use an independent IPv6 STUN executor: UDP6-to-IPv4 proxy responses are not proof
+of native IPv6 mapped addresses. Historical host work is retained in
+`_plans/NETBIRD_DUAL_STACK_PLAN.md`; it is not a current execution queue.
+
+### Edge Network Ownership
+
+Root step `50-docker` creates or validates `edge`, using a non-overlapping IPv4
+subnet rather than pinned host-specific addressing. Root step `60-caddy` consumes
+that network; user step `60-caddy-context` installs context only. Existing
+incompatible networks are rejected and left unchanged. Bootstrap does not provide edge migration or
+rollback tooling. Verify firewall enforcement and application authorization on
+both address families before exposing services.
+
+### Shared project script configuration
+
+Shared `dev` and `build` source project-root `.env` files as trusted Bash, so
+custom command values can use shell syntax. Docker Compose uses dotenv
+interpolation semantics, not Bash. Values shared with Compose should use the
+portable dotenv subset; do not assume Bash expansion or command substitution
+works in Compose. The `stack` wrapper should not add a third incompatible
+parser. Never log secrets or place secret values in reports or other result
+artifacts.
+
+All shared-script variables added or standardized by the script consolidation
+are listed here. Unset values preserve the prior behavior. Examples show
+project-local `.env` values, not repository defaults:
+
+| Variable | Default and behavior | Example |
+|---|---|---|
+| `FRONTEND_DEV_HOST` | `::`; dual-stack Vite bind default (pre-existing behavior) | `127.0.0.1` |
+| `FRONTEND_PORT` | Unset; auto-parse and export Vite's selected port. A configured value is passed as a strict port. | `5173` |
+| `FRONTEND_HMR_HOST` | Unset; leaves project HMR behavior unchanged | `portal.dev.example.net` |
+| `FRONTEND_HMR_PROTOCOL` | Unset; leaves project HMR behavior unchanged | `wss` |
+| `FRONTEND_HMR_CLIENT_PORT` | Unset; leaves project HMR behavior unchanged | `443` |
+| `DEV_CADDY_HOST_PREFIX` | Unset; does not inspect central Caddy config; when set derives an HMR host if none is explicit | `portal.dev` |
+| `CI_TEST_GO_DIR` | `.`; root-level Go detection | `backend` |
+| `CI_TEST_NODE_DIR` | `.`; root-level Node detection | `frontend` |
+| `CI_TEST_PYTHON_DIR` | `.`; root-level Python detection | `python` |
+| `CI_TEST_NODE_CHECK_SCRIPT` | `check`; required when Node directory/script configuration is enabled, otherwise prior detection applies | `lint` |
+| `CI_TEST_NODE_BUILD_SCRIPT` | `build`; required when Node directory/script configuration is enabled, otherwise prior optional-build behavior applies | `build:ci` |
+| `CI_TEST_NODE_E2E_SCRIPT` | `test:e2e`; configured E2E script is required with `--e2e`, while unconfigured projects retain the root-level optional step | `test:browser` |
+| `BUILD_SWAG_VERSION` | Unset; use the pre-existing Swagger executable resolution | `v1.16.4` |
+| `BUILD_SWAG_DIR` | `backend`; Swagger working directory | `api` |
+| `BUILD_SWAG_MAIN` | `main.go`; Swagger entry point | `cmd/server.go` |
+| `BUILD_SWAG_OUTPUT` | `docs/swagger`; generated output directory | `api/openapi` |
+| `BUILD_SWAG_PARSE_DEPENDENCY` | `true`; preserves existing dependency parsing | `false` |
+| `BUILD_SWAG_PARSE_INTERNAL` | `true`; preserves existing internal parsing | `false` |
+| `BUILD_SWAG_REQUIRED_PATHS` | Empty; no required path validation. Multiple exact paths are comma-separated. | `/api/health,/api/config` |
+| `BUILD_GENERATE_STRICT` | `false`; preserves compatibility behavior for generation failures | `true` |
+| `IMAGE_ALIAS_TAGS` | Empty; no alias tags. Multiple Docker tags are comma-separated. | `main,stable` |
+
+`stack config` displays the effective Compose configuration using the wrapper's
+resolved files and profiles, and forwards Compose config flags. Its output can
+contain interpolated secrets; keep it out of logs and result artifacts.
 
 Capabilities gate **provisioning, not runtime state**: disabling one stops its
 steps from running but never undeploys anything already installed (e.g.
@@ -337,35 +584,66 @@ steps from running but never undeploys anything already installed (e.g.
 
 ### Version pins
 
-The `versions:` section sets the toolchain version for each user-tier tool.
+The `versions:` section sets the toolchain and central Caddy version.
 Set a tool to `"latest"` to auto-resolve the newest stable release at install
-time, or pin an exact version string.
+time, or pin an exact version string. Caddy defaults to `"latest"` when omitted;
+its resolved version is saved in `/opt/infra/.env` for subsequent Compose runs.
+Python, Go, and Node also accept numeric major and major.minor requests.
+For Python, a matching installed managed interpreter satisfies a partial
+request without a patch upgrade; `latest` uses uv's catalog after uv setup.
+Ruff is deliberately outside `versions:` and upgrades unpinned via uv.
 
 | Tool | Env var | Description |
 |---|---|---|
 | `uv` | `EE_UV_VERSION` | Astral uv Python package manager |
-| `python` | `EE_PYTHON_VERSION` | CPython version installed via uv |
+| `python` | `EE_PYTHON_VERSION` | Managed CPython via uv; numeric major/minor/exact or `latest` |
 | `kilo` | `KILO_VERSION` | Kilo CLI binary |
 | `go` | `EE_GO_VERSION` | Go toolchain |
 | `node` | `EE_NODE_VERSION` | Node.js (via nvm) |
+| `caddy` | `CADDY_VERSION` | Central Caddy builder, binary, and runtime (exact version or `"latest"`) |
+| `bmcluster` | None | YAML `versions.bmcluster`: exact signed prebuilt release tag (required only when `cluster: true`; no latest fallback) |
+
+### Cluster host preparation
+
+The opt-in root-tier `65-bmcluster` prepares a password-locked, no-sudo,
+no-Docker service account and private system state after verifying a pinned
+architecture-specific binary against a signed SHA256 manifest. The publisher
+key is operator-provisioned out of band. The unit is installed **disabled**
+and requires a separate activation marker; sshd enforces a forced deny for
+the account, and the UFW rule is deny-only. It does not initialize or join a
+cluster, open multicast or control ingress, or change Avahi. The cluster
+executable has locally tested operator-socket and SSH-dispatcher paths, but
+neither the service nor cluster-managed SSH is live. A real signed release,
+two-host privilege checks and operator review remain prerequisites; opted-in
+hosts must supply their own gitignored conf after review. The service owns
+`/var/lib/bmcluster/state/sshcontrol/{id_ed25519,ssh_host_ed25519_key,binding.json,authorized_keys,known_hosts}`;
+bootstrap never creates or activates these SSH files. See the exact ownership,
+sshd handoff and enablement order in [docs/cluster.md](docs/cluster.md) before
+preparing any host. Existing live Caddy/container stacks are not affected.
 
 ### GitHub credential role
 
-The `github:` section is read by `bootstrap-access` when the `dev` capability
-is enabled. It declares host credential breadth — no init.d step is gated on
+The `github:` section is read by `bootstrap-access`. Development hosts
+configure package access automatically; Docker-only hosts can opt in to private
+GHCR pull access. It declares host credential breadth — no init.d step is gated on
 it, and flipping a key never mints a token by itself; the walk validates (or
 re-collects) the stored classic PATs to match.
 
 ```yaml
 github:
+  packages_read: false  # true on Docker hosts that pull private GHCR images
   packages_write: false  # true on publish hosts → PAT gains write:packages
   source_rw: false       # true on push/PR hosts → collects repo,workflow PAT
 ```
 
-Both keys default to `false` when unlisted, so a dev host with no `github:`
-section gets read-only package access and no source RW token. Set
-`packages_write: true` before running `github-access setup --ci`; to widen an
-existing host, flip the key and re-run `~/scripts/bootstrap-access`.
+`packages_read` and `packages_write` default to `false` when unlisted. A dev
+host gets package access automatically; a Docker-only host must set
+`packages_read: true` to configure private GHCR pulls. Set `packages_write: true`
+on publish hosts to require `write:packages`; Docker hosts also configure GHCR
+auth and dev hosts configure npm auth. To widen an existing host, change the
+role and re-run `~/scripts/bootstrap-access`. Docker credentials are stored in
+`~/.docker/config.json` with mode 0600 (unless Docker uses an external credential
+helper).
 
 ### Example configurations
 
@@ -430,7 +708,8 @@ bootstrap/
 │   │   ├── env.sh                    # sets EE_ROOT=bootstrap, toolchain version pins
 │   │   ├── common.sh                 # root check + DEBIAN_FRONTEND / NEEDRESTART_MODE exports
 │   │   └── conf.sh                   # unified config reader: load_conf, cap_enabled, step_requires_caps, get_pinned_version
-│   ├── 01-apt-update-upgrade/        # apt-get update + upgrade -y
+│   ├── 01-hostname/                  # optional host.hostname from config
+│   ├── 02-apt-update-upgrade/        # apt-get update + upgrade -y
 │   ├── 05-packages/                  # git, curl, wget, vim, htop, unzip, ca-certificates, sudo,
 │   │   └── packages.txt              #   gnupg, gettext-base, jq, openssl, direnv, build-essential
 │   ├── 06-playwright-deps/           # browser shared libs (Chromium/Firefox/WebKit; dev-gated)
@@ -442,36 +721,42 @@ bootstrap/
 │   │   └── wrappers/                 # root-owned /usr/local/sbin helpers (drop-caches, prune-text-logs)
 │   ├── 40-profile/                   # writes bootstrap-managed PATH block to the deploy user's .profile
 │   │   └── profile.snippet           # idempotent ~/.local/bin + ~/.kilo/bin PATH block
-│   ├── 45-woodpecker-local/          # unprivileged woodpecker account + plugin-git for local backend (woodpecker-gated)
+│   ├── 45-woodpecker-local.disabled/ # RETIRED: local agent runs as deploy user via ci/init.d/20-agent-local
 │   ├── 50-docker/                    # installs Docker CE + Compose plugin, merges daemon.json
 │   ├── 51-ssh-hardening/             # PermitRootLogin no via 00-bootstrap-*.conf drop-ins; sshd -t + effective-value assertions
-│   ├── 52-ufw/                       # ufw install + rule staging + gated auto-enable (MGMT_SSH_CIDR from .env)
-│   ├── 53-fail2ban/                  # fail2ban with sshd + Caddy jails
-│   ├── 54-crowdsec/                  # CrowdSec LAPI + iptables bouncer (vendored apt repo setup)
+│   ├── 52-ufw/                       # ufw staging + gated enable (ufw.mgmt_ssh_cidr in bootstrap conf)
+│   ├── 53-fail2ban/                  # fail2ban with SSH-only managed jail
+│   ├── 54-crowdsec/                  # gateway-bound LAPI + edge-only INPUT guard + bouncer
 │   ├── 55-lazydocker/                # drops lazydocker into the deploy user's ~/.local/bin/
 │   ├── 56-ssh-client/                # SSH client defaults + ControlMaster cleanup
 │   ├── 57-kvm/                       # qemu-kvm, libvirt, virtinst, bridge-utils
 │   ├── 58-mdns/                      # mDNS via nsswitch + private-interface Avahi config
-│   └── 59-gh-cli/                    # GitHub CLI from the official signed APT repository
+│   ├── 59-gh-cli/                    # GitHub CLI from the official signed APT repository
+│   ├── 60-caddy/                     # single /opt/infra host Compose project, root:admins
+│   ├── 62-firewall-rule/             # root-owned app policy registry and owned inet nftables protection
+│   └── 65-bmcluster/                 # signed prebuilt release, locked account, disabled unit (cluster-gated)
 ├── user/                   # USER-tier — runs as the deploy user, not as root
 │   ├── init.sh                       # user-tier runner — refuses root
 │   ├── init.d/
 │   │   ├── lib/
 │   │   │   └── common.sh             # non-root check + sources conf.sh, exports version pins
 │   │   ├── 10-llmdocs/               # installs `llmdocs` wrapper at $HOME/.local/bin/
-│   │   ├── 12-bashrc/                # ~/.local/bin + ~/.kilo/bin PATH block in ~/.bashrc
+│   │   ├── 12-bashrc/                # user toolchain PATH before ~/.bashrc's non-interactive guard
 │   │   ├── 15-direnv/                # direnv bashrc hook + profile-level direnvrc scaffold
-│   │   ├── 20-python/                # installs uv + uv-managed Python
-│   │   ├── 25-go/                    # installs Go toolchain + dev tools
+│   │   ├── 20-python/                # unconditional uv + managed CPython; reuses matching interpreter
+│   │   ├── 22-python-dev/            # unpinned Ruff upgrades via uv with existing managed Python
+│   │   │   └── .requires             # dev only
+│   │   ├── 25-go/                    # installs Go toolchain + dev tools (dev-gated)
 │   │   ├── 30-scripts/               # scripts/→$HOME/scripts/, runners→$HOME/.local/bin/, air skill + .air.toml template
 │   │   ├── 35-node/                  # installs Node.js via nvm + global npm packages
 │   │   ├── 36-kilo/                  # installs Kilo CLI via npm (after Node)
 │   │   ├── 37-kilo-settings/         # deploys Kilo context, permissions, and global LLM safety rules
 │   │   ├── 38-woodpecker-cli/        # installs pinned Woodpecker CLI into ~/.local/bin/
+│   │   ├── 39-playwright/            # installs Playwright into nvm + browsers into user cache (dev-gated)
 │   │   ├── 40-npx-skills/            # installs agent skills via npx skills CLI
 │   │   ├── 50-docker-plugins/        # gated Darwin Docker CLI plugin discovery, no runtime startup
-│   │   ├── 60-caddy/                 # central Caddy reverse proxy (one per host)
-│   │   ├── 97-gh-auth-instructions/  # points operators to the interactive ~/scripts/github-access helper
+│   │   ├── 60-caddy-context/         # per-user skills/docs only; no stack provisioning
+│   │   ├── 97-gh-auth-instructions/  # points operators to the interactive ~/scripts/github-access helper (dev-gated)
 │   │   ├── 98-npm-shared/            # configures GitHub Packages npm auth
 │   │   │   ├── .requires             # dev
 │   │   │   └── kilo/skills/          # frontend-shared-access agent skill
@@ -491,12 +776,15 @@ bootstrap/
 
 - **Root tier** (`./init.sh`) — refuses to run as non-root. Steps
   `20-groups`, `30-passwordless-sudo`, `40-profile`, `51-ssh-hardening`,
-  `55-lazydocker`, `56-ssh-client`, and `57-kvm` resolve the deploy user
+  `55-lazydocker`, `56-ssh-client`, `57-kvm`, `60-caddy`, and `65-bmcluster` resolve the deploy user
   via `init.d/lib/user.sh` (`require_deploy_user`): `BOOTSTRAP_USER`
   from the environment, then parsed repo `.env`, then `SUDO_USER`; empty,
   `root`, an invalid account name, or a
   nonexistent user is a hard error. The remaining steps work as plain
-  root.
+  root. Central Caddy also owns the shared `/opt/infra` host project; trusted
+  operators need active `admins` and `docker` membership after a new login.
+  A child bash does not refresh groups; `id -nG` checks the current process,
+  whereas `id -nG ACCOUNT` checks account database membership.
 - **User tier** (`./user/init.sh`) — refuses to run as
   root. All steps operate on `$HOME` and need no privilege
   escalation.
@@ -514,20 +802,29 @@ complete security sandbox.
 
 Every step in both tiers is designed to be safe to re-run:
 
-- `01-apt-update-upgrade` — `apt-get upgrade -y` is a no-op when up to date.
+- `01-hostname` — optional `host.hostname` in the selected config sets the static/runtime hostname, reconciles `/etc/hosts` at `127.0.1.1`, and enables cloud-init hostname preservation when installed. Empty/omitted is a no-op. Use a lowercase short DNS label (1-63 characters, not all numeric). The current run retains its selected config; rename a hostname-specific config to match the new hostname before subsequent runs, or use `bootstrap.conf.yml`.
+- `02-apt-update-upgrade` — `apt-get upgrade -y` is a no-op when up to date.
 - `05-packages` — `apt-get install -y` is a no-op when satisfied.
 - `10-create-deploy-user` — `useradd` is skipped if the user exists; `usermod -aG sudo` is idempotent; `chpasswd` always reapplies the supplied password.
 - `20-groups` — `usermod -aG` is idempotent.
 - `30-passwordless-sudo` — content is compared to the existing file; `visudo -c` validates before write.
 - `40-profile` — the PATH block is wrapped in stable BEGIN/END markers; if both markers are present, the content between them is compared to the canonical snippet and the file is left alone when they match.
-- `50-docker` — `apt-get install -y` is idempotent; `daemon.json` is rewritten each run.
+- `50-docker` — `apt-get install -y` is idempotent; `daemon.json` is rewritten each run. After Docker is running, this step creates and validates `edge`, retaining the former step 60 random non-overlapping `/16` allocator within `172.16.0.0/12`; an existing network is validated, not replaced.
 - `55-lazydocker` — version is detected; reinstall only on mismatch.
 - `59-gh-cli` — the official APT keyring and repository are compared before write; package installation is idempotent. Authentication remains a separate per-user operation.
-- `60-caddy` — syncs stack files with compare-before-write; idempotent seeding of `.env`; rendered Caddyfile compared before write; reconcile hash-skip avoids redundant `/load` pushes. Runs as the deploy user (docker group); `cscli` bouncer-key generation is idempotent and fail-open. **Never starts a stopped container** — bringing up the edge is an explicit operator action; updates apply in place only when it is already running.
+- `65-bmcluster` — verifies a pinned binary against a signed manifest before installation; rejects unexpected account privilege and active/enabled units, compares managed files, validates sshd atomically before reload with rollback, reconciles the first-match UFW deny, and never enables the service or opens ingress.
+- Root `60-caddy` owns the single `/opt/infra/compose.yaml` host project and generates CrowdSec credentials without sudo subprocesses. Shared directories are root:admins `2770`, locks/state/secrets group-accessible and not world-readable. Route changes retain serialized recovery and effective API inspection. **Never starts a stopped container**; private-state recreation requires an operator recovery window. User `60-caddy-context` installs skills/docs only. See [clean redeployment](docs/central-caddy.md#clean-redeployment).
+
+- Security steps follow the empty replacement route inventory: fail2ban manages SSH only and removes obsolete NetBird filters only with the exact bootstrap ownership marker. Operator jail/filter files are preserved or cause a refusal, not overwritten. CrowdSec compares its entire marked acquisition drop-in and omits it until the Caddy request log exists; rerun step 54 after logging starts. Both validate installed configuration before activation. Neither service health nor UFW bans prove Docker protection.
+- Step 54 only discovers Docker's default-bridge IPv4 gateway as the LAPI destination and edge's actual interface/subnet as permitted sources; it does not create edge or require a manual `CROWDSEC_LAPI_HOST_IPV4` key. LAPI and host clients use that gateway on TCP 8080. The persistent early nftables INPUT guard allows loopback and all edge callers only to that endpoint and drops other callers; active UFW and a narrow interface/source/destination rule are required. Step 60 consumes edge, preserving Caddy's subnet-plus-two reservation and edge-only `host.docker.internal:host-gateway` mapping. Unsupported host-gateway overrides are rejected; there is no localhost translation. Existing wildcard listeners/local overrides require operator review. See [CrowdSec boundaries and manual acceptance](docs/central-caddy.md#crowdsec). This is the requested ownership contract; documentation updates alone do not establish implementation or live acceptance.
+- Offline security regression command: `uv run --no-project python -B -m unittest discover -s tests -p test_security_provisioning.py -v`. Tests use explicit `/tmp/kilo` scratch and mocked validators/system commands; no root provisioning or live firewall changes.
 - `10-llmdocs` / `30-scripts` — rewrites wrappers each run; no state to track.
-- `20-python` — `uv --version`, `uv python list --only-installed` are each checked; sub-tools that match are skipped.
+- `20-python` — checks uv's version and only uv-managed CPython; matching numeric major/minor/exact requests are reused without patch upgrades. Resolves Python `latest` from the selected uv's catalog after uv setup, with no hardcoded fallback.
+- `22-python-dev` — requires only `dev`; unpinned `uv tool install --upgrade` resolves Ruff against an explicit existing managed interpreter with Python downloads disabled and no `--force`. Already-current tools are not unnecessarily reinstalled; failures remain nonzero. Disabling `dev` leaves existing tools installed.
 - `36-kilo` — resolves `@kilocode/cli@latest` through npm, removes legacy native and nvm-local Kilo installs, and verifies the installed package version.
 - `37-kilo-settings` — deploys canonical agents, commands, rules, default skills and explicitly selected optional skills, preserving destination-only extras. Managed destination edits are overwritten on an approved deployment. Deselected installed optionals are reported and retained without refresh, not uninstalled. Per-file deployment receipts live outside loaded context at `~/.local/state/bootstrap/kilo-context/` (directory `0700`, files `0600`), advancing after each successful write/comparison. Roots, paths, manifests, selections and receipts are preflighted before deployment. Explicit retired files are deleted only when authentic deployment receipts identify unchanged content; modified files, unknown legacy ownership and nested extras are preserved. The step does not provision scratch directories or timers. Existing `kilo.json` and bootstrap `.kilocodeignore` remain user-maintained, with filename-only manual-merge notices, never raw diffs. Recognized JSONC receives managed instructions and ordered Bash/named seeded-MCP denials, with validation and exact JSONC-only rollback. Tool permissions, visibility and server connections are distinct; no startup or sandbox guarantee follows. Rollout is nontransactional: earlier file writes/receipts/retirement survive a later JSONC failure. Source edits are not live until separately approved rollout and operator-chosen reload; review the complete destination/receipt recovery set and verify fresh-session discovery.
+
+- `39-playwright` — requires `dev`; installs `@playwright/test` into the deploy user's default nvm Node version if absent and restores missing browser binaries in `~/.cache/ms-playwright` without privilege escalation. Disabling `dev` does not remove prior installs.
 
 ### Official-client role permissions (step 37)
 
@@ -577,6 +874,12 @@ behavior require a separately authorized check against an identified official
 release with authentic receipts. The existing `kilo config check` invocation is
 retained; its availability and acceptance on that release remain unverified here.
 No source or stubbed-test result is live qualification or deployment authority.
+
+Private dev routing is tracked separately in
+[`docs/private-dev-routing.md`](docs/private-dev-routing.md). Its acceptance
+record distinguishes safe source work from pending enforced private registration,
+firewall topology and operator-only remote validation. No source plan authorizes
+host deployment or private backend publication.
 
 Local checks (non-root, existing dependencies only):
 

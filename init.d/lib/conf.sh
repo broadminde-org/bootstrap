@@ -15,8 +15,12 @@
 #     agents: "kilo"
 #
 #   github:              # host credential role (drives bootstrap-access)
+#     packages_read: false
 #     packages_write: false
 #     source_rw: false
+#
+#   ufw:                 # host firewall provisioning policy
+#     mgmt_ssh_cidr: ""  # required source network for SSH
 #
 # Replaces the former caps.sh (capabilities only, bash-regex parser) and
 # user/init.d/lib/versions.sh (versions only, standalone awk parser).
@@ -36,6 +40,10 @@
 #   get_skills_conf <key> [def]      returns skills section value or default
 #   get_caddy_conf <key> [def]       returns caddy section value or default
 #   get_github_conf <key> [def]      returns github section value or default
+#   get_portal_conf <key> [def]      returns portal section value or default
+#   get_cluster_conf <key> [def]     returns cluster section value or default
+#   get_ufw_conf <key> [def]         returns ufw section value or default
+#   get_host_conf <key> [def]        returns host section value or default
 #
 # When no config_file is provided, load_conf resolves the default in order:
 #   1. $BOOTSTRAP_CONFIG_FILE (environment) — exported by both init.sh runners
@@ -61,11 +69,16 @@ fi
 [ -n "${_BOOTSTRAP_CONF_SH_LOADED:-}" ] && return 0
 _BOOTSTRAP_CONF_SH_LOADED=1
 
-declare -A _CAP_ENABLED
-declare -A _TOOL_VERSION
-declare -A _SKILLS_CONF
-declare -A _CADDY_CONF
-declare -A _GITHUB_CONF
+declare -gA _CAP_ENABLED
+declare -gA _KNOWN_CAP
+declare -gA _TOOL_VERSION
+declare -gA _SKILLS_CONF
+declare -gA _CADDY_CONF
+declare -gA _GITHUB_CONF
+declare -gA _PORTAL_CONF
+declare -gA _CLUSTER_CONF
+declare -gA _UFW_CONF
+declare -gA _HOST_CONF
 _CONF_LOADED=0
 
 # Infer default config path from this file's own location.
@@ -73,6 +86,90 @@ _CONF_LOADED=0
 _CONF_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _CONF_ROOT="$(cd "$_CONF_SH_DIR/../.." && pwd)"
 _DEFAULT_CONF="${BOOTSTRAP_CONFIG_FILE:-$_CONF_ROOT/bootstrap.conf.yml}"
+
+# Read the deliberately small capabilities subset of YAML. Unlike the general
+# config reader, this rejects malformed and duplicate entries rather than
+# silently treating them as disabled.
+_capability_entries() {
+  local file="$1"
+  awk -v file="$file" '
+    /^capabilities:[[:space:]]*(#.*)?$/ { if (found++) { print file ": duplicate capabilities block" > "/dev/stderr"; exit 1 }; inside=1; next }
+    inside && /^[^[:space:]#]/ { inside=0 }
+    inside {
+      if (/^[[:space:]]*(#.*)?$/) next
+      if ($0 !~ /^  [a-z_][a-z0-9_]*:[[:space:]]*(true|false)[[:space:]]*(#.*)?$/) {
+        print file ":" NR ": malformed capability entry: " $0 > "/dev/stderr"
+        exit 1
+      }
+      line=$0
+      sub(/^  /, "", line)
+      key=line
+      sub(/:.*/, "", key)
+      if (seen[key]++) { print file ":" NR ": duplicate capability: " key > "/dev/stderr"; exit 1 }
+      sub(/^[^:]*:[[:space:]]*/, "", line)
+      sub(/[[:space:]#].*$/, "", line)
+      print key "=" line
+    }
+    END { if (!found) { print file ": missing capabilities block" > "/dev/stderr"; exit 1 } }
+  ' "$file"
+}
+
+# Validate the active host config against the checked-in example (the single
+# registry of recognized capabilities). Missing host keys remain disabled.
+validate_capabilities() {
+  local example="$_CONF_ROOT/example.bootstrap.conf.yml" entries key val
+  [[ -f "$example" ]] || { echo "ERROR: capability registry missing: $example" >&2; return 1; }
+  entries="$(_capability_entries "$example")" || return 1
+  _KNOWN_CAP=()
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _KNOWN_CAP["$key"]=1
+  done <<< "$entries"
+
+  local active="${1:-}"
+  [[ -n "$active" && -f "$active" ]] || { echo 'ERROR: bootstrap config missing (capabilities block required).' >&2; return 1; }
+  entries="$(_capability_entries "$active")" || return 1
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] || continue
+    if [[ ! -v _KNOWN_CAP[$key] ]]; then
+      echo "ERROR: unknown capability '$key' in $active" >&2
+      return 1
+    fi
+  done <<< "$entries"
+}
+
+# Preflight every discovered active step before provisioning changes the host.
+# In a multi-capability .requires, prerequisites come first and the feature
+# being selected comes last (e.g. docker then caddy).
+validate_step_requirements() {
+  local path file cap feature required line
+  for path in "$@"; do
+    [[ "$path" == *.disabled ]] && continue
+    [[ -d "$path" && -f "$path/run.sh" ]] || continue
+    file="$path/.requires"
+    [[ -f "$file" ]] || continue
+    feature=""
+    required=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+      cap="${line#"${line%%[![:space:]]*}"}"
+      cap="${cap%"${cap##*[![:space:]]}"}"
+      if [[ ! "$cap" =~ ^[a-z_][a-z0-9_]*$ || ! -v _KNOWN_CAP[$cap] || "$cap" == woodpecker ]]; then
+        echo "ERROR: invalid or unknown capability '$cap' in $file" >&2
+        return 1
+      fi
+      required+=("$cap")
+      feature="$cap"
+    done < "$file"
+    if [[ -n "$feature" ]] && cap_enabled "$feature"; then
+      for cap in "${required[@]}"; do
+        if ! cap_enabled "$cap"; then
+          echo "ERROR: $file enables '$feature' but requires '$cap: true'." >&2
+          return 1
+        fi
+      done
+    fi
+  done
+}
 
 # resolve_conf_file — print the active config file path:
 #   <repo root>/<hostname>.conf.yml when present, else
@@ -171,12 +268,16 @@ load_conf() {
   fi
 
   echo "Using bootstrap config: $config_file" >&2
-  local key val capabilities versions skills caddy github
+  local key val capabilities versions skills caddy github portal cluster ufw host
   if capabilities="$(_parse_section "$config_file" capabilities)" &&
     versions="$(_parse_section "$config_file" versions)" &&
     skills="$(_parse_section "$config_file" skills)" &&
     caddy="$(_parse_section "$config_file" caddy)" &&
-    github="$(_parse_section "$config_file" github)"; then
+    github="$(_parse_section "$config_file" github)" &&
+    portal="$(_parse_section "$config_file" portal)" &&
+    cluster="$(_parse_section "$config_file" cluster)" &&
+    ufw="$(_parse_section "$config_file" ufw)" &&
+    host="$(_parse_section "$config_file" host)"; then
     :
   else
       printf 'Error: malformed bootstrap configuration: %s\n' "$config_file" >&2
@@ -201,6 +302,22 @@ load_conf() {
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _GITHUB_CONF["$key"]="$val"
   done <<< "$github"
+
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _PORTAL_CONF["$key"]="$val"
+  done <<< "$portal"
+
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _CLUSTER_CONF["$key"]="$val"
+  done <<< "$cluster"
+
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _UFW_CONF["$key"]="$val"
+  done <<< "$ufw"
+
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _HOST_CONF["$key"]="$val"
+  done <<< "$host"
   _CONF_LOADED=1
 }
 
@@ -310,11 +427,34 @@ get_caddy_conf() {
   fi
 }
 
+get_host_conf() {
+  local key="$1" default="${2:-}"
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+  printf '%s\n' "${_HOST_CONF[$key]:-$default}"
+}
+
+get_ufw_conf() {
+  local key="$1"
+  local default="${2:-}"
+
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+
+  if [[ -v _UFW_CONF[$key] && -n "${_UFW_CONF[$key]}" ]]; then
+    echo "${_UFW_CONF[$key]}"
+  else
+    echo "$default"
+  fi
+}
+
 # get_github_conf <key> [default]
 #
 # Returns a key from the github: section (host credential role:
-# packages_write, source_rw), or <default> (empty) when unset or the
-# section is absent — both mean the host holds read-only credentials.
+# packages_read, packages_write, source_rw), or <default> (empty) when unset
+# or the section is absent — both mean the host holds read-only credentials.
 get_github_conf() {
   local key="$1"
   local default="${2:-}"
@@ -327,5 +467,32 @@ get_github_conf() {
     echo "${_GITHUB_CONF[$key]}"
   else
     echo "$default"
+  fi
+}
+
+get_portal_conf() {
+  local key="$1"
+  local default="${2:-}"
+
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+
+  if [[ -v _PORTAL_CONF[$key] && -n "${_PORTAL_CONF[$key]}" ]]; then
+    echo "${_PORTAL_CONF[$key]}"
+  else
+    echo "$default"
+  fi
+}
+
+get_cluster_conf() {
+  local key="$1" default="${2:-}"
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+  if [[ -v _CLUSTER_CONF[$key] && -n "${_CLUSTER_CONF[$key]}" ]]; then
+    printf '%s\n' "${_CLUSTER_CONF[$key]}"
+  else
+    printf '%s\n' "$default"
   fi
 }

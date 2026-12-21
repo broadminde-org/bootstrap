@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "app": "fixture-published",
+  "owner": "deploy",
+  "purpose": "docker_published_backend",
+  "protocol": "tcp",
+  "port": 18445,
+  "ingress_interface": "wt0",
+  "allowed_sources": ["100.100.100.10/32"],
+  "destination": "192.0.2.20",
+  "translated_port": 8080
+}

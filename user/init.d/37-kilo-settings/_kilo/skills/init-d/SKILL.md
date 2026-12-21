@@ -42,11 +42,10 @@ init.d/
 - Steps must be **non-interactive** by default. Interaction only in special,
   documented circumstances.
 - Inspect the actual runner before describing failure behavior or executing it.
-  In bootstrap, the root runner collects step-script failures, continues,
-  reports their names in a final summary, and exits nonzero; the user runner
-  collects failures and exits nonzero after its summary. Preflight/chmod
-  failures can abort either runner earlier under `set -e`. Other projects must
-  declare their own policy.
+  In bootstrap, the root runner applies `chmod +x` and stops on the first failed
+  step (including chmod failure); the user runner collects step-script failures
+  and exits nonzero after the summary. User-runner preflight/chmod failures can
+  stop it earlier under `set -e`. Other projects must declare their own policy.
 
 ## Runner contract (`init.sh`)
 
@@ -73,13 +72,11 @@ init.d/
   collecting both flat files and dirs into a map keyed by numeric prefix.
 - Loads capability config before running steps; prefers a
   `$(hostname).conf.yml` over the default conf when both exist (optional).
-- In bootstrap, the config file and its `capabilities:` block are optional. A
-  missing config produces a warning, disables all capabilities, and defaults
-  versions to `latest`; unlisted capabilities are also disabled. Validate
-  names, duplicates, requirements, and enabled features' prerequisites before
-  steps. Disabling a capability skips provisioning, never uninstalls existing
-  state. Both tiers export the same runner-selected `BOOTSTRAP_CONFIG_FILE` to
-  step subshells.
+- In bootstrap, config and its `capabilities:` block are required; unlisted
+  capabilities are disabled. Validate names, duplicates, requirements, and
+  enabled features' prerequisites before steps. Disabling a capability skips
+  provisioning, never uninstalls existing state. Both tiers export the same
+  runner-selected `BOOTSTRAP_CONFIG_FILE` to step subshells.
 
 ## Configuration and secrets
 

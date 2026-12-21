@@ -25,7 +25,7 @@ wait_for_port() {
   local start
   start=$(date +%s)
   while true; do
-    if bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
+    if bash -c 'exec 3<>"/dev/tcp/$1/$2"' -- "$host" "$port" 2>/dev/null; then
       ok "${label} ready on :${port} ($(( $(date +%s) - start ))s)"
       return 0
     fi

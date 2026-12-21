@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 12-bashrc — Ensure user tool directories are on PATH for non-login
-# interactive shells.
+# 12-bashrc — Expose user toolchains to interactive and SSH-launched shells.
 #
 # User tier: runs as the deploy user (non-root).
 # The root-tier 40-profile step writes PATH into ~/.profile, but that is only
 # sourced by login shells. VS Code integrated terminals, `bash` without `-l`,
 # and most tool-launched shells are non-login — they never see ~/.profile.
-# This step writes the same idempotent PATH block into ~/.bashrc, which is
-# sourced by all interactive non-login bash shells (see bash(1) INVOCATION).
+# SSH-launched non-interactive Bash shells can also read ~/.bashrc, but Debian's
+# default ~/.bashrc returns immediately for non-interactive shells. Put the
+# managed block before that guard so editor servers inherit the toolchain PATH.
 #
 # On macOS 40-profile is Linux-only, so nothing else puts ~/.local/bin and
 # ~/.kilo/bin on PATH for zsh — this step is the concrete substitute: it also
@@ -30,9 +30,9 @@ set -euo pipefail
 MARKER_BEGIN='# --- BEGIN bootstrap-managed PATH block (do not edit between these lines) ---'
 MARKER_END='# --- END bootstrap-managed PATH block ---'
 
-# The snippet is intentionally a literal heredoc — the convenience variables
-# and `case` / `unset` patterns match the profile.snippet in
-# init.d/40-profile/ exactly so the two blocks stay in sync.
+# Keep this block lightweight: SSH startup must not run nvm, direnv, or any
+# other interactive setup. The default nvm alias is an exact version written
+# by 35-node; other aliases are left to interactive nvm initialization.
 # shellcheck disable=SC2016
 SNIPPET_CONTENT='# Idempotent: each directory is added to PATH only if not already
 # present, so re-running this block is a no-op. Designed to be wrapped
@@ -50,7 +50,20 @@ for _bp_dir in \
         esac
     fi
 done
+if [ -r "$HOME/.nvm/alias/default" ]; then
+    IFS= read -r _bp_node_version < "$HOME/.nvm/alias/default" || :
+    if [[ $_bp_node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        _bp_dir="$HOME/.nvm/versions/node/v$_bp_node_version/bin"
+        if [ -d "$_bp_dir" ]; then
+            case ":$PATH:" in
+                *":$_bp_dir:"*) ;;
+                *) PATH="$_bp_dir:$PATH" ;;
+            esac
+        fi
+    fi
+fi
 unset _bp_dir
+unset _bp_node_version
 export PATH'
 
 # Target rc files: ~/.bashrc everywhere; on macOS also ~/.zshrc (interactive
@@ -62,7 +75,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 fi
 
 process_rc_file() {
-  managed_rc_block "$1" "$MARKER_BEGIN" "$MARKER_END" "$SNIPPET_CONTENT"
+  managed_rc_block "$1" "$MARKER_BEGIN" "$MARKER_END" "$SNIPPET_CONTENT" "$MARKER_BEGIN" prepend
 }
 
 for rc_file in "${TARGETS[@]}"; do

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "hostname": "app.example.invalid",
+  "allowed_sources": ["192.0.2.10/32", "2001:db8::10/128"],
+  "upstream": {"transport": "edge_tcp", "host": "app", "port": 5173}
+}

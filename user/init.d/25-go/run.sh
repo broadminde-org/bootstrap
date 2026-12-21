@@ -121,12 +121,18 @@ install_go() {
   echo "Downloading ${URL}..."
   curl -fsSL --retry 3 -o "${HOME}/.cache/${TARBALL}" "$URL"
 
-  # Verify against Go's published SHA256 before extracting. go.dev/dl serves
-  # the .sha256 path as an HTML vanity page (it 302s the tarball to
-  # dl.google.com but not the checksum), so fetch the digest from the
-  # canonical mirror where it is plain text.
-  echo "Verifying SHA256 (https://dl.google.com/go/${TARBALL}.sha256)..."
-  expected_sha="$(curl -fsSL --retry 3 "https://dl.google.com/go/${TARBALL}.sha256")"
+  # Verify against go.dev's published SHA256 before extracting. The
+  # historical "<url>.sha256" endpoint now returns an HTML redirect page
+  # instead of a bare checksum, so the authoritative source is the
+  # downloads JSON API, which carries a sha256 per file.
+  echo "Verifying SHA256 (go.dev/dl JSON API)..."
+  expected_sha="$(curl -fsSL --retry 3 "https://go.dev/dl/?mode=json&include=all" \
+    | jq -r --arg f "$TARBALL" '.[].files[]? | select(.filename == $f) | .sha256' \
+    | head -1)"
+  if [[ -z "$expected_sha" ]]; then
+    echo "ERROR: no published SHA256 found for ${TARBALL} on go.dev" >&2
+    exit 1
+  fi
   sha256_verify "${HOME}/.cache/${TARBALL}" "$expected_sha"
 
   GO_INSTALL_DIR="${HOME}/.local/go"

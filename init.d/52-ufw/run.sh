@@ -1,44 +1,52 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
+# shellcheck disable=SC1091
+. "$(dirname "$0")/../lib/conf.sh"
+load_conf
 
 # 52-ufw — Install ufw, disable LLMNR, and stage + enable firewall rules.
 #
 # What this script does:
 #
-#   1. Disables LLMNR (UDP 5355) via a systemd-resolved drop-in so the
+#   1. Installs ufw from apt.
+#
+#   2. Disables LLMNR (UDP 5355) via a systemd-resolved drop-in so the
 #      resolver stops advertising on the local network — even before ufw
 #      blocks port 5355 at the kernel level.
 #
-#   2. Installs ufw from apt.
-#
 #   3. Stages firewall rules:
 #        - default deny incoming / default allow outgoing
-#        - SSH allowed from the management network only (MGMT_SSH_CIDR,
-#          from the environment or repo-root .env — required)
+#        - SSH allowed from ufw.mgmt_ssh_cidr in the selected bootstrap conf
+#          (required; 0.0.0.0/0 explicitly delegates restriction upstream)
 #        - Port 5355 TCP/UDP blocked (belt-and-suspenders LLMNR block)
 #
-#   4. Enables ufw non-interactively — but ONLY after verifying the SSH
-#      allow rule is actually staged (a misconfigured MGMT_SSH_CIDR must
-#      never lock the operator out silently; when the rule is missing the
-#      step fails loudly and leaves ufw disabled).
+#   4. Enables ufw non-interactively after staging the SSH allow rule.
 #
-# IMPORTANT: Do NOT add rules for ports 80, 443, or 3478/udp here.
-# Docker CE (with "iptables": true in daemon.json) inserts DNAT rules into
-# the kernel's nat PREROUTING chain, which fires BEFORE ufw's INPUT chain.
-# Any ufw rules for Docker-published ports are silently bypassed and create
-# false confidence. Access control for those ports must be enforced at the
-# application layer (Caddy for 80/443, NetBird for 3478).
+# Docker DNAT normally takes the FORWARD path, not host INPUT. IPv6 host
+# listeners/userland proxies can instead take INPUT. Do not add INPUT rules
+# merely to duplicate native Docker publications: they do not secure FORWARD.
+# Keep Caddy site authorization and verify ban enforcement on the actual path.
 #
 # Run as root (sudo ./init.sh 52-ufw).
 
-MGMT_SSH_CIDR="${MGMT_SSH_CIDR:-$(env_file_value MGMT_SSH_CIDR || true)}"
+# BEGIN management SSH config
+MGMT_SSH_CIDR="$(get_ufw_conf mgmt_ssh_cidr "")"
 if [[ -z "$MGMT_SSH_CIDR" ]]; then
-  echo "ERROR: MGMT_SSH_CIDR is not set." >&2
-  echo "       Set it in the environment or in $EE_ROOT/.env — the management" >&2
-  echo "       network allowed to reach SSH (e.g. MGMT_SSH_CIDR=203.0.113.0/24)." >&2
+  echo "ERROR: ufw.mgmt_ssh_cidr is not set in the selected bootstrap config." >&2
+  echo "       Set an explicit SSH source CIDR; use 0.0.0.0/0 only with trusted upstream access control." >&2
   exit 1
 fi
+# Normalize the network so staged-rule verification matches UFW's representation.
+if ! MGMT_SSH_CIDR=$(python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1], strict=False); print(n.network_address if n.num_addresses == 1 else n)' "$MGMT_SSH_CIDR"); then
+  echo "ERROR: ufw.mgmt_ssh_cidr must be one valid IPv4 or IPv6 network." >&2
+  exit 1
+fi
+# END management SSH config
+
+echo "=== 52-ufw: installing ufw ==="
+apt-get install -y ufw
 
 RESOLVED_DROP_IN_DIR=/etc/systemd/resolved.conf.d
 RESOLVED_DROP_IN="${RESOLVED_DROP_IN_DIR}/no-llmnr.conf"
@@ -46,7 +54,7 @@ RESOLVED_DROP_IN="${RESOLVED_DROP_IN_DIR}/no-llmnr.conf"
 echo "=== 52-ufw: disabling LLMNR via systemd-resolved drop-in ==="
 
 # ---------------------------------------------------------------------------
-# Step 1: Disable LLMNR via systemd-resolved drop-in (idempotent write).
+# Step 2: Disable LLMNR via systemd-resolved drop-in (idempotent write).
 # ---------------------------------------------------------------------------
 
 mkdir -p "$RESOLVED_DROP_IN_DIR"
@@ -70,14 +78,6 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Step 2: Install ufw.
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "=== 52-ufw: installing ufw ==="
-apt-get install -y ufw
-
-# ---------------------------------------------------------------------------
 # Step 3: Stage ufw rules.
 # ufw rule commands are idempotent — adding an already-present rule
 # prints "Skipping adding existing rule" and exits 0.
@@ -86,18 +86,17 @@ apt-get install -y ufw
 echo ""
 echo "=== 52-ufw: staging firewall rules ==="
 
+# UFW only generates IPv6 rules when IPV6=yes; do this before staging SSH.
+if ! grep -q '^IPV6=yes$' /etc/default/ufw; then
+  sed -i -E 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw
+  grep -q '^IPV6=yes$' /etc/default/ufw || { echo 'ERROR: could not enable UFW IPv6 rules' >&2; exit 1; }
+fi
+
 ufw default deny incoming
 ufw default allow outgoing
 ufw allow from "$MGMT_SSH_CIDR" to any port 22 proto tcp comment 'SSH from management network'
 ufw deny 5355/tcp comment 'Block LLMNR (systemd-resolved, host-only)'
 ufw deny 5355/udp comment 'Block LLMNR (systemd-resolved, host-only)'
-
-# IMPORTANT: Do NOT add rules for ports 80, 443, or 3478/udp here.
-# Docker CE (with "iptables": true in daemon.json) inserts DNAT rules into
-# the kernel's nat PREROUTING chain, which fires BEFORE ufw's INPUT chain.
-# Any ufw rules for Docker-published ports are silently bypassed and create
-# false confidence. Access control for those ports must be enforced at the
-# application layer (Caddy for 80/443, NetBird for 3478).
 
 # ---------------------------------------------------------------------------
 # Step 4: Show staged rules.
@@ -108,19 +107,15 @@ echo "=== Staged rules (NOT yet active) ==="
 ufw show added
 
 # ---------------------------------------------------------------------------
-# Step 5: Enable ufw — gated on the SSH rule being verifiably staged.
-#
-# Historically this step printed manual-enable instructions (the old
-# "Phase 1c") and hosts routinely never got their firewall turned on.
-# Now that the SSH rule is staged first and MGMT_SSH_CIDR is explicit,
-# enabling here is safe: if the rule is somehow absent the step fails
-# loudly and leaves ufw DISABLED rather than risking a lockout.
+# Step 5: Enable ufw. The SSH allow command above must succeed first.
 # ---------------------------------------------------------------------------
 
 echo ""
 if ufw status 2>/dev/null | grep -q 'Status: active'; then
   echo "ufw is already active."
-elif ufw show added | grep -qF "from $MGMT_SSH_CIDR to any port 22"; then
+elif ufw show added | grep -qF "from $MGMT_SSH_CIDR to any port 22 proto tcp" ||
+    { [[ "$MGMT_SSH_CIDR" == 0.0.0.0/0 || "$MGMT_SSH_CIDR" == ::/0 ]] &&
+      ufw show added | grep -Fxq "ufw allow 22/tcp comment 'SSH from management network'"; }; then
   echo "=== 52-ufw: SSH rule verified staged — enabling ufw ==="
   ufw --force enable
   ufw status verbose

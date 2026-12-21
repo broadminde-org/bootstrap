@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "app": "fixture-caddy-backend",
+  "owner": "deploy",
+  "purpose": "caddy_host_backend",
+  "protocol": "tcp",
+  "port": 18444,
+  "ingress_interface": "br-fixture",
+  "allowed_sources": ["192.0.2.10/32"]
+}

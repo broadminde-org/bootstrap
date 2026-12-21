@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/bin/python3 -c 'import os, sys; launcher = os.path.realpath(sys.argv[1]); os.execv("/usr/bin/python3", ["/usr/bin/python3", os.path.join(os.path.dirname(launcher), "caddy_route.py"), *sys.argv[2:]])' "${BASH_SOURCE[0]}" "$@"

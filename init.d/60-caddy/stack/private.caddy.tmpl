@@ -1,0 +1,10 @@
+# Illustrative only: engine renders validated policy, never accepts this input.
+${HOSTNAME} {
+    @authorized remote_ip ${ALLOWED_SOURCES}
+    handle @authorized {
+        reverse_proxy ${UPSTREAM}
+    }
+    handle {
+        respond "Forbidden" 403
+    }
+}

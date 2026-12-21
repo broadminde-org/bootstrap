@@ -2,7 +2,7 @@
 
 # Replace one validated block, preserving dotfile symlinks and permissions.
 managed_rc_block() {
-  local file="$1" begin="$2" end="$3" content="$4" legacy="${5:-$2}"
+  local file="$1" begin="$2" end="$3" content="$4" legacy="${5:-$2}" placement="${6:-replace}"
   if [[ -L "$file" ]]; then
     file="$(realpath "$file")" || return 1
     [[ -f "$file" ]] || { echo "ERROR: dangling rc symlink" >&2; return 1; }
@@ -20,30 +20,34 @@ managed_rc_block() {
     return 1
   fi
   if [[ -f "$file" ]] && grep -qxF "$begin" "$file"; then
-    local existing
+    local existing first
     existing="$(awk -v b="$begin" -v e="$end" '
       $0 == b { active=1; next } $0 == e { active=0; next }
       active { print }
     ' "$file")"
-    [[ "$existing" != "$content" ]] || return 0
+    IFS= read -r first < "$file" || true
+    if [[ "$existing" == "$content" && ( "$placement" != prepend || "$first" == "$begin" ) ]]; then return 0; fi
   fi
   local tmp
   tmp="$(mktemp "${file}.bootstrap.XXXXXX")" || return 1
   if [[ -f "$file" ]]; then
     cp -p "$file" "$tmp" || { rm -f "$tmp"; return 1; }
-    MANAGED_RC_CONTENT="$content" awk -v b="$begin" -v e="$end" -v old="$legacy" '
+    MANAGED_RC_CONTENT="$content" awk -v b="$begin" -v e="$end" -v old="$legacy" -v placement="$placement" '
+      BEGIN {
+        if (placement == "prepend") printf "%s\n%s\n%s\n", b, ENVIRON["MANAGED_RC_CONTENT"], e
+      }
       $0 == b || $0 == old {
-        printf "%s\n%s\n%s\n", b, ENVIRON["MANAGED_RC_CONTENT"], e
+        if (placement != "prepend") printf "%s\n%s\n%s\n", b, ENVIRON["MANAGED_RC_CONTENT"], e
         seen=1; active=1; next
       }
       $0 == e { active=0; next }
       !active { print }
       END {
-        if (!seen) printf "\n%s\n%s\n%s\n", b, ENVIRON["MANAGED_RC_CONTENT"], e
+        if (!seen && placement != "prepend") printf "\n%s\n%s\n%s\n", b, ENVIRON["MANAGED_RC_CONTENT"], e
       }
     ' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
   else
-    printf '\n%s\n%s\n%s\n' "$begin" "$content" "$end" > "$tmp"
+    printf '%s\n%s\n%s\n' "$begin" "$content" "$end" > "$tmp"
   fi
   if [[ -f "$file" ]] && cmp -s "$file" "$tmp"; then
     rm -f "$tmp"

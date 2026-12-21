@@ -16,19 +16,22 @@
 #
 # Run as the deploy user (./user/init.sh 30-scripts).
 #
-# Also deploys the air agent skill (kilo/skills/ -> ~/.kilo/skills/) and ships
-# the canonical .air.toml template (templates/air.toml.template) consumed by
-# that skill.
+# Also deploys the air and image-build skills and the canonical .air.toml template.
 
 SCRIPTS_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts"
 RUNNERS_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/script-runners"
 SCRIPTS_DST="$HOME/scripts"
 RUNNERS_DST="$HOME/.local/bin"
 
-# Deploy the air agent skill (~/.kilo/skills/). Plain files; sync_dir_preserve
+# Deploy the feature-owned agent skills (~/.kilo/skills/). Plain files; sync_dir_preserve
 # never deletes, so user-installed skills survive re-runs. Same pattern as
 # user/init.d/99-go-shared/run.sh.
 sync_dir_preserve "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kilo/skills" "$HOME/.kilo/skills"
+
+AIR_TEMPLATE_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/templates/air.toml.template"
+AIR_ASSETS_DST="$HOME/.kilo/skills/air/assets"
+mkdir -p "$AIR_ASSETS_DST"
+install -m 0644 "$AIR_TEMPLATE_SRC" "$AIR_ASSETS_DST/air.toml.template"
 
 # ---------------------------------------------------------------------------
 # Prerequisites
@@ -50,6 +53,10 @@ if [ ! -d "$SCRIPTS_SRC" ]; then
 fi
 
 sync_dir_preserve "$SCRIPTS_SRC" "$SCRIPTS_DST"
+
+# Disposable fixture is source-owned; installation does not install dependencies,
+# register routes, publish ports or start services.
+sync_dir_preserve "$(dirname "$0")/tests/private-dev-fixture" "$HOME/share/bootstrap/private-dev-fixture"
 
 # ---------------------------------------------------------------------------
 # 2. Install runners into $HOME/.local/bin/

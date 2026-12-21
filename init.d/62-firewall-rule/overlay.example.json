@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "app": "fixture-api",
+  "owner": "deploy",
+  "purpose": "overlay_host_service",
+  "protocol": "tcp",
+  "port": 18443,
+  "ingress_interface": "wt0",
+  "allowed_sources": ["100.100.100.10/32", "fd00:1234::10/128"]
+}

@@ -1,0 +1,23 @@
+# Central Caddy — global options only. App routes arrive via the Admin API
+# (routes.d + caddy-route reconcile); this file must never gain site blocks.
+{
+	admin unix//run/caddy-admin.sock
+	email ${ACME_EMAIL}
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+	# Runtime diagnostics remain separate from HTTP request records.
+	log default {
+		output stderr
+		format json
+		exclude http.log.access
+	}
+	# caddy-route enables server request logging in the final JSON merge.
+	log access {
+		output file /data/logs/access.log {
+			roll_size 100mb
+			roll_keep 5
+		}
+		format json
+		include http.log.access
+	}
+$CROWDSEC_SECTION
+}

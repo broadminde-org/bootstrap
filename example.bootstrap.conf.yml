@@ -6,6 +6,15 @@
 # A hostname-specific override (<hostname>.conf.yml) is also supported
 # — it takes precedence over bootstrap.conf.yml when present.
 #
+# Optional host identity, applied by root step 01-hostname before apt setup.
+# Empty or omitted leaves the current hostname and related files unchanged.
+# Use a lowercase short DNS label, 1-63 characters; no dots or all-numeric names.
+# Cloud-init is told to preserve an explicitly configured hostname.
+# Renaming changes <hostname>.conf.yml discovery on subsequent runs: rename
+# that override file too, or keep settings in bootstrap.conf.yml.
+host:
+  hostname: ""
+
 # ── Capabilities ────────────────────────────────────────────────────────────
 #
 # Each flag controls a group of init.d steps. Steps declare required
@@ -14,9 +23,10 @@
 # capability is skipped. Steps without a `.requires` file always run.
 #
 # A capability is enabled ONLY when it is listed here and set to true.
-# Unlisted capabilities are disabled, so a host conf should list every
-# capability explicitly (as this example does) — a missing key can never
-# silently turn a feature on.
+# Unlisted capabilities are disabled, so host confs may omit disabled keys.
+# This example is the canonical list of valid capability names. The
+# capabilities block itself is required, and invalid names/values fail
+# preflight rather than silently skipping steps.
 #
 #   docker  Linux: Docker CE + lazydocker. macOS: Docker CLI, Compose, Colima
 #           and user-tier plugin discovery. Required for container hosts.
@@ -26,25 +36,42 @@
 #           Required for hosts that run VMs.
 #
 #   dev     Development-node tooling. Gates 06-playwright-deps (browser
-#           automation test dependencies) and user/98-npm-shared +
+#           system libraries), user/22-python-dev (Ruff only, unpinned upgrades
+#           via uv using existing managed Python), user/25-go (Go toolchain),
+#           user/39-playwright (per-user Node package and browser binaries),
+#           user/97-gh-auth-instructions, and user/98-npm-shared +
 #           user/99-go-shared (read-only access to Broadminde shared
 #           repositories and packages — Go modules, frontend source/package
 #           paths; deploy keys can be registered through gh by the interactive
 #           github-access helper when the operator has permission). Enable on
 #           hosts that build or test code. The user tier itself is NOT
-#           capability-gated — per-user tooling always installs.
+#           capability-gated — baseline tooling such as user/20-python always
+#           installs. Disabling/omitting dev skips provisioning, not removal of
+#           existing tools. mypy/pytest/coverage remain project-owned.
 #
 #   public  CrowdSec IPS (LAPI + iptables bouncer + Central API). Enable on
 #           internet-facing servers; disable on internal/private hosts.
+#           Step 50 creates/validates edge after Docker is running. Step 54
+#           discovers the default-bridge IPv4 gateway as the LAPI destination
+#           and edge's interface/subnet as sources; no manual LAPI address key.
+#           Step 60 consumes edge, preserving Caddy's address reservation and
+#           host-gateway mapping; unsupported host-gateway overrides are rejected.
+#           All edge containers are trusted LAPI callers; active UFW and an
+#           early gateway:8080 INPUT guard (loopback/edge only) are required.
+#           No wildcard bind or localhost translation.
 #
 #   caddy   Central Caddy reverse proxy (one per host, Docker). Installs to
-#           ~/infra/caddy via the user tier and provides a shared edge reverse
+#           /opt/infra/caddy via root tier, with /opt/infra/compose.yaml (infra), and provides a shared reverse
 #           proxy for all app stacks on the host. Snippets register via
 #           caddy-route. Requires docker. Gated on both: docker AND caddy.
 #
-#   woodpecker  Woodpecker CI local-backend account (45-woodpecker-local):
-#           provisions the unprivileged `woodpecker` system user and its
-#           per-user toolchains. Only enable on hosts that run CI jobs.
+#   woodpecker  RETIRED — 45-woodpecker-local is .disabled. The local
+#           backend agent runs as the deploy user via a user systemd unit
+#           provisioned by the ci repo's init.d/20-agent-local.
+#
+#   cluster Root-owned bmcluster binary, locked account, private state and
+#           disabled systemd unit. No Docker or Go dependency. Does not
+#           initialize/join a cluster or open the firewall. See docs/cluster.md.
 
 capabilities:
   docker: true
@@ -53,6 +80,7 @@ capabilities:
   dev: false
   public: false
   woodpecker: false
+  cluster: false
 
 # ── macOS hosts ──────────────────────────────────────────────────────────────
 #
@@ -75,18 +103,27 @@ capabilities:
 
 # ── Versions ─────────────────────────────────────────────────────────────────
 #
-# Pins the installed version of each tool. Three formats are accepted:
+# Selects the installed version of each tool. Four formats are accepted:
 #
 #   "latest"   auto-resolve to the newest stable release at install time
 #   "24"       resolve to the newest 24.x.y (major-only pin)
 #   "1.26"     resolve to the newest 1.26.x (major.minor pin)
 #   "1.26.4"   install exactly this version (fully-specified pin)
 #
-# Partial resolution (major or major.minor) is supported for go and node.
-# uv, kilo, and python accept "latest" or a fully-specified version.
-# Omit a tool (or delete the versions: section) to default to "latest".
+# Partial requests (numeric major or major.minor) are supported for python,
+# go, and node. Python reuses matching uv-managed CPython without a patch
+# upgrade; system Python does not satisfy the check. Python "latest" resolves
+# from the selected uv's stable CPython catalog after uv installation/update,
+# failing if no candidate is available rather than using a hardcoded fallback.
+# uv, kilo, and caddy accept "latest" or a fully-specified version.
+# Omit a user tool or caddy (or delete versions:) to default to "latest".
+# Ruff has no pin or versions key: user/22-python-dev uses uv tool install
+# --upgrade with an explicit existing managed Python and --no-python-downloads,
+# never --force. uv resolves the latest compatible Ruff on each dev-enabled run.
+# bmcluster requires an exact vMAJOR.MINOR.PATCH release tag (never latest).
+# bmcluster has no latest fallback: cluster: true requires its exact pin.
 #
-# Supported tools: uv, python, kilo, go, node
+# Supported tools: uv, python, kilo, go, node, caddy, bmcluster
 
 versions:
   uv: "latest"
@@ -94,6 +131,36 @@ versions:
   kilo: "latest"
   go: "latest"
   node: "latest"
+  caddy: "2.11.7"
+  bmcluster: ""  # Required only when cluster: true; set a published signed tag
+
+# Cluster release trust and host binding. All fields are required for an
+# opted-in installation, except discovery (off by default). Keep these empty
+# until signed release assets and an out-of-band public key are available.
+# release_base_url: HTTPS directory for the exact pinned tag's release assets.
+# signing_key_file: absolute path to a root-owned (not group/world writable)
+#   PEM Ed25519 public key provisioned out-of-band; never download it with
+#   the release. Assets: bmcluster_<version>_linux_{amd64,arm64}, SHA256SUMS,
+#   SHA256SUMS.sig (raw Ed25519 signature of SHA256SUMS).
+# trusted_interface: existing private interface with the configured IP.
+# control_ip: private IPv4 or ULA IPv6 address assigned to that interface.
+# control_port: unprivileged TCP port 1024..65535. No UFW allow is created.
+# discovery: off until two-host DNS-SD tests authorize enabling it.
+cluster:
+  release_base_url: ""
+  signing_key_file: ""
+  trusted_interface: ""
+  control_ip: ""
+  control_port: ""
+  discovery: "off"
+
+# Host UFW policy. Step 52 requires an explicit SSH source CIDR; empty fails
+# before any system changes. A trusted management network is preferred.
+# Use "0.0.0.0/0" only when upstream/cloud firewall access control is intended;
+# verify that upstream policy covers every publicly reachable address family.
+# This is provisioning policy, not a check of effective cloud firewall rules.
+ufw:
+  mgmt_ssh_cidr: ""
 
 # ── Agent skills ─────────────────────────────────────────────────────────────
 # Space-separated npx skills agent targets. Supported targets are defined by
@@ -107,19 +174,39 @@ skills:
 #
 #   base_domain  Zone apex (e.g. "example.com"). A label L serves *.L.<base_domain>.
 #                The special label "host" serves *.<hostname>.<base_domain>.
+#                The special label "*" warms *.<base_domain> only; register
+#                the apex <base_domain> separately as an app route.
 #
 #   wildcards    Space-separated DNS labels to render as wildcard zone
-#                snippets. Each label must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$.
+#                snippets. Each label must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$,
+#                plus the special labels "*" and "host".
 #                Wildcard rendering activates only after acmedns.json holds a
 #                real acme-dns account (registered via bin/acmedns-register).
-#                Set wildcards: "" (empty) to render no zone snippets.
+#                Set wildcards: "" and host_wildcard: false for no zone snippets.
+#
+#   host_wildcard Boolean, default false. Add <host.hostname>.<base_domain>
+#                 and *.<host.hostname>.<base_domain> for certificate coverage.
+#                 using the host zone slot; requires a valid host.hostname.
+#                 Explicit "host" labels are not duplicated.
+#
+#   acme_email   Optional ACME account contact email, rendered into Caddyfile.
+#                Configure it here, not in /opt/infra/.env. Empty omits the
+#                email directive; certificate issuance does not require it.
 #
 #   Example:  base_domain: example.com
-#             wildcards: "dev host"
+#             wildcards: "* dev host"
+#             acme_email: ops@example.com
 
 caddy:
   base_domain: example.com
   wildcards: ""
+  host_wildcard: false
+  acme_email: ""
+
+# Portal deployment mode. `dev` registers the host's Vite dev server with
+# central Caddy; `image` deploys the published portal container image.
+portal:
+  mode: dev
 
 # ── GitHub credential role ───────────────────────────────────────────────────
 #
@@ -131,6 +218,8 @@ caddy:
 #   packages_write  true on publish hosts: the GitHub Packages PAT gets
 #                   write:packages in addition to read:packages. Also set
 #                   before running `github-access setup --ci`.
+#   packages_read   true on Docker hosts that pull private GHCR images. A
+#                   development host gets package-read access automatically.
 #   source_rw       true on hosts that push source / open issues / PRs:
 #                   collects the separate repo,workflow classic PAT.
 #
@@ -138,5 +227,6 @@ caddy:
 # section gets read-only package access and no source RW token.
 
 github:
+  packages_read: false
   packages_write: false
   source_rw: false

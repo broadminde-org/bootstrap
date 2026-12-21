@@ -1,0 +1,10 @@
+# Managed by bootstrap/init.d/54-crowdsec for hosts without Docker ban chains.
+mode: iptables
+disable_ipv4: false
+disable_ipv6: false
+deny_action: DROP
+iptables_chains:
+  - INPUT
+  - FORWARD
+iptables_v4_chains: []
+iptables_v6_chains: []

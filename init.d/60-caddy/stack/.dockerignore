@@ -1,0 +1,3 @@
+# The image uses only its Dockerfile; exclude live credentials/state/stages.
+**
+!Dockerfile

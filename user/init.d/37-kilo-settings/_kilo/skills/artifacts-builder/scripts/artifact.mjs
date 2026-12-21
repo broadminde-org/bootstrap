@@ -197,6 +197,7 @@ function initialize(name, stack) {
   const install = spawnSync('npm', ['install', '--prefix', root, '--workspaces=false', '--include=dev', '--no-audit', '--no-fund', '--cache', path.join(output, 'install-cache'), '--userconfig', path.join(root, npmConfigs[0]), '--globalconfig', path.join(root, npmConfigs[1])], { cwd: root, env, stdio: ['ignore', 'ignore', 'ignore'] });
   if (install.error || install.status !== 0) fail('Local preparation failed. Incomplete destination retained for inspection; no prepared receipt written.');
   rootOfDependencies = admit(path.join(root, 'node_modules'), 'directory');
+  tree(rootOfDependencies, true);
   const receipt = { schema: 1, root, rootIdentity: identity(root), outputIdentity: identity(output), stackHash: sha(read(path.join(here, 'stack.json'))), configs: fingerprints(root), bundleHash: null };
   admission(root, stack, receipt);
   write(path.join(output, 'prepared.json'), JSON.stringify(receipt, null, 2) + '\n');

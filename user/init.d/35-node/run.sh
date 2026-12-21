@@ -5,7 +5,7 @@
 # Installs nvm, then Node.js (pinned via EE_NODE_VERSION), adds nvm sourcing
 # to ~/.bashrc, and installs global npm packages from packages.txt.
 #
-# Idempotent: skips nvm install if nvm.sh exists; skips node install if
+# Idempotent: verifies nvm.sh before reuse; skips node install if
 # version matches; skips npm packages if already installed.
 
 set -euo pipefail
@@ -13,6 +13,9 @@ set -euo pipefail
 # shellcheck source=../lib/common.sh
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+# shellcheck source=../lib/os.sh
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/os.sh"
 # shellcheck source=../12-bashrc/managed-rc.sh
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/../12-bashrc/managed-rc.sh"
@@ -90,24 +93,29 @@ install_node() {
   # (avoids install.sh's git auto-detection and SSH config issues).
   # Pinned to the v0.40.4 COMMIT, not the tag — a git tag is mutable and
   # could be re-pointed at hostile content.
-  if [[ ! -s "$NVM_DIR/nvm.sh" || ! -s "$NVM_DIR/nvm-exec" || ! -x "$NVM_DIR/nvm-exec" || ! -s "$NVM_DIR/bash_completion" ]]; then
-    echo "Installing nvm..."
-    mkdir -p "$NVM_DIR"
-    NVM_COMMIT="62387b8f92aa012d48202747fd75c40850e5e261"  # v0.40.4
-    local staging file
-    staging="$(mktemp -d "$NVM_DIR/.install.XXXXXX")"
-    for file in nvm.sh nvm-exec bash_completion; do
-      if ! curl -fLo "$staging/$file" --retry 3 "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_COMMIT}/$file" || [[ ! -s "$staging/$file" ]]; then
-        rm -rf "$staging"
-        echo "ERROR: incomplete nvm download: $file" >&2
+  NVM_COMMIT="62387b8f92aa012d48202747fd75c40850e5e261"  # v0.40.4
+  NVM_SHA256="7bb0324a92b1b7a3d612a00fd361f0daa78960cb4d404e7e42acf76eb53f6850"
+  mkdir -p "$NVM_DIR"
+  for nvm_file in nvm.sh nvm-exec bash_completion; do
+    if [[ ! -s "$NVM_DIR/$nvm_file" ]] ||
+       { [[ "$nvm_file" == nvm.sh ]] && ! sha256_verify "$NVM_DIR/nvm.sh" "$NVM_SHA256" >/dev/null 2>&1; }; then
+      echo "Installing nvm file: $nvm_file"
+      nvm_tmp="$(mktemp "$NVM_DIR/.${nvm_file}.XXXXXX")"
+      if ! curl -fLo "$nvm_tmp" --retry 3 \
+        "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_COMMIT}/${nvm_file}" || [[ ! -s "$nvm_tmp" ]]; then
+        rm -f "$nvm_tmp"
         return 1
       fi
-    done
-    chmod a+x "$staging/nvm-exec"
-    mv "$staging/nvm-exec" "$staging/bash_completion" "$NVM_DIR/"
-    mv "$staging/nvm.sh" "$NVM_DIR/"
-    rmdir "$staging"
-  fi
+      if [[ "$nvm_file" == nvm.sh ]] &&
+         ! sha256_verify "$nvm_tmp" "$NVM_SHA256" >/dev/null 2>&1; then
+        echo "ERROR: downloaded nvm.sh checksum mismatch" >&2
+        rm -f "$nvm_tmp"
+        return 1
+      fi
+      mv -f "$nvm_tmp" "$NVM_DIR/$nvm_file"
+    fi
+  done
+  chmod a+x "$NVM_DIR/nvm-exec"
 
   # shellcheck disable=SC1091
   source "$NVM_DIR/nvm.sh" --no-use
@@ -220,7 +228,6 @@ install_packages() {
   # stray npmrc prefix reappears.
   nvm use --delete-prefix "$EE_NODE_VERSION" >/dev/null 2>&1
 
-  local has_playwright=false
   npm_list=$(npm list -g --depth=0 2>/dev/null || true)
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -236,10 +243,6 @@ install_packages() {
     else
       pkg_name="$pkg_spec"
       pkg_version=""
-    fi
-
-    if [ "$pkg_name" = "@playwright/test" ]; then
-      has_playwright=true
     fi
 
     # Resolve the installed version (if any) from the npm list snapshot.
@@ -270,16 +273,6 @@ install_packages() {
     fi
     npm install -g "$pkg_spec"
   done < "$packages_file"
-
-  if [ "$has_playwright" = true ]; then
-    echo "--- Installing Playwright browsers"
-    # No --with-deps: installing OS libraries needs root (passworded sudo
-    # fails unattended). System deps are installed by the root tier
-    # (bootstrap/init.d/06-playwright-deps); verify with
-    # `npx playwright install-deps --dry-run chromium`.
-    npx playwright install chromium firefox webkit
-    echo "Playwright browsers installed."
-  fi
 }
 
 # ---------------------------------------------------------------------------
