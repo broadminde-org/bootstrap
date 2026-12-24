@@ -1,5 +1,15 @@
 # Kilo Skills Import into Omnigent
 
+> Dated disclaimer (2026-12-24): The content below is preserved historical Mac
+> evidence from December 10/17, not current bootstrap compatibility guidance.
+> The present bootstrap skill set includes `image-build`; the historical claim
+> that it has no skill does not describe that set. Kilo-specific wording and
+> referenced rules must be reviewed against the actual Omnigent harness and
+> permissions, not assumed cosmetic or inapplicable. Current skill discovery,
+> instruction loading, and Omnigent compatibility remain unqualified; see
+> `../coding-agent-rollout.md` and
+> `../../.kilo/plans/harness-friendly-decision-flow.md`.
+
 ## Scope and Status
 
 Documented December 17, 2026. The import was performed December 10, 2026 on
