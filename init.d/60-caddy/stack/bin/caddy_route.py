@@ -59,9 +59,13 @@ def pairs(items: list) -> dict:
     return result
 
 
+def decode_value(data: bytes):
+    return json.loads(data, object_pairs_hook=pairs,
+                      parse_constant=lambda _: fail("nonfinite JSON value"))
+
+
 def decode(data: bytes) -> dict:
-    value = json.loads(data, object_pairs_hook=pairs,
-                       parse_constant=lambda _: fail("nonfinite JSON value"))
+    value = decode_value(data)
     if not isinstance(value, dict) or "error" in value:
         fail("expected JSON object, not API error")
     return value
@@ -400,6 +404,129 @@ class DockerBoundary:
         if len(result.stdout) > LIMIT:
             fail("Caddy response too large")
         return result.stdout
+
+    def host_command(self, args: list) -> bytes:
+        """Run a fixed Docker inspection command without environment overrides."""
+        try:
+            result = subprocess.run(["docker", *args], stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=60, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RouteError("Docker inspection failed; topology unverified") from error
+        if len(result.stdout) > LIMIT:
+            fail("Docker inspection response too large")
+        return result.stdout
+
+    @staticmethod
+    def topology_ipv4(value, description: str) -> str:
+        if not isinstance(value, str):
+            fail(f"{description} must be a numeric IPv4 address")
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError as error:
+            raise RouteError(f"{description} must be a numeric IPv4 address") from error
+        if (not isinstance(address, ipaddress.IPv4Address) or address.is_unspecified
+                or address.is_loopback or address.is_multicast):
+            fail(f"{description} must be a numeric IPv4 address")
+        return str(address)
+
+    def topology(self) -> dict:
+        """Freshly inspect only the native-backend topology, returning no raw payload."""
+        container = decode_value(self.host_command(
+            ["inspect", "caddy", "--format",
+             '{"Running":{{json .State.Running}},"Networks":{{json .NetworkSettings.Networks}}}']))
+        if not isinstance(container, dict) or container.get("Running") is not True:
+            fail("Caddy container is not running")
+
+        networks = container.get("Networks")
+        if not isinstance(networks, dict) or set(networks) != {"edge"}:
+            fail("Caddy must be attached only to edge")
+        attachment = networks["edge"]
+        if not isinstance(attachment, dict) or not isinstance(attachment.get("IPAMConfig"), dict):
+            fail("Caddy edge attachment requires static IPv4 configuration")
+        caddy_address = self.topology_ipv4(
+            attachment.get("IPAddress"), "Caddy edge address")
+        static_address = self.topology_ipv4(
+            attachment["IPAMConfig"].get("IPv4Address"), "Caddy static edge address")
+        if caddy_address != static_address:
+            fail("Caddy edge address differs from its static IPv4 configuration")
+        caddy_network_id = attachment.get("NetworkID")
+        if (not isinstance(caddy_network_id, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", caddy_network_id)):
+            fail("Caddy edge network identity is malformed")
+        caddy_network = decode_value(self.host_command(
+            ["network", "inspect", caddy_network_id, "--format",
+             '{"Id":{{json .Id}},"Driver":{{json .Driver}},"Options":{{json .Options}}}']))
+        if (not isinstance(caddy_network, dict)
+                or caddy_network.get("Id") != caddy_network_id
+                or caddy_network.get("Driver") != "bridge"):
+            fail("Caddy edge network identity or driver is invalid")
+        caddy_options = caddy_network.get("Options")
+        if not isinstance(caddy_options, dict):
+            fail("Caddy edge network options are malformed")
+        caddy_interface = caddy_options.get(
+            "com.docker.network.bridge.name", f"br-{caddy_network_id[:12]}")
+        if (not isinstance(caddy_interface, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", caddy_interface)):
+            fail("Caddy edge interface name is invalid")
+
+        default_bridge = decode_value(self.host_command(
+            ["network", "inspect", "bridge", "--format",
+             '{"IPAMConfig":{{json .IPAM.Config}},"Id":{{json .Id}},"Options":{{json .Options}}}']))
+        if not isinstance(default_bridge, dict):
+            fail("default bridge metadata is malformed")
+        configs = default_bridge.get("IPAMConfig")
+        if not isinstance(configs, list):
+            fail("default bridge IPAM configuration is malformed")
+        gateways = []
+        for entry in configs:
+            if not isinstance(entry, dict):
+                fail("default bridge IPAM configuration is malformed")
+            gateway = entry.get("Gateway")
+            if gateway in (None, ""):
+                continue
+            try:
+                parsed = ipaddress.ip_address(gateway)
+            except (ValueError, TypeError) as error:
+                raise RouteError("default bridge gateway must be numeric") from error
+            if isinstance(parsed, ipaddress.IPv4Address) and not parsed.is_unspecified:
+                gateways.append(str(parsed))
+        if len(gateways) != 1:
+            fail("default bridge must have exactly one IPv4 gateway")
+        gateway = gateways[0]
+
+        network_id = default_bridge.get("Id")
+        if (not isinstance(network_id, str)
+                or not re.fullmatch(r"[0-9a-f]{12,64}", network_id)):
+            fail("default bridge identity is malformed")
+        options = default_bridge.get("Options")
+        if not isinstance(options, dict):
+            fail("default bridge options are malformed")
+        explicit_interface = options.get("com.docker.network.bridge.name")
+        interface = explicit_interface if explicit_interface else f"br-{network_id[:12]}"
+        if (not isinstance(interface, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface)):
+            fail("default bridge interface name is invalid")
+
+        mappings = []
+        hosts = self.command(["cat", "/etc/hosts"]).decode("utf-8")
+        for line in hosts.splitlines():
+            fields = line.split("#", 1)[0].split()
+            if "host.docker.internal" not in fields[1:]:
+                continue
+            try:
+                parsed = ipaddress.ip_address(fields[0])
+            except ValueError as error:
+                raise RouteError("host.docker.internal mapping must be numeric") from error
+            if isinstance(parsed, ipaddress.IPv4Address) and not parsed.is_unspecified:
+                mappings.append(str(parsed))
+        if len(mappings) != 1:
+            fail("host.docker.internal must have exactly one IPv4 mapping")
+        if gateway != mappings[0]:
+            fail("default bridge gateway differs from host.docker.internal mapping")
+        return {"version": 1, "default_bridge_gateway": gateway,
+                "default_bridge_interface": interface,
+                "caddy_network": "edge", "caddy_address": caddy_address,
+                "caddy_interface": caddy_interface, "host_gateway": mappings[0]}
 
     def adapt(self, text: str | None) -> dict:
         args = ["caddy", "adapt", "--config",
@@ -850,10 +977,15 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("begin-provision", "finish-provision", "abort-provision"):
         sub.add_parser(name)
     sub.add_parser("list").add_argument("--json", action="store_true")
+    sub.add_parser("topology").add_argument("--json", action="store_true", required=True)
     args = parser.parse_args(argv)
     os.umask(0o007)
-    registry = Registry(Path(os.environ.get("STACK_DIR", "/opt/infra/caddy")), DockerBoundary())
+    boundary = DockerBoundary()
     try:
+        if args.command == "topology":
+            print(json.dumps(boundary.topology(), sort_keys=True, separators=(",", ":")))
+            return 0
+        registry = Registry(Path(os.environ.get("STACK_DIR", "/opt/infra/caddy")), boundary)
         with registry.locked():
             if args.command == "begin-provision":
                 registry.begin_provision()

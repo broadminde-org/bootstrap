@@ -107,9 +107,15 @@ fragments. `version` is integer 1, not boolean. App/owner use
 `[a-z][a-z0-9_-]{0,47}`. Protocol is exactly `tcp`. Port is integer 1..65535,
 excluding shared public 80/443. Interface is a bounded Linux-style name.
 Allowlist has 1..64 canonical IP/CIDRs, no overlapping/duplicate entries,
-IPv4 prefixes shorter than /24, IPv6 shorter than /64, multicast or unspecified
-source ranges. Bare single IPs normalize to /32 or /128. Whole overlay is
-rejected. These gates supplement application authentication and NetBird ACLs.
+IPv4 prefixes shorter than /24 and IPv6 prefixes shorter than /64 (including the
+whole NetBird CGNAT /10) are rejected for native policies; multicast and
+unspecified source ranges are also rejected. Bare single IPs normalize to /32 or
+/128. The `overlay_host_service` restriction conflicts with the full-overlay
+Caddy ingress policy and requires a separately authorized schema/executor and
+regression-test update. Do not mistake
+this native schema restriction for a requirement to narrow Caddy overlay ingress.
+Native Caddy-backend policies remain restricted to the exact reserved caller.
+These gates supplement application authentication and NetBird ACLs.
 
 Caddy policy must exactly match the root operator configuration's single
 static reserved Caddy IP and bridge interface. Root owns

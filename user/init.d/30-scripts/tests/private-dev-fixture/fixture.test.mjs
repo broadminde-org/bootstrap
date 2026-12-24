@@ -96,7 +96,7 @@ const caddyProtection = (bind = hostEnvironment().BIND_ADDRESS) => ({
     ['fixture-frontend', example.PRIVATE_DEV_HOSTNAME, example.FRONTEND_PORT],
     ['fixture-api', 'fixture-api.invalid', example.API_PORT],
   ].map(([app, hostname, port]) => ({ app, hostname, version: 1, intent: 'private',
-    upstream: { transport: 'host_tcp', host: bind, port: Number(port) }, allowed_sources: ['10.0.0.3/32'] })),
+    upstream: { transport: 'host_tcp', host: bind, port: Number(port) }, allowed_sources: ['100.64.0.0/10'] })),
 });
 const protection = app => ({ version: 1, app, status: 'protected', authoritative: true,
   observed_at: Math.floor(Date.now() / 1000), tombstone: false, pending_journal: false,
@@ -122,6 +122,14 @@ test('every startup inspects both exact endpoints and same root-reserved caller'
   }
 });
 
+test('full-overlay plus LAN ingress is accepted for both protected endpoints', async () => {
+  const routes = caddyProtection();
+  routes.routes[0].allowed_sources = ['192.168.1.0/24', '100.64.0.0/10'];
+  routes.routes[1].allowed_sources = ['100.64.0.0/10', '192.168.1.0/24'];
+  const config = await validateStartup(hostEnvironment(), async app => protection(app), () => routes);
+  assert.equal(config.requiresInspection, true);
+});
+
 test('both private effective route identities are required; public/recovery/missing/wrong routes refuse', async () => {
   const config = validateConfig(hostEnvironment());
   validateCaddyRoutes(config, caddyProtection());
@@ -142,6 +150,7 @@ test('both private effective route identities are required; public/recovery/miss
     row => ({ ...row, upstream: { ...row.upstream, transport: 'edge_tcp' } }),
     row => ({ ...row, allowed_sources: [] }),
     row => ({ ...row, allowed_sources: ['10.0.0.9/32'] }),
+    row => ({ ...row, allowed_sources: ['100.64.0.0/11', '192.168.1.0/24'] }),
   ]) {
     const report = caddyProtection();
     report.routes[1] = mutate(report.routes[1]);

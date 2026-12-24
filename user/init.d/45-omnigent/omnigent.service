@@ -1,0 +1,18 @@
+# bootstrap-managed: user/init.d/45-omnigent
+[Unit]
+Description=Omnigent web server
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment="PATH=@NODE_BIN@:@TOOL_BIN@:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=-%h/.omnigent/env
+ExecStartPre=/usr/bin/python3 @CADDY_PREFLIGHT@ gate --hostname @HOSTNAME@ --bind @HOST@ --port @PORT@ --route-app @ROUTE_APP@ --firewall-app @FIREWALL_APP@ --caddy-route @CADDY_ROUTE@ --firewall-rule @FIREWALL_RULE@
+ExecStart=@TOOL_BIN@/omni server --host @HOST@ --port @PORT@
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

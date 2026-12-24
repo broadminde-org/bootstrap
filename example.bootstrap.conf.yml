@@ -80,8 +80,10 @@ capabilities:
   public: false
   woodpecker: false
   cluster: false
+  omnigent: false  # Independent opt-in user/45-omnigent; unpinned uv tool + user service
 
 # ── Versions ─────────────────────────────────────────────────────────────────
+# Omnigent has no versions key; enabled runs resolve the latest compatible package.
 #
 # Selects the installed version of each tool. Four formats are accepted:
 #
@@ -141,6 +143,56 @@ cluster:
 # This is provisioning policy, not a check of effective cloud firewall rules.
 ufw:
   mgmt_ssh_cidr: ""
+
+# Omnigent user server. host/port empty or omitted select the topology and port
+# 6767. Standalone binds only 127.0.0.1. Legacy wildcard/LAN binds are refused.
+# Requires existing managed Python 3.12+ (20-python) and default nvm Node (35-node).
+#
+# caddy.mode: auto uses a running discovered central Caddy only with complete
+# integration config; otherwise it fails rather than exposing a wildcard listener.
+# disabled forces loopback; required fails when discovery is absent. Integrated
+# mode binds the freshly probed Docker default-bridge IPv4 gateway, requires an
+# explicit FQDN, a matching private route and fresh Caddy-only firewall inspection.
+# See omnigent/linux-deployment.md for operator preparation/activation/migration.
+# Integrated route access is the whole private overlay 100.64.0.0/10; NetBird ACLs
+# select peers. App identities default to omnigent and are immutable once registered.
+#
+# providers (optional) declaratively provisions ~/.omnigent/config.yaml via
+# user/45-omnigent (see omnigent/provider-provisioning.md). The step manages
+# exactly the listed providers (dropping one removes it on the next run) and
+# preserves all other config content. kind: key|gateway|local; family blocks
+# follow omnigent's native schema. Secrets are env references only — values
+# come from the pinned config's adjacent .env or process environment and land in the 0600
+# ~/.omnigent/env file loaded by the service unit. At most one provider may
+# claim default per family. Local/network OpenAI-compatible endpoints
+# (Ollama, vLLM) use kind: local + wire_api: chat with a placeholder api_key.
+#
+#   providers:
+#     Azure_AI:
+#       kind: gateway
+#       default: true
+#       openai:
+#         base_url: $AZURE_OPENAI_BASE_URL
+#         api_key_ref: env:AZURE_OPENAI_API_KEY
+#         wire_api: responses
+#         models:
+#           default: gpt-6.1-sol
+#     ollama:
+#       kind: local
+#       openai:
+#         base_url: http://192.0.2.10:11434/v1
+#         api_key: ollama
+#         wire_api: chat
+#         models:
+#           default: llama3.3
+omnigent:
+  host: ""
+  port: "6767"
+  caddy:
+    mode: "auto" # auto | disabled | required
+    hostname: "" # e.g. omnigent.dev.example.invalid (integration requires explicit FQDN)
+    route_app: "omnigent"
+    firewall_app: "omnigent"
 
 # ── Agent skills ─────────────────────────────────────────────────────────────
 # Space-separated npx skills agent targets. Supported targets are defined by

@@ -96,6 +96,7 @@ Current capability map (verify against `*/.requires` files before editing):
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
 | `public` | `init.d/54-crowdsec` |
 | `cluster` | `init.d/65-bmcluster` (independent of `docker` and `dev`) |
+| `omnigent` | root `init.d/08-omnigent-deps` (bubblewrap) + `user/init.d/45-omnigent` (independent opt-in; unpinned uv tool, user service, declarative `omnigent.providers` model-provider rendering) |
 | `woodpecker` | RETIRED — `init.d/45-woodpecker-local.disabled`; the local backend agent runs as the deploy user via a user systemd unit provisioned by the ci repo's `init.d/20-agent-local` |
 
 Optional `host.hostname` is applied by root `01-hostname` before
@@ -207,6 +208,38 @@ its output as potentially sensitive because Compose interpolation can include
 secret values; do not capture or publish it in result artifacts.
 
 ## SSH Server Policy
+
+Omnigent's independent user step `45-omnigent` uses existing managed Python
+3.12+ and default nvm Node, and upgrades the unpinned uv tool with copy link
+mode, no downloads or force. Standalone defaults to `127.0.0.1:6767`; legacy
+wildcard/LAN binds are refused. `omnigent.caddy.mode` is `auto|disabled|required`.
+Integrated mode requires an explicit FQDN, fresh sanitized `caddy-route topology`
+verification of the Docker default-bridge gateway/interface and static Caddy
+caller on its separately derived edge-bridge interface, fresh exact firewall
+protection and one effective `100.64.0.0/10` private
+route before tool/provider/unit mutation, repeated immediately before every
+start/restart and in the integrated unit's `ExecStartPre` so systemd recovery,
+login and boot starts cannot bypass it. Existing listeners and activated sockets
+must match the selected numeric address and port exactly.
+`OMNIGENT_CADDY_PREPARE=1` writes only
+the non-secret operator route policy. Route/firewall registration and endpoint
+migration remain root/operator staging; active bind/port changes are refused,
+and old private identities retain deny/tombstone state. The marked user unit
+reloads only on change, restarts on same-endpoint install/provider changes, and
+repairs inactive state. Foreign units/listeners are never adopted or killed.
+Changing the nvm default requires rerunning the step. The step also declaratively
+provisions model providers from the nested `omnigent.providers` conf map (parsed with
+PyYAML via the tool interpreter, not conf.sh's flat reader): owned entries are
+deep-merged into `~/.omnigent/config.yaml`, validated with omnigent's own
+parser, and their `env:VAR`/`$VAR` secrets resolve from the pinned config's
+adjacent `.env`
+or process environment into the 0600 `~/.omnigent/env` file loaded via the
+unit's `EnvironmentFile=`. Dropping a provider from the conf removes it on the
+next run; kinds are `key|gateway|local` and `api_key_ref` must be `env:VAR`.
+Agents run only offline tests; live
+service, native harness, cloud firewall, linger and reboot acceptance remain
+operator work. See `omnigent/linux-deployment.md` and
+`omnigent/provider-provisioning.md`.
 
 Root step 51 owns `/etc/ssh/sshd_config.d/00-bootstrap-sshd.conf` from its
 single tracked template. SSH is key-only from the outset: password and
@@ -329,7 +362,10 @@ imports or an `uv run` command that could create a project environment.
   actions; see `docs/central-caddy.md#manual-lapi-redeployment-and-acceptance`.
 
 - Private dev routing: see `docs/private-dev-routing.md` and its linked acceptance
-  record. Shared ingress requires a Caddy connection-source IP gate; DNS,
+  record. Caddy ingress always allows the entire overlay; NetBird ACLs own peer
+  authorization, and open-LAN source-CIDR restrictions are optional. Native
+  backend caller protection remains separate and Caddy-only.
+  Shared ingress requires a Caddy connection-source IP gate; DNS,
   certificates and backend firewall rules alone do not make a hostname private.
 
   Do not trust forwarded headers without explicit approval and observed evidence.

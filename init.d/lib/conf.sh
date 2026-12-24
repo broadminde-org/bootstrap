@@ -43,6 +43,9 @@
 #   get_cluster_conf <key> [def]     returns cluster section value or default
 #   get_ufw_conf <key> [def]         returns ufw section value or default
 #   get_host_conf <key> [def]        returns host section value or default
+#   get_omnigent_conf <key> [def]    returns omnigent section value or default
+#   get_omnigent_caddy_conf <key> [def]
+#                                    returns nested omnigent.caddy scalar/default
 #
 # When no config_file is provided, load_conf resolves the default in order:
 #   1. $BOOTSTRAP_CONFIG_FILE (environment) — exported by both init.sh runners
@@ -74,6 +77,7 @@ declare -gA _PORTAL_CONF
 declare -gA _CLUSTER_CONF
 declare -gA _UFW_CONF
 declare -gA _HOST_CONF
+declare -gA _OMNIGENT_CONF
 _CONF_LOADED=0
 
 # Infer default config path from this file's own location.
@@ -211,6 +215,31 @@ _parse_section() {
   ' "$file"
 }
 
+# _parse_subsection <file> <section> <subsection>
+#
+# Prints only scalar keys immediately below a two-space nested mapping. The
+# deliberately small bootstrap YAML reader must not confuse omnigent.caddy
+# keys with similarly named provider fields.
+_parse_subsection() {
+  local file="$1" section="$2" subsection="$3"
+  awk -v section="$section" -v subsection="$subsection" '
+    $0 ~ "^" section ":[[:space:]]*(#.*)?$" { in_section=1; next }
+    in_section && /^[^[:space:]#]/ { in_section=0; in_subsection=0 }
+    in_section && $0 ~ "^  " subsection ":[[:space:]]*(#.*)?$" { in_subsection=1; next }
+    in_subsection && /^  [^[:space:]#]/ { in_subsection=0 }
+    in_subsection && /^    [a-z_]+:/ {
+      line=$0
+      sub(/^    /, "", line)
+      key=substr(line, 1, index(line, ":")-1)
+      val=substr(line, index(line, ":")+1)
+      sub(/^[[:space:]]+/, "", val)
+      sub(/[[:space:]]*#.*$/, "", val)
+      gsub(/"/, "", val)
+      if (val != "") print key "=" val
+    }
+  ' "$file"
+}
+
 # load_conf [config_file]
 #
 # Parses both the capabilities: and versions: sections and caches results in
@@ -270,6 +299,10 @@ load_conf() {
   while IFS='=' read -r key val; do
     [[ -n "$key" ]] && _HOST_CONF["$key"]="$val"
   done < <(_parse_section "$config_file" "host")
+
+  while IFS='=' read -r key val; do
+    [[ -n "$key" ]] && _OMNIGENT_CONF["$key"]="$val"
+  done < <(_parse_section "$config_file" "omnigent")
 }
 
 # cap_enabled <name>
@@ -374,6 +407,30 @@ get_host_conf() {
     load_conf
   fi
   printf '%s\n' "${_HOST_CONF[$key]:-$default}"
+}
+
+get_omnigent_conf() {
+  local key="$1" default="${2:-}"
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+  printf '%s\n' "${_OMNIGENT_CONF[$key]:-$default}"
+}
+
+get_omnigent_caddy_conf() {
+  local key="$1" default="${2:-}" entries actual actual_key
+  if [[ "$_CONF_LOADED" == "0" ]]; then
+    load_conf
+  fi
+  [[ -f "$_DEFAULT_CONF" ]] || { printf '%s\n' "$default"; return; }
+  entries="$(_parse_subsection "$_DEFAULT_CONF" omnigent caddy)"
+  while IFS='=' read -r actual_key actual; do
+    if [[ "$actual_key" == "$key" && -n "$actual" ]]; then
+      printf '%s\n' "$actual"
+      return
+    fi
+  done <<< "$entries"
+  printf '%s\n' "$default"
 }
 
 get_ufw_conf() {

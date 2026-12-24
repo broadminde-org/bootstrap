@@ -32,6 +32,32 @@ After both tiers finish, individual apps (e.g. `apps/<app>/` in
 their own repository) take over and run their own `init.sh` as the
 deploy user.
 
+### Omnigent User Server
+
+The independent `omnigent` capability selects `user/init.d/45-omnigent`.
+It upgrades the unpinned PyPI tool with uv, copy link mode, existing managed
+CPython 3.12+, and no interpreter downloads or forced replacement. The marked
+systemd user unit uses the default nvm Node in its explicit PATH; changing that
+alias requires rerunning the step. Standalone mode binds `127.0.0.1:6767` by
+default; legacy wildcard/LAN binds are refused. Optional `omnigent.caddy`
+configuration selects a verified private central-Caddy native-TCP backend.
+Integrated activation requires a freshly probed default-bridge gateway, exact
+Caddy-only firewall protection and an effective overlay-gated private route.
+It never registers routes, mutates firewall state or migrates an active listener.
+
+Add `omnigent: true` under `capabilities:` in the target gitignored host config,
+then run `./user/init.sh 45-omnigent` as the deploy user. For Caddy integration,
+run `OMNIGENT_CADDY_PREPARE=1 ./user/init.sh 45-omnigent` first: it writes only the
+non-secret private route policy for the operator's root-owned registration steps.
+Normal activation follows after protection and route registration. See
+[Linux deployment](omnigent/linux-deployment.md) for exact staging, migration and
+rollback ordering. Missing user bus, Python, Node, discovery, protection, foreign
+unit or conflicting listener fails before tool/provider/service mutation. Root
+step 08 supplies bubblewrap only when `omnigent` is enabled; native harness
+readiness (tmux 3.3+, bubblewrap) is reported separately from service state.
+Root execution, linger and reboot acceptance remain manual operator actions.
+Offline tests: `bash user/init.d/45-omnigent/tests/test-provisioning.sh`.
+
 ### Python tooling (20-python, 22-python-dev)
 
 `20-python` always runs, independently of `dev`. It installs or updates uv
@@ -476,6 +502,7 @@ prerequisites fails before any step runs.
 | `dev` | 06-playwright-deps, user-tier 22-python-dev, 25-go, 39-playwright, 97-gh-auth-instructions, 98-npm-shared + 99-go-shared | `false` |
 | `public` | 54-crowdsec | `false` |
 | `cluster` | 65-bmcluster (preparation only; no Docker/Go dependency) | `false` |
+| `omnigent` | root-tier 08-omnigent-deps (bubblewrap) + user-tier 45-omnigent (unpinned uv tool + systemd user service) | `false` |
 | `woodpecker` | RETIRED — 45-woodpecker-local.disabled (local agent runs as deploy user via ci repo) | `false` |
 
 Always-run root-tier steps (no `.requires`): 01-hostname, 02-apt, 05-packages, 10-user,
@@ -778,6 +805,7 @@ bootstrap/
 │   ├── 05-packages/                  # git, curl, wget, vim, htop, unzip, ca-certificates, sudo,
 │   │   └── packages.txt              #   gnupg, gettext-base, jq, openssl, direnv, build-essential
 │   ├── 06-playwright-deps/           # browser shared libs (Chromium/Firefox/WebKit; dev-gated)
+│   ├── 08-omnigent-deps/             # bubblewrap (omnigent-gated)
 │   ├── 10-create-deploy-user/        # useradd + chpasswd + sudo group + SSH key enrollment (idempotent)
 │   ├── 20-groups/                    # DEPLOY_USER → groups from groups.txt
 │   │   └── groups.txt                # adm, docker, sudo, systemd-journal, kvm, libvirt
@@ -818,6 +846,7 @@ bootstrap/
 │   │   ├── 37-kilo-settings/         # deploys Kilo context, permissions, and global LLM safety rules
 │   │   ├── 38-woodpecker-cli/        # installs pinned Woodpecker CLI into ~/.local/bin/
 │   │   ├── 39-playwright/            # installs Playwright into nvm + browsers into user cache (dev-gated)
+│   │   ├── 45-omnigent/              # independent opt-in uv tool + user service
 │   │   ├── 40-npx-skills/            # installs agent skills via npx skills CLI
 │   │   ├── 60-caddy-context/         # per-user skills/docs only; no stack provisioning
 │   │   ├── 97-gh-auth-instructions/  # points operators to the interactive ~/scripts/github-access helper (dev-gated)

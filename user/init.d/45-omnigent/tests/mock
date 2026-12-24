@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="$(basename "$0")"
+printf '%s %s\n' "$cmd" "$*" >> "$TEST_LOG"
+case "$cmd" in
+  uv)
+    case "$*" in
+      python*) [[ "${MISSING_PYTHON:-0}" == 0 ]] || exit 1; printf '%s\n' "$TEST_BIN/python" ;;
+      'tool dir --bin'*) printf '%s\n' "$HOME/.local/bin" ;;
+      'tool dir'*) printf '%s\n' "$HOME/tools" ;;
+      'tool list'*) printf 'omnigent v1\n';;
+      'tool install'*)
+        [[ "${INSTALL_FAIL:-0}" == 0 ]] || exit 1
+        mkdir -p "$HOME/tools/omnigent/bin" "$HOME/.local/bin"
+        if [[ ! -f "$HOME/tools/omnigent/receipt" || "${PACKAGE_CHANGE:-0}" == 1 ]]; then
+          printf '%s\n' "${PACKAGE_CHANGE:-0}" > "$HOME/tools/omnigent/receipt"
+        fi
+        cp "$TEST_BIN/python" "$HOME/.local/bin/omni"
+        [[ -e "$HOME/tools/omnigent/bin/python" ]] || cp "$TEST_BIN/python" "$HOME/tools/omnigent/bin/python" ;;
+      *) exit 1 ;;
+    esac ;;
+  python)
+    case "$*" in
+      *render_config.py*)
+        [[ "${RENDER_FAIL:-0}" == 0 ]] || exit 1
+        env_file=''; prev=''
+        for arg in "$@"; do [[ "$prev" == --env-file ]] && env_file="$arg"; prev="$arg"; done
+        if [[ -n "${CONF_PROVIDERS:-}" && -n "$env_file" ]]; then
+          mkdir -p "$(dirname "$env_file")"
+          printf 'AZURE_OPENAI_API_KEY=placeholder\n' > "$env_file"
+          printf 'RESULT: changed env\n'
+        else
+          printf 'RESULT: unchanged\n'
+        fi ;;
+      *) [[ "${OLD_PYTHON:-0}" == 0 ]] ;;
+    esac ;;
+  systemctl)
+    case "$*" in
+      '--user show-environment') [[ "${BUS_FAIL:-0}" == 0 ]] ;;
+      *FragmentPath*) printf '%s' "${FRAGMENT:-}" ;;
+      *DropInPaths*) printf '%s' "${DROPINS:-}" ;;
+      *MainPID*) printf '123\n' ;;
+      *is-active*) [[ "${ACTIVE:-0}" == 1 || -f "$HOME/service-started" ]] ;;
+      *'start omnigent.service'*) [[ "${START_FAIL:-0}" == 0 ]] || exit 1; touch "$HOME/service-started"
+        if [[ -f "$HOME/service-listener" ]]; then
+          mv "$HOME/service-listener" "$HOME/service-listener-previous"
+        fi
+        selected_port=6767 selected_host=127.0.0.1
+        if [[ -f "$HOME/.config/systemd/user/omnigent.service" ]]; then
+          selected_port="$(sed -n 's/.*--port \([0-9]*\)$/\1/p' "$HOME/.config/systemd/user/omnigent.service")"
+          selected_host="$(sed -n 's/.*--host \([^ ]*\) --port.*/\1/p' "$HOME/.config/systemd/user/omnigent.service")"
+        fi
+        if [[ -n "${POST_LISTENER:-}" ]]; then printf '%s' "$POST_LISTENER" > "$HOME/service-listener"
+        elif [[ ! -f "$HOME/service-listener" ]]; then
+          printf 'LISTEN 0 128 %s:%s 0.0.0.0:* users:(("omni",pid=123,fd=3))\n' "$selected_host" "$selected_port" > "$HOME/service-listener"
+        fi ;;
+      *) : ;;
+    esac ;;
+  ss) if [[ -n "${LISTENER+x}" ]]; then printf '%s' "$LISTENER"; elif [[ -f "$HOME/service-listener" ]]; then printf '%s' "$(< "$HOME/service-listener")"; fi ;;
+  caddy-route)
+    case "$1" in
+      topology) [[ "${TOPOLOGY_FAIL:-0}" == 0 ]] || exit 1; printf '%s\n' "$TOPOLOGY_JSON" ;;
+      list) [[ "${ROUTES_FAIL:-0}" == 0 ]] || exit 1
+        route_count=0; [[ ! -f "$HOME/.mock-route-count" ]] || route_count="$(< "$HOME/.mock-route-count")"
+        route_count=$((route_count + 1)); printf '%s\n' "$route_count" > "$HOME/.mock-route-count"
+        [[ "${ROUTES_FAIL_CALL:-0}" == 0 || "$route_count" -lt "$ROUTES_FAIL_CALL" ]] || exit 1
+        [[ -z "${ROUTES_DELAY:-}" ]] || sleep "$ROUTES_DELAY"; printf '%s\n' "$ROUTES_JSON" ;;
+      *) exit 1 ;;
+    esac ;;
+  firewall-rule)
+    [[ "${FIREWALL_FAIL:-0}" == 0 ]] || exit 1
+    firewall_count=0; [[ ! -f "$HOME/.mock-firewall-count" ]] || firewall_count="$(< "$HOME/.mock-firewall-count")"
+    firewall_count=$((firewall_count + 1)); printf '%s\n' "$firewall_count" > "$HOME/.mock-firewall-count"
+    [[ "${FIREWALL_FAIL_CALL:-0}" == 0 || "$firewall_count" -lt "$FIREWALL_FAIL_CALL" ]] || exit 1
+    if [[ "${FIREWALL_NOW:-0}" == 1 ]]; then
+      /usr/bin/python3 -c 'import json,os,time; value=json.loads(os.environ["FIREWALL_JSON"]); value["observed_at"]=int(time.time()); print(json.dumps(value))'
+    else
+      printf '%s\n' "$FIREWALL_JSON"
+    fi ;;
+  timeout) shift; [[ "$1" == *s ]] && shift; "$@" ;;
+  date)
+    if [[ "$*" == +%s ]]; then
+      if [[ "${DATE_TICK:-0}" == 1 ]]; then
+        count_file="$HOME/.mock-date-count"
+        count=0
+        [[ ! -f "$count_file" ]] || count="$(< "$count_file")"
+        case "$count" in 0) now=2000000000 ;; 1) now=2000000000 ;; *) now=2000000010 ;; esac
+        printf '%s\n' "$now"
+        printf '%s\n' "$((count + 1))" > "$count_file"
+      else
+        printf '2000000000\n'
+      fi
+    else /bin/date "$@"; fi ;;
+  systemd-analyze) [[ "${VERIFY_FAIL:-0}" == 0 ]] ;;
+  loginctl) printf 'no\n' ;;
+  tmux) printf 'tmux 3.3a\n' ;;
+  bwrap) : ;;
+esac

@@ -192,11 +192,18 @@ standalone caddy's global log is in standalone mode.
    (mesh-IP binds are against doctrine §2.6; the firewall rules below keep the
    dashboard mesh/LAN-only).
 3. `DOCKER-USER` rules on the host (document in GETTING_STARTED; apply once):
+   Operator-only: from the bootstrap repository on the target host, discover
+   `CADDY_IP` with the sanitized topology probe below. It verifies running Caddy's
+   static edge address; compare it with the root-owned reserved caller policy.
+   Stop on probe failure or identity mismatch. Apply the rules only in an approved
+   operator root shell, then verify Caddy reachability and denied direct access.
    ```bash
-   # dashboard + hooks reachable from docker bridges (central caddy) and the mesh;
-   # everything else dropped.
-   iptables -I DOCKER-USER -p tcp --dport 8000 -s 172.16.0.0/12 -j ACCEPT
-   iptables -I DOCKER-USER -p tcp --dport 8000 -s 100.64.0.0/10 -j ACCEPT
+   set -euo pipefail
+   CADDY_IP="$(caddy-route topology --json | jq -er '.caddy_address')"
+   # Native backend accepts only the separately verified Caddy caller.
+   # NetBird ACLs authorize overlay peers through Caddy; do not add a
+   # backend-wide overlay ACCEPT here.
+   iptables -I DOCKER-USER -p tcp --dport 8000 -s "${CADDY_IP:?}/32" -j ACCEPT
    iptables -A DOCKER-USER -p tcp --dport 8000 -j DROP
    ```
 4. `init.sh` — register when the helper exists, keep import as fallback:

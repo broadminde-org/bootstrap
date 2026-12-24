@@ -66,7 +66,7 @@ flowchart LR
         U1["10 llmdocs"] --> U2["12 bashrc"] --> U3["15 direnv"] --> U4["20 Python"]
         U4 --> U22["22 Python dev: Ruff (dev)"] --> U5["25 Go"] --> U6["30 scripts"] --> U7["35 Node"] --> U8["36 Kilo"]
         U8 --> U9["37 Kilo settings"] --> U10["38 Woodpecker CLI"] --> U11["39 Playwright"] --> U12["40 npx skills"]
-        U12 --> U13["60 Caddy context"] --> U14["97 gh auth instructions"] --> U15["98 npm shared"] --> U16["99 Go shared"]
+        U12 --> U45["45 Omnigent (opt-in)"] --> U13["60 Caddy context"] --> U14["97 gh auth instructions"] --> U15["98 npm shared"] --> U16["99 Go shared"]
     end
     Root -->|"log in as deploy user"| User
     User --> Apps["App repos / Woodpecker jobs"]
@@ -88,6 +88,7 @@ an exact signed-release tag whenever `cluster` is enabled.
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
 | `public` | `init.d/54-crowdsec`; also enables CrowdSec integration in `60-caddy` when present |
 | `cluster` | `init.d/65-bmcluster` (no Docker/dev prerequisite; preparation only) |
+| `omnigent` | root `init.d/08-omnigent-deps` (bubblewrap) + `user/init.d/45-omnigent` (independent opt-in; uv tool + user service) |
 | `woodpecker` | RETIRED — `init.d/45-woodpecker-local.disabled` (local agent runs as deploy user via ci repo) |
 
 Steps that act on the deploy account (`20-groups`, `30-passwordless-sudo`,
@@ -116,6 +117,7 @@ tools installed; unconditional `20-python` still ensures uv and managed CPython.
 | `02-apt-update-upgrade` | Refreshes apt indexes and applies pending upgrades. |
 | `05-packages` | Installs baseline packages from `packages.txt`, including curl, git, sudo, jq, openssl, gettext-base, direnv, and build tools. |
 | `06-playwright-deps` | Installs distro-specific shared libraries required by Chromium, Firefox, and WebKit. Unknown distros are skipped with instructions. Requires `dev`. |
+| `08-omnigent-deps` | Installs bubblewrap for Omnigent's native Linux harness isolation. Requires `omnigent`; disabling the capability does not uninstall it. |
 | `10-create-deploy-user` | Creates the configured non-root deploy user, home, shell, and sudo membership; applies the bootstrap password and/or enrolls `BOOTSTRAP_SSH_PUBKEY` into `authorized_keys`. Parameters come from the environment or a parsed repo-root `.env`. |
 | `20-groups` | Adds the resolved deploy user to groups listed in `groups.txt`: `adm`, `docker`, `sudo`, and `systemd-journal`. |
 | `30-passwordless-sudo` | Manages a validated (temp-file + `visudo -cf` before install) sudoers drop-in with verb-scoped systemctl entries, the exact cscli bouncer commands, and the root-owned maintenance wrappers it installs to `/usr/local/sbin/`. |
@@ -143,8 +145,8 @@ families, DOCKER-USER; single-family Docker chains fail validation. Its normal
 provisioning retains the gateway-only LAPI listener and endpoint INPUT guard.
 Ban-jump presence is not proof of effective ordering or packet-path enforcement.
 
-**Active root-tier step count: 20** (01, 05, 06, 10, 20, 30, 40, 50, 51, 52,
-53, 54, 55, 56, 57, 58, 59, 60, 62, 65). Step 45 is retained but disabled.
+**Active root-tier step count: 21** (01, 05, 06, 08, 10, 20, 30, 40, 50, 51,
+52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 65). Step 45 is retained but disabled.
 
 ## User-Tier Step Ownership
 
@@ -162,13 +164,14 @@ Ban-jump presence is not proof of effective ordering or packet-path enforcement.
 | `37-kilo-settings` | Deploys canonical agents/commands/rules and default/selected optional skills with private per-file receipts, preserving destination-only extras and retaining deselected optionals without refresh. Retires explicit unchanged receipt-owned files only. Preflights roots/manifests/selection/state. Seeds absent JSON/ignore files; reports local differences without live values. Migrates ordered managed Bash/seeded-MCP denials with JSONC-only rollback. No scratch/timer provisioning. Source edits require separately approved rollout and fresh-session discovery; full rollout remains nontransactional. |
 | `38-woodpecker-cli` | Installs the pinned Woodpecker CLI into `~/.local/bin/`. |
 | `39-playwright` | Requires `dev`; installs global `@playwright/test` into the deploy user's default nvm Node tree and browser binaries into `~/.cache/ms-playwright`. Re-running restores a cleared cache; disabling `dev` does not uninstall prior browsers. |
+| `45-omnigent` | Requires only `omnigent`; upgrades unpinned PyPI tool using existing managed CPython 3.12+, no downloads/force, copy link mode. Resolves nvm default Node for explicit unit PATH. Standalone binds `127.0.0.1:6767`; integrated `omnigent.caddy` mode requires fresh sanitized topology, exact Caddy-only firewall protection and one effective overlay-gated route before tool/provider/unit changes, repeated before start/restart and in integrated `ExecStartPre`. Listeners must exactly match the selected endpoint before and after activation. `OMNIGENT_CADDY_PREPARE=1` writes only the non-secret route policy under `~/.local/state/omnigent/caddy/`; registration and migration are operator-owned. Active endpoint changes, foreign units/listeners and legacy wildcard/LAN binds refuse. Same-endpoint no-op reruns do not restart. See `omnigent/linux-deployment.md`. |
 | `40-npx-skills` | Installs the configured general and UI engineering skills through `npx skills` for explicit agents. |
 | `60-caddy-context` | Requires `docker` and `caddy`; installs user skills and context only. Root `init.d/60-caddy` owns the stack and CLI. |
 | `97-gh-auth-instructions` | Requires `dev`; points operators to the interactive `~/scripts/bootstrap-access` walk (and the underlying `github-access` helper); does not authenticate or modify credentials. |
 | `98-npm-shared` | Requires `dev`; configures and verifies GitHub Packages npm auth for `@broadminde-org/*` when a packages token is present. |
 | `99-go-shared` | Requires `dev`; creates dedicated read-only GitHub deploy keys, registers them through `gh api` when authenticated and authorized, manages known-host files, SSH aliases, Git URL rewrites, and verifies both shared repositories. |
 
-**User-tier step count: 17** (10, 12, 15, 20, 22, 25, 30, 35, 36, 37, 38, 39, 40,
+**User-tier step count: 18** (10, 12, 15, 20, 22, 25, 30, 35, 36, 37, 38, 39, 40, 45,
 60, 97, 98, 99).
 
 Step 37 configures `~/.config/kilo/rules/*.md` as always-on instructions.
@@ -292,7 +295,12 @@ Authoritative owners are `init.d/62-firewall-rule`,
 `scripts/dev.d/50-vite.sh`, plus root networking steps 50/52/54.
 See [workflow and pending contracts](private-dev-routing.md) and the
 [execution record](private-dev-routing-acceptance.md). Step 62 installs root-owned
-policy tooling; Caddy uses strict private policies and a serialized registry. The
+policy tooling; Caddy uses strict private policies and a serialized registry.
+Private Caddy ingress always allows the entire overlay and delegates peer
+authorization to NetBird ACLs; open-LAN source restrictions are optional. Native
+backend caller policy remains separate and Caddy-only. The native
+`overlay_host_service` schema still rejects whole-overlay CIDRs pending a
+separately authorized correction. The
 dedicated inet app table integrates ahead of observed iptables-nft filter chains
 without replacing Docker/UFW/NetBird ownership. Source implementation, actual
 adapter tests and live packet/lifecycle evidence are distinct gates. Generated
@@ -381,6 +389,6 @@ flowchart LR
 
 | Tier | Expected steps | Found in source | Status |
 |---|---|---|---|
-| Root (`init.d/`) | 01, 05, 06, 10, 20, 30, 40, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 65 = **20 active** | Same 20 active directory steps, plus disabled `45-woodpecker-local.disabled/` and `lib/` (library) | All accounted for |
-| User (`user/init.d/`) | 10, 12, 15, 20, 22, 25, 30, 35, 36, 37, 38, 39, 40, 60, 97, 98, 99 = **17** | Same 17 directory steps, plus `lib/` (library, not a step) | All accounted for |
-| **Total executable steps** | **37** | **37** | Complete |
+| Root (`init.d/`) | 01, 05, 06, 08, 10, 20, 30, 40, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 65 = **21 active** | Same 21 active directory steps, plus disabled `45-woodpecker-local.disabled/` and `lib/` (library) | All accounted for |
+| User (`user/init.d/`) | 10, 12, 15, 20, 22, 25, 30, 35, 36, 37, 38, 39, 40, 45, 60, 97, 98, 99 = **18** | Same 18 directory steps, plus `lib/` (library, not a step) | All accounted for |
+| **Total executable steps** | **39** | **39** | Complete |

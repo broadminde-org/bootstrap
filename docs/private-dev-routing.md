@@ -20,12 +20,15 @@ or run staging. Docker access is not an escalation workaround.
 
 1. Obtain disposable-VM/staging approval, recovery console and public/SSH/NetBird
    baseline. Use only a bootstrap-owned disposable fixture, never another app.
-2. Select a canonical exact hostname and explicit authorized peer IPs/CIDRs. An
-   entire overlay, `100.64.0.0/10`, gateway or bridge-wide allowance violates the
-   onboarding policy. Caddy's schema accepts broad ranges; narrow selection is
-   the operator's responsibility, not a claimed source-validation guarantee.
-3. Operator configures split DNS to the current overlay address and least-privilege
-   NetBird ACLs manually. DNS is naming, not authorization.
+2. Select a canonical exact hostname and explicit ingress source CIDRs. For overlay
+   ingress, always allow the entire overlay, such as `100.64.0.0/10`; NetBird ACLs
+   own peer authorization, so do not require narrower overlay client CIDRs or
+   per-peer allowlists. On an open LAN, source-CIDR restrictions are optional.
+   Never authorize a gateway or bridge-wide source to compensate for NAT. Caddy
+   accepts broad source ranges and preserves terminal denial for other sources.
+3. Operator configures split DNS to the current overlay address and NetBird ACLs
+   for the intended peers manually. DNS is naming, not authorization. Do not
+   duplicate those peer ACLs as narrower Caddy client CIDRs.
 4. Prove Caddy sees distinct authorized/unauthorized peer connection IPs through
    published ingress. Stop if NAT collapses them; never allow the shared gateway.
 5. Select and verify backend isolation before startup. An unpublished shared-edge
@@ -100,6 +103,7 @@ services, reload a daemon, mutate rules or start a backend.
 | `init.d/62-firewall-rule` | Versioned native TCP schema, root registry, atomic dedicated inet table, permanent deny tombstones |
 | `init.d/60-caddy/stack/bin/caddy_route.py` | Public/private intent, exact hostname ownership, terminal source-IP gate, full effective config and durable recovery |
 | `user/init.d/30-scripts/scripts/dev.d/private-preflight.mjs` | Explicit private frontend startup, live exact firewall and Caddy route checks, no automatic mutation |
+| `user/init.d/45-omnigent` | Loopback or verified native Omnigent backend; sanitized topology plus fresh exact firewall/route activation checks, policy-only preparation, no route/firewall mutation |
 | `user/init.d/30-scripts/tests/private-dev-fixture` | Explicit Vite host/HMR config, API/WS and frontend counters, disposable probe |
 | `init.d/60-caddy/context.py` | Source docs/skills for user 60-caddy-context and root-generated discovery at /opt/infra/caddy/central.json |
 
@@ -119,11 +123,20 @@ unsupported. Their schema/transport combinations reject rather than silently
 install incomplete protection. The inspected empty FORWARD hook is not publication
 protection. Local host users/processes are within the trust boundary.
 
+The native `overlay_host_service` schema currently rejects whole-overlay CIDRs,
+unlike the supported full-overlay Caddy ingress contract. Aligning that native
+schema requires a separately authorized executor/schema change, an update to
+`test_empty_broad_overlay_and_overlapping`, and refreshed offline checks; this
+documentation pass does not change runtime enforcement or claim native support.
+The `caddy_host_backend` caller remains the exact reserved Caddy identity.
+
 Private route JSON has exactly `version`, `hostname`, `allowed_sources` and
 `upstream` (`transport`, `host`, integer `port`). `host_tcp` uses an explicit IP;
 `edge_tcp` uses a service label and does not prove shared-edge isolation. CIDRs
-must be explicit; operators must select narrow sources because Caddy accepts broad
-ranges. Unknown fields, duplicate keys and unsupported forms
+must be explicit. For overlay ingress, use the entire overlay and delegate peer
+authorization to NetBird ACLs; on an open LAN, source-CIDR restrictions are
+optional. Broad Caddy ingress does not broaden the separately protected native
+backend caller policy. Unknown fields, duplicate keys and unsupported forms
 reject. Public compatibility is restricted to canonical default-HTTPS site blocks;
 alternate listeners, catchalls, redirects/imports and unsafe wildcard handlers need
 explicit migration. No arbitrary private snippets or ordinary public downgrade.
@@ -193,6 +206,17 @@ Normal per-table manager updates should preserve the dedicated table, but that
 must be demonstrated on staging. Uncontrolled flush/hook-loss lifecycles require
 backend quarantine/refusal; timer repair and a pre-start check do not prove no
 exposure window. Do not activate until applicable operator lifecycle gates pass.
+
+Omnigent uses the same native-TCP protection contract but binds only the freshly
+probed default-bridge gateway, with exactly one overlay-wide (`100.64.0.0/10`)
+Caddy route and a caller-only `/32` firewall source. Its preparation command writes
+only the non-secret private route policy. Registration is root/operator staging;
+normal step 45 activation performs fresh topology/firewall/route checks before
+any tool/provider/unit mutation. FQDN/upstream changes need a new route app; port
+changes need new route and firewall apps. Deny the old route before stopping the
+old backend and retain tombstones. Active endpoint migration is never performed
+by restarting the unit. Exact commands and acceptance are in
+`omnigent/linux-deployment.md`.
 
 ## Offline Checks
 

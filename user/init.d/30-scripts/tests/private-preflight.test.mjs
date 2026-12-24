@@ -16,7 +16,7 @@ const env = {
 const routes = {
   status: 'effective', pending_recovery: false, pending_provision: false,
   routes: [{ version: 1, app: 'fixture-web', intent: 'private', hostname: 'fixture.invalid',
-    allowed_sources: ['192.0.2.30/32'], upstream: { transport: 'host_tcp', host: '192.0.2.10', port: 5173 } }],
+    allowed_sources: ['100.64.0.0/10'], upstream: { transport: 'host_tcp', host: '192.0.2.10', port: 5173 } }],
 };
 const report = {
   version: 1, get observed_at() { return Math.floor(Date.now() / 1000); },
@@ -42,8 +42,22 @@ test('effective private route identity and upstream are mandatory', () => {
     { routes: [routes.routes[0], routes.routes[0]] },
     { routes: [{ ...routes.routes[0], version: undefined }] },
     { routes: [{ ...routes.routes[0], intent: 'public' }] },
+    { routes: [{ ...routes.routes[0], allowed_sources: [] }] },
+    { routes: [{ ...routes.routes[0], allowed_sources: ['10.0.0.9/32'] }] },
+    { routes: [{ ...routes.routes[0], allowed_sources: ['100.64.0.0/11', '192.168.1.0/24'] }] },
     { routes: [{ ...routes.routes[0], upstream: { ...routes.routes[0].upstream, port: 5174 } }] }]) {
     assert.throws(() => preflight(env, project, () => report, () => ({ ...routes, ...changed })));
+  }
+});
+test('full-overlay ingress permits additional LAN sources', () => {
+  const route = { ...routes.routes[0], allowed_sources: ['192.168.1.0/24', '100.64.0.0/10'] };
+  assert.equal(preflight(env, project, () => report,
+    () => ({ ...routes, routes: [route] })).port, 5173);
+});
+test('numeric IP hostnames fail before inspection', () => {
+  for (const hostname of ['192.0.2.20', '2001:db8::1']) {
+    assert.throws(() => preflight({ ...env, DEV_PRIVATE_HOSTNAME: hostname }, project,
+      () => { throw new Error('must not inspect'); }), /canonical DEV_PRIVATE_HOSTNAME/);
   }
 });
 test('firewall observation must remain fresh after Caddy inspection', () => {

@@ -471,7 +471,7 @@ Use an application endpoint that exists when `/healthz` is not provided.
 | Desired route not effective | Inspect pending flags and errors; use approved recovery/reconcile, then inspect again |
 | HTTP 404 | Confirm the request hostname exactly matches the site address; inspect the live config and test with `curl --resolve` |
 | HTTP 502 | Test the upstream from inside Caddy; verify the container name, port, health, and `edge` network membership |
-| Host upstream unreachable | Ensure the service binds to `0.0.0.0`, not only `127.0.0.1`; test `host.docker.internal:<port>` from Caddy |
+| Host upstream unreachable | Bind the service to its verified default-bridge gateway (never assume loopback translation); test `host.docker.internal:<port>` from Caddy |
 | TLS or certificate failure | Verify A/AAAA/CNAME records, inspect `docker logs caddy --tail 100`, then inspect certificate configuration |
 | Caddy unavailable | Run `docker inspect caddy --format '{{json .State}}' \| jq .`, then inspect runtime logs and port conflicts |
 
@@ -484,6 +484,28 @@ pending-transaction` and `effective: unverified`, not an empty healthy registry.
 Exit is zero only for effective state with no pending transaction; drift,
 unavailability or pending state exits nonzero. Invalid/corrupt state can instead
 fail with stderr and no JSON. Inspection is read-only and does not repair journals.
+
+### Sanitized native-backend topology
+
+`caddy-route topology --json` is a separate bounded read-only probe for native
+host backends such as Omnigent. It does not take the registry lock or inspect the
+Admin API. It freshly verifies that Caddy is running, attached only to `edge`
+with matching static and effective IPv4 addresses, Docker's default bridge has
+exactly one IPv4 gateway, its bridge interface is valid, and Docker-injected
+`/etc/hosts` has exactly one numeric `host.docker.internal` mapping equal to that
+gateway. Missing/stopped containers, extra networks, malformed responses,
+ephemeral/duplicate/IPv6-only identities and mismatches fail without JSON output.
+
+The version-1 result contains only `default_bridge_gateway`,
+`default_bridge_interface`, `caddy_network`, `caddy_address`, `caddy_interface`
+and `host_gateway`. `caddy_interface` is derived from the edge bridge attachment;
+it is not the default bridge where native backends bind. The result exposes no
+environment, unrelated network data, route state or secret-bearing
+configuration. `central.json` advertises the probe but remains presence/interface
+metadata, not live topology or readiness proof. Successful topology also does
+not prove route effectiveness or native firewall protection; callers must inspect
+both separately. Omnigent preparation/activation and staged migration are in
+`omnigent/linux-deployment.md`.
 
 ### Fallback: standalone import
 

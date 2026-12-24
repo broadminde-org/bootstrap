@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Render bootstrap-managed Omnigent provider configuration.
+
+Part of user/init.d/45-omnigent. Runs with the omnigent uv tool's own
+interpreter (PyYAML and the omnigent package are guaranteed present there).
+
+Reads the nested `omnigent.providers` map from the resolved bootstrap conf
+(which lib/conf.sh's flat awk reader cannot represent), deep-merges the owned
+provider entries into ~/.omnigent/config.yaml (preserving all unrelated
+content), renders the referenced secret environment into a 0600 env file for
+the systemd unit's EnvironmentFile=, and validates the merged result with
+omnigent's own parser before anything is written.
+
+Ownership: the set of provider names managed here is recorded in the state
+file. A provider dropped from the bootstrap conf is removed from config.yaml
+on the next run; providers never managed by bootstrap are preserved. The env
+file is wholly owned and fully re-rendered each run.
+
+Secrets: values come from the process environment or the repo-root .env
+(parsed, never shell-sourced). Values are never printed, logged, or copied
+anywhere but the 0600 env file.
+
+Output: human-readable summary lines plus a final machine line for run.sh:
+    RESULT: unchanged
+    RESULT: changed config.yaml env .bootstrap-providers
+Exit 0 on success, 1 on any validation/resolution failure (nothing written).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import stat
+import sys
+import tempfile
+
+import yaml
+
+VALID_KINDS = {"key", "gateway", "local"}
+VALID_FAMILIES = {"anthropic", "openai", "gemini"}
+VALID_WIRE_API = {"responses", "chat"}
+FAMILY_FIELDS = {
+    "base_url",
+    "api_key",
+    "api_key_ref",
+    "auth_command",
+    "wire_api",
+    "models",
+    "pricing",
+    "context_window",
+    "max_output_tokens",
+}
+PROVIDER_FIELDS = {"kind", "default"} | VALID_FAMILIES
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+ENV_REF_RE = re.compile(r"^env:([A-Za-z_][A-Za-z0-9_]*)$")
+VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+SAFE_ENV_VALUE = re.compile(r"^[A-Za-z0-9._/:@%+=,^-]+$")
+ADMIN_ENV_NAMES = (
+    "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME",
+    "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD",
+)
+
+
+def die(message: str) -> "SystemExit":
+    print(f"ERROR: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def load_yaml_file(path: str, what: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except OSError as exc:
+        die(f"cannot read {what} {path}: {exc}")
+    except yaml.YAMLError as exc:
+        die(f"invalid YAML in {what} {path}: {exc}")
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        die(f"{what} {path} must be a YAML mapping")
+    return data
+
+
+def parse_dotenv(path: str) -> dict:
+    """Parse KEY=VALUE lines (optional 'export', quotes, # comments).
+
+    Parsed, never shell-sourced. The first entry for a duplicate key wins.
+    """
+    values: dict = {}
+    if not os.path.isfile(path):
+        return values
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError as exc:
+        die(f"cannot read .env {path}: {exc}")
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if not match:
+            continue  # not a simple assignment; ignore like a parser would
+        key, value = match.group(1), match.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if key not in values:
+            values[key] = value
+    return values
+
+
+def validate_providers(providers: object) -> dict:
+    if not isinstance(providers, dict):
+        die("omnigent.providers must be a mapping of provider name to definition")
+    needed_env: set = set()
+    defaults_claimed: dict = {}
+    for name, entry in providers.items():
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            die(f"invalid provider name: {name!r}")
+        if not isinstance(entry, dict):
+            die(f"provider {name}: definition must be a mapping")
+        unknown = set(entry) - PROVIDER_FIELDS
+        if unknown:
+            die(f"provider {name}: unsupported keys: {sorted(unknown)}")
+        kind = entry.get("kind")
+        if kind not in VALID_KINDS:
+            die(f"provider {name}: kind must be one of {sorted(VALID_KINDS)} "
+                "(subscription/databricks/cli-config/bedrock require interactive setup)")
+        default = entry.get("default")
+        if default is not None and not isinstance(default, (bool, str, list)):
+            die(f"provider {name}: default must be true/false, a family name, or a list")
+        if isinstance(default, list) and not all(isinstance(f, str) for f in default):
+            die(f"provider {name}: default list entries must be family names")
+        families = [f for f in entry if f in VALID_FAMILIES]
+        if not families:
+            die(f"provider {name}: needs at least one family block "
+                f"({', '.join(sorted(VALID_FAMILIES))})")
+        claimed = set()
+        if default is True:
+            claimed = set(families) - {"gemini"}
+        elif isinstance(default, str):
+            claimed = {default}
+        elif isinstance(default, list):
+            claimed = set(default)
+        for family in claimed:
+            if family in defaults_claimed:
+                die(f"providers {defaults_claimed[family]} and {name} both claim "
+                    f"default for family {family}")
+            defaults_claimed[family] = name
+        for family in families:
+            block = entry[family]
+            if not isinstance(block, dict):
+                die(f"provider {name}: {family} block must be a mapping")
+            unknown_fields = set(block) - FAMILY_FIELDS
+            if unknown_fields:
+                die(f"provider {name}.{family}: unsupported keys: {sorted(unknown_fields)}")
+            base_url = block.get("base_url")
+            if not isinstance(base_url, str) or not base_url.strip():
+                die(f"provider {name}.{family}: base_url is required")
+            needed_env.update(v for ref in VAR_RE.findall(base_url) for v in ref if v)
+            creds = [k for k in ("api_key", "api_key_ref", "auth_command") if block.get(k)]
+            if len(creds) != 1:
+                die(f"provider {name}.{family}: exactly one of api_key, api_key_ref, "
+                    "auth_command is required")
+            api_key_ref = block.get("api_key_ref")
+            if api_key_ref is not None:
+                match = ENV_REF_RE.match(str(api_key_ref))
+                if not match:
+                    die(f"provider {name}.{family}: api_key_ref must be env:VAR "
+                        "(keychain refs require interactive setup)")
+                needed_env.add(match.group(1))
+            api_key = block.get("api_key")
+            if api_key is not None:
+                if not isinstance(api_key, str):
+                    die(f"provider {name}.{family}: api_key must be a string")
+                if kind != "local" and not VAR_RE.search(api_key):
+                    die(f"provider {name}.{family}: api_key must be an env variable "
+                        "reference for key/gateway providers; use api_key_ref: env:VAR")
+                needed_env.update(v for ref in VAR_RE.findall(api_key) for v in ref if v)
+            wire_api = block.get("wire_api")
+            if wire_api is not None and wire_api not in VALID_WIRE_API:
+                die(f"provider {name}.{family}: wire_api must be one of {sorted(VALID_WIRE_API)}")
+            models = block.get("models")
+            if models is not None:
+                if not isinstance(models, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in models.items()
+                ):
+                    die(f"provider {name}.{family}: models must map tier names to model ids")
+            for int_field in ("context_window", "max_output_tokens"):
+                value = block.get(int_field)
+                if value is not None and (not isinstance(value, int) or value <= 0):
+                    die(f"provider {name}.{family}: {int_field} must be a positive integer")
+            pricing = block.get("pricing")
+            if pricing is not None:
+                if not isinstance(pricing, dict) or not all(
+                    isinstance(v, (int, float)) and v >= 0 for v in pricing.values()
+                ):
+                    die(f"provider {name}.{family}: pricing values must be non-negative numbers")
+    return needed_env
+
+
+def resolve_env(names: set, dotenv: dict) -> dict:
+    resolved = {}
+    missing = []
+    for name in sorted(names):
+        for candidate in (name, f"OMNIGENT_{name}"):
+            value = os.environ.get(candidate)
+            if value is None:
+                value = dotenv.get(candidate)
+            if value:
+                resolved[name] = value
+                break
+        else:
+            missing.append(name)
+    if missing:
+        die("missing secret environment values: "
+            + ", ".join(missing)
+            + " (set them in the process environment or the pinned config's adjacent .env)")
+    return resolved
+
+
+def resolve_admin_env(dotenv: dict) -> dict:
+    resolved = {}
+    for name in ADMIN_ENV_NAMES:
+        value = os.environ.get(name)
+        if value is None:
+            value = dotenv.get(name)
+        if value is not None:
+            resolved[name] = value
+    if resolved and len(resolved) != len(ADMIN_ENV_NAMES):
+        die(" and ".join(ADMIN_ENV_NAMES) + " must be set together")
+    return resolved
+
+
+def systemd_env_line(name: str, value: str) -> str:
+    if "\n" in value or "\r" in value:
+        die(f"environment value for {name} contains a newline")
+    if SAFE_ENV_VALUE.match(value):
+        return f"{name}={value}"
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{name}="{escaped}"'
+
+
+def check_target(path: str) -> None:
+    """Reject links and nonregular destinations, including linked parents."""
+    target = os.path.abspath(path)
+    current = target
+    while current != "/":
+        try:
+            status = os.lstat(current)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(status.st_mode) or not (
+                stat.S_ISREG(status.st_mode) if current == target
+                else stat.S_ISDIR(status.st_mode)
+            ):
+                die(f"unsafe managed file path: {current}")
+        current = os.path.dirname(current)
+
+
+def write_if_changed(path: str, content: str, mode: int, changed: list) -> None:
+    check_target(path)
+    existing = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            status = os.fstat(handle.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                die(f"unsafe managed file path: {path}")
+            existing = handle.read()
+            if existing == content:
+                if stat.S_IMODE(status.st_mode) != mode:
+                    os.fchmod(handle.fileno(), mode)
+                    changed.append(os.path.basename(path))
+                return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".render-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    changed.append(os.path.basename(path))
+
+
+def validate_with_omnigent(config_home: str, merged: dict) -> None:
+    """Validate the merged config with omnigent's own parser."""
+    scratch = tempfile.mkdtemp(prefix=".validate-", dir=config_home)
+    previous_home = os.environ.get("OMNIGENT_CONFIG_HOME")
+    try:
+        with open(os.path.join(scratch, "config.yaml"), "w", encoding="utf-8") as handle:
+            yaml.safe_dump(merged, handle)
+        os.environ["OMNIGENT_CONFIG_HOME"] = scratch
+        try:
+            from omnigent.onboarding import provider_config
+            loaded = provider_config.load_config()
+            provider_config.load_providers(loaded)
+            for family in sorted(VALID_FAMILIES):
+                provider_config.get_default_provider(loaded, family)
+        except Exception as exc:  # parser failure: destination must stay unchanged
+            die(f"omnigent parser rejected the rendered config: {exc}")
+    finally:
+        if previous_home is None:
+            os.environ.pop("OMNIGENT_CONFIG_HOME", None)
+        else:
+            os.environ["OMNIGENT_CONFIG_HOME"] = previous_home
+        for root, dirs, files in os.walk(scratch, topdown=False):
+            for filename in files:
+                os.unlink(os.path.join(root, filename))
+            for dirname in dirs:
+                os.rmdir(os.path.join(root, dirname))
+        os.rmdir(scratch)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bootstrap-conf", required=True)
+    parser.add_argument("--config", required=True, help="~/.omnigent/config.yaml")
+    parser.add_argument("--env-file", required=True, help="~/.omnigent/env")
+    parser.add_argument("--dotenv", required=True, help="repo-root .env")
+    parser.add_argument("--state", required=True, help="owned provider names state file")
+    args = parser.parse_args()
+
+    for path in (args.config, args.env_file, args.state):
+        check_target(path)
+
+    bootstrap = load_yaml_file(args.bootstrap_conf, "bootstrap conf")
+    omnigent_section = bootstrap.get("omnigent") or {}
+    if not isinstance(omnigent_section, dict):
+        die("omnigent section of the bootstrap conf must be a mapping")
+    providers = omnigent_section.get("providers") or {}
+    dotenv = parse_dotenv(args.dotenv)
+    admin_env = resolve_admin_env(dotenv)
+
+    previously_owned: set = set()
+    if os.path.isfile(args.state):
+        with open(args.state, encoding="utf-8") as handle:
+            previously_owned = {line.strip() for line in handle if line.strip()}
+
+    config_home = os.path.dirname(args.config)
+    os.makedirs(config_home, exist_ok=True)
+    existing = {}
+    if os.path.isfile(args.config):
+        existing = load_yaml_file(args.config, "omnigent config")
+
+    changed: list = []
+
+    if not providers:
+        # No managed providers: converge by removing anything we owned before.
+        if previously_owned:
+            current = existing.get("providers") or {}
+            for name in sorted(previously_owned):
+                current.pop(name, None)
+                print(f"removed unmanaged provider: {name}")
+            if current:
+                existing["providers"] = current
+            else:
+                existing.pop("providers", None)
+            validate_with_omnigent(config_home, existing)
+            write_if_changed(
+                args.config, yaml.safe_dump(existing, sort_keys=False), 0o600, changed
+            )
+            if os.path.isfile(args.state):
+                os.unlink(args.state)
+                changed.append(os.path.basename(args.state))
+        if admin_env:
+            rendered_env = "".join(
+                systemd_env_line(name, admin_env[name]) + "\n" for name in sorted(admin_env)
+            )
+            write_if_changed(args.env_file, rendered_env, 0o600, changed)
+        elif os.path.isfile(args.env_file):
+            os.unlink(args.env_file)
+            changed.append(os.path.basename(args.env_file))
+        print("no omnigent.providers configured; provider rendering is a no-op")
+        print("RESULT:" + (" changed " + " ".join(changed) if changed else " unchanged"))
+        return
+
+    needed_env = validate_providers(providers)
+    resolved = resolve_env(needed_env, dotenv)
+    resolved.update(admin_env)
+
+    merged = dict(existing)
+    current_providers = dict(existing.get("providers") or {})
+    for name in sorted(previously_owned - set(providers)):
+        current_providers.pop(name, None)
+        print(f"removed unmanaged provider: {name}")
+    for name, entry in providers.items():
+        if current_providers.get(name) != entry:
+            current_providers[name] = entry
+    merged["providers"] = current_providers
+
+    validate_with_omnigent(config_home, merged)
+
+    rendered_config = yaml.safe_dump(merged, sort_keys=False)
+    rendered_env = "".join(
+        systemd_env_line(name, resolved[name]) + "\n" for name in sorted(resolved)
+    )
+    rendered_state = "".join(f"{name}\n" for name in sorted(providers))
+
+    write_if_changed(args.config, rendered_config, 0o600, changed)
+    write_if_changed(args.env_file, rendered_env, 0o600, changed)
+    write_if_changed(args.state, rendered_state, 0o600, changed)
+
+    print(f"providers: {', '.join(sorted(providers))}")
+    print(f"environment variables: {', '.join(sorted(resolved))}")
+    print("RESULT:" + (" changed " + " ".join(changed) if changed else " unchanged"))
+
+
+if __name__ == "__main__":
+    main()

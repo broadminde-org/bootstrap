@@ -96,9 +96,14 @@ publication. Do not authorize every bridge container or a NAT gateway.
 
 Private hostname access requires a terminal-deny Caddy `remote_ip` gate around
 every upstream handler. DNS, wildcard TLS and backend firewall rules are not
-substitutes. Never allow the entire overlay or trust spoofable forwarded headers.
-The Caddy schema accepts broad source ranges; selecting narrow peer sources is
-the operator's responsibility, not an enforced narrowness guarantee.
+substitutes. Always allow the entire overlay at Caddy ingress; NetBird ACLs own
+peer authorization, so do not require narrower overlay client CIDRs or per-peer
+allowlists. On an open LAN, source-CIDR restrictions are optional. Never trust
+spoofable forwarded headers or authorize a gateway to compensate for NAT.
+The Caddy schema accepts broad source ranges while preserving terminal denial
+for other connection sources. This ingress policy does not broaden the native
+backend caller policy, which still requires its separately verified Caddy-only
+identity.
 The source private contract uses `register-private APP policy.json`; the root
 firewall executor supports native TCP policies and live inspection. Executable
 source/offline and historical adapter evidence are recorded in the acceptance

@@ -297,6 +297,194 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(engine.host_tcp_ports(state), set())
 
 
+class TopologyTests(unittest.TestCase):
+    def setUp(self):
+        self.boundary = engine.DockerBoundary()
+        self.caddy_network_id = "a" * 64
+        self.networks = {"edge": {
+            "NetworkID": self.caddy_network_id,
+            "IPAddress": "172.24.0.2",
+            "IPAMConfig": {"IPv4Address": "172.24.0.2"},
+        }}
+        self.caddy_network = {
+            "Id": self.caddy_network_id,
+            "Driver": "bridge",
+            "Options": {"com.docker.network.bridge.name": "caddy-test"},
+        }
+        self.bridge = [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]
+        self.hosts = b"127.0.0.1 localhost\n172.17.0.1 host.docker.internal\n"
+
+    def inspect(self, networks=None, bridge=None, hosts=None, running=True,
+                caddy_network=None, default_id="0123456789abcdef0123456789abcdef",
+                default_options=None):
+        return [engine.encoded({
+                    "Running": running,
+                    "Networks": self.networks if networks is None else networks,
+                }),
+                engine.encoded(self.caddy_network if caddy_network is None else caddy_network),
+                engine.encoded({
+                    "IPAMConfig": self.bridge if bridge is None else bridge,
+                    "Id": default_id,
+                    "Options": {} if default_options is None else default_options,
+                })]
+
+    def topology(self, responses, hosts=None):
+        with patch.object(self.boundary, "host_command", side_effect=responses), \
+                patch.object(self.boundary, "command",
+                             return_value=self.hosts if hosts is None else hosts):
+            return self.boundary.topology()
+
+    def test_cli_success_is_sanitized_versioned_and_does_not_lock_registry(self):
+        output = io.StringIO()
+        with patch.object(engine, "DockerBoundary", return_value=self.boundary), \
+                patch.object(self.boundary, "host_command",
+                             side_effect=self.inspect()) as host, \
+                patch.object(self.boundary, "command", return_value=self.hosts), \
+                patch.object(engine, "Registry",
+                             side_effect=AssertionError("topology touched registry")), \
+                redirect_stdout(output):
+            self.assertEqual(engine.main(["topology", "--json"]), 0)
+        self.assertEqual(engine.decode(output.getvalue().encode()), {
+            "version": 1,
+            "default_bridge_gateway": "172.17.0.1",
+            "default_bridge_interface": "br-0123456789ab",
+            "caddy_network": "edge",
+            "caddy_address": "172.24.0.2",
+            "caddy_interface": "caddy-test",
+            "host_gateway": "172.17.0.1",
+        })
+        commands = [call.args[0] for call in host.call_args_list]
+        self.assertEqual(commands, [
+            ["inspect", "caddy", "--format",
+             '{"Running":{{json .State.Running}},"Networks":{{json .NetworkSettings.Networks}}}'],
+            ["network", "inspect", self.caddy_network_id, "--format",
+             '{"Id":{{json .Id}},"Driver":{{json .Driver}},"Options":{{json .Options}}}'],
+            ["network", "inspect", "bridge", "--format",
+             '{"IPAMConfig":{{json .IPAM.Config}},"Id":{{json .Id}},"Options":{{json .Options}}}'],
+        ])
+        self.assertNotIn("Env", str(commands))
+        self.assertNotIn("admin", str(commands).lower())
+
+    def test_stopped_and_absent_container_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not running"):
+            self.topology(self.inspect(running=False))
+        with patch.object(self.boundary, "host_command",
+                          side_effect=engine.RouteError("absent")):
+            with self.assertRaisesRegex(ValueError, "absent"):
+                self.boundary.topology()
+        output = io.StringIO()
+        with patch.object(engine, "DockerBoundary", return_value=self.boundary), \
+                patch.object(self.boundary, "host_command",
+                             side_effect=engine.RouteError("absent")), \
+                redirect_stdout(output):
+            self.assertEqual(engine.main(["topology", "--json"]), 1)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_malformed_json_rejected_at_each_inspection_stage(self):
+        for index in range(3):
+            responses = self.inspect()
+            responses[index] = b'{"broken":'
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                self.topology(responses)
+        responses = self.inspect()
+        responses[0] = b'{"Running":true,"Networks":{"edge":{},"edge":{}}}'
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            self.topology(responses)
+
+    def test_wrong_network_or_nonstatic_address_rejected(self):
+        variants = [
+            {"bridge": {}},
+            {"edge": self.networks["edge"], "other": {}},
+            {"edge": {"IPAddress": "172.24.0.2", "IPAMConfig": None}},
+            {"edge": {"IPAddress": "172.24.0.3",
+                      "IPAMConfig": {"IPv4Address": "172.24.0.2"}}},
+            {"edge": {"IPAddress": "fd00::2",
+                      "IPAMConfig": {"IPv4Address": "172.24.0.2"}}},
+        ]
+        for networks in variants:
+            with self.subTest(networks=networks), self.assertRaises(ValueError):
+                self.topology(self.inspect(networks=networks))
+
+    def test_caddy_interface_uses_edge_identity_separately_from_default_bridge(self):
+        accepted = self.topology(self.inspect())
+        self.assertEqual(accepted["caddy_interface"], "caddy-test")
+        self.assertEqual(accepted["default_bridge_interface"], "br-0123456789ab")
+        derived = self.topology(self.inspect(caddy_network={
+            "Id": self.caddy_network_id, "Driver": "bridge", "Options": {}}))
+        self.assertEqual(derived["caddy_interface"], "br-aaaaaaaaaaaa")
+        self.assertEqual(derived["default_bridge_interface"], "br-0123456789ab")
+        self.assertNotEqual(derived["caddy_interface"], derived["default_bridge_interface"])
+
+    def test_caddy_network_id_must_be_exactly_64_lowercase_hex(self):
+        for network_id in (None, "", "a" * 12, "a" * 63, "a" * 65,
+                           "A" * 64, "g" * 64, 123):
+            networks = copy.deepcopy(self.networks)
+            networks["edge"]["NetworkID"] = network_id
+            with self.subTest(network_id=network_id), \
+                    self.assertRaisesRegex(ValueError, "network identity is malformed"):
+                self.topology(self.inspect(networks=networks))
+
+    def test_caddy_network_mismatch_driver_options_and_interface_rejected(self):
+        variants = [
+            dict(self.caddy_network, Id="b" * 64),
+            dict(self.caddy_network, Driver="overlay"),
+            dict(self.caddy_network, Options=None),
+            dict(self.caddy_network, Options=[]),
+            dict(self.caddy_network, Options={"com.docker.network.bridge.name": ""}),
+            dict(self.caddy_network, Options={"com.docker.network.bridge.name": "bad/name"}),
+            dict(self.caddy_network, Options={"com.docker.network.bridge.name": "a" * 16}),
+            dict(self.caddy_network, Options={"com.docker.network.bridge.name": 123}),
+        ]
+        for caddy_network in variants:
+            with self.subTest(caddy_network=caddy_network), self.assertRaises(ValueError):
+                self.topology(self.inspect(caddy_network=caddy_network))
+
+    def test_missing_duplicate_ipv6_only_or_malformed_gateway_rejected(self):
+        variants = [
+            [],
+            [{"Gateway": "fd00::1"}],
+            [{"Gateway": "172.17.0.1"}, {"Gateway": "172.17.0.1"}],
+            [{"Gateway": "172.18.0.1"}],
+            [{"Gateway": "not-an-ip"}],
+            {"Gateway": "172.17.0.1"},
+        ]
+        for bridge in variants:
+            with self.subTest(bridge=bridge), self.assertRaises(ValueError):
+                self.topology(self.inspect(bridge=bridge))
+
+    def test_default_bridge_interface_requires_safe_explicit_or_derived_name(self):
+        accepted = self.topology(self.inspect())
+        self.assertEqual(accepted["default_bridge_interface"], "br-0123456789ab")
+        responses = self.inspect(default_options={"com.docker.network.bridge.name": "docker-test"})
+        self.assertEqual(self.topology(responses)["default_bridge_interface"], "docker-test")
+        for default_id, default_options in [
+                ("bad", {}),
+                ("0123456789abcdef", []),
+                ("0123456789abcdef", {"com.docker.network.bridge.name": "bad/name"})]:
+            responses = self.inspect(default_id=default_id, default_options=default_options)
+            with self.subTest(default_id=default_id, default_options=default_options), \
+                    self.assertRaises(ValueError):
+                self.topology(responses)
+
+    def test_missing_duplicate_ipv6_only_mismatched_or_unrelated_hosts_rejected(self):
+        variants = [
+            b"127.0.0.1 localhost\n",
+            b"fd00::1 host.docker.internal\n",
+            b"172.17.0.1 host.docker.internal\n172.17.0.1 host.docker.internal\n",
+            b"172.17.0.1 host.docker.internal\n172.18.0.1 host.docker.internal\n",
+            b"172.18.0.1 host.docker.internal\n",
+            b"not-an-ip host.docker.internal\n",
+        ]
+        for hosts in variants:
+            with self.subTest(hosts=hosts), self.assertRaises(ValueError):
+                self.topology(self.inspect(), hosts=hosts)
+        accepted = self.topology(self.inspect(), hosts=(
+            b"172.99.0.1 unrelated # host.docker.internal\n"
+            b"172.98.0.1 host.docker.internal.invalid\n"
+            b"172.17.0.1 host.docker.internal host.docker.internal\n"))
+        self.assertEqual(accepted["host_gateway"], "172.17.0.1")
+
+
 class TransactionTests(unittest.TestCase):
     def setUp(self):
         scratch = Path.home() / ".tmpdir"

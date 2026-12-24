@@ -41,15 +41,13 @@ export function validateCaddyRoutes(config, report) {
     if (rows.length !== 1 || row.intent !== 'private' || row.hostname !== hostname ||
         row.version !== 1 || row.upstream?.transport !== 'host_tcp' ||
         row.upstream.host !== config.bind || row.upstream.port !== port ||
-        !Array.isArray(row.allowed_sources) || !row.allowed_sources.length ||
-        !row.allowed_sources.every(value => typeof value === 'string' && value.length > 0) ||
-        new Set(row.allowed_sources).size !== row.allowed_sources.length) {
+        !Array.isArray(row.allowed_sources) || !row.allowed_sources.includes('100.64.0.0/10')) {
       throw new Error('Exact private hostname/app/host-TCP port reservation missing; startup refused');
     }
     peers.push([...row.allowed_sources].sort());
   }
   if (JSON.stringify(peers[0]) !== JSON.stringify(peers[1])) {
-    throw new Error('Frontend/API private route peer allowlists differ; startup refused');
+    throw new Error('Frontend/API private route ingress source allowlists differ; startup refused');
   }
 }
 

@@ -26,7 +26,9 @@ timeout and controlled environment. It requires `status=effective`, explicit
 `pending_recovery=false` and `pending_provision=false`, and exactly one row for
 each app: `intent=private`, policy version 1, configured hostname and upstream
 `{transport:host_tcp, host:BIND_ADDRESS, port:configured-port}`. Both private
-routes require the same nonempty peer allowlist. Missing fields, public routes,
+routes require the same nonempty ingress source allowlist, normally the entire
+overlay for Caddy ingress; NetBird ACLs own peer authorization. Missing fields,
+public routes,
 wrong host/port, drift, uncertainty or subprocess failure refuse startup.
 
 The coordinator-owned Caddy engine must reserve each private host-TCP port

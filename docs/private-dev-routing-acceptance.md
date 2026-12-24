@@ -176,7 +176,8 @@ separate owned-table drift/lifecycle blocker.
 
 Native TCP purposes `overlay_host_service` and `caddy_host_backend` are implemented
 with both-family owned-table policy and permanent deny tombstones. Private Caddy
-registration implements explicit peers, terminal source-IP denial, exact hostname
+registration implements explicit ingress sources, including the entire overlay,
+terminal source-IP denial, exact hostname
 intent, sealed recovery state and read-only inspection. Generic private dev startup
 is frontend-only; the disposable fixture has separately protected frontend/API.
 
@@ -281,6 +282,30 @@ passed one actual-adapter test on 2026-12-14. Existing binary: Caddy 2.11.4 with
 covered public/private/wildcard TLS merge and terminal-deny recovery validation.
 The actual-adapter prerequisite is closed; remote/lifecycle acceptance remains open.
 
+### Trust-Model Guidance Correction: 2026-12-22
+
+The current trust decision is that Caddy private ingress always allows the entire
+overlay, including `100.64.0.0/10`; NetBird ACLs own peer authorization. Narrower
+overlay client CIDRs and per-peer Caddy allowlists are not required. On an open
+LAN, source-CIDR restrictions are optional. Terminal denial still applies to
+non-overlay and otherwise unauthorized connection sources, and forwarded headers
+remain untrusted. Full-overlay Caddy ingress does not broaden native backend
+caller policy, which remains restricted to the separately verified Caddy caller.
+
+The workflow, original security contract, source skills, discovery generation,
+private-policy example and acceptance wording now reflect that decision. The
+native `overlay_host_service` executable schema still rejects whole-overlay CIDRs
+in `init.d/62-firewall-rule/firewall-rule`, and
+`test_empty_broad_overlay_and_overlapping` explicitly asserts that old behavior.
+A future authorized runtime-policy change must revise both, the JSON schema and
+native-policy examples/operations text as applicable, then rerun focused and
+integrated offline tests. This correction pass deliberately changes no runtime
+enforcement. Its offline `bash tests/private-dev-routing.sh` run passed 81
+firewall, 79 Caddy/context and 24 dev/fixture tests (184 total), plus
+syntax/ShellCheck; these are mock/configuration results, not actual adapter or
+network qualification. Live route/firewall qualification remains separately
+pending.
+
 ## Current Requirement Coverage
 
 This matrix supersedes the historical matrix below. PASS means only the stated
@@ -328,7 +353,7 @@ are real parser/adapter checks, not actual ingress or continuity evidence.
 | 1 Preserve shared public ingress | Dedicated owned table in `init.d/62-firewall-rule/firewall-rule`; public/provision compensation in `init.d/60-caddy/stack/bin/caddy_route.py`; E1/E3 | PASS source/configuration; PENDING public/SSH/NetBird baseline comparison |
 | 2 Deny every unauthorized private path/upgrade before upstream | Constrained private template/semantic gate in Caddy engine; E1 `test_generated_all_paths_gate`, `test_semantic_gate_rejects_ungated_proxy`; E3 | PASS generated gate; PENDING remote path/upgrade counters |
 | 3 Connection-source authorization, not forwarded headers | Generated `remote_ip` gate and workflow; E1 generated/semantic gate tests; E3 | PASS source/adapter; PENDING header-spoofing ingress probes |
-| 4 Explicit narrow peer allowlist | Firewall strict schema/examples and Caddy private policy; E1 `test_empty_broad_overlay_and_overlapping`, `test_strict_schema` | PASS firewall validation/ Caddy schema only; Caddy accepts broad ranges, so narrow ingress sources are operator responsibility; PENDING deployed peer/ACL correctness |
+| 4 Explicit overlay-wide or selected source policy | Caddy private policy accepts the entire overlay, including `100.64.0.0/10`; E1 `test_broad_overlay_sources_preserve_gate`, `test_strict_schema` | PASS Caddy schema/gate only: full-overlay allowance is supported and NetBird owns peer ACLs; open-LAN source restrictions are optional; PENDING deployed source/ACL correctness. Native `overlay_host_service` still rejects whole-overlay CIDRs, so its schema and `test_empty_broad_overlay_and_overlapping` need a separately authorized policy update |
 | 5 Distinct Caddy-observed peer identity | Workflow onboarding step 4; root-reserved backend caller tests in E1 are a different identity boundary | PENDING actual authorized/unauthorized ingress IP evidence; stop on NAT collapse |
 | 6 DNS is naming, not authorization | Workflow split DNS/ACL separation and terminal Caddy gate; E1/E3 | PASS source contract; PENDING public-IP Host/SNI and split-DNS probes |
 | 7 No direct unauthorized backend access | Native INPUT policy, strict fixture/generic preflight, E1/E2 | PASS native source/parser; PENDING native remote isolation; NOT APPLICABLE published/socket transports, which refuse |
@@ -345,7 +370,7 @@ are real parser/adapter checks, not actual ingress or continuity evidence.
 | Discovery/provisioning/agent context/docs | `context.py`, source skills, AGENTS/README/codemap/workflow; E1 three context tests | PASS offline reproducible generation; PENDING installed-context consistency |
 | Disposable fixture/adoption recipe | `user/init.d/30-scripts/tests/private-dev-fixture/`, generic frontend-only preflight, E1 22 Node tests and E4 | PASS source/dependencies; PENDING browser/HMR and live fixture |
 | Staging evidence and rollback | Workflow matrix/teardown and firewall `OPERATIONS.md` | PASS documented ordering; PENDING demonstrated staging and recovery |
-| 213 Malformed/conflicting/broad/unsupported inputs unchanged | E1 firewall PolicyTests/TransactionTests and Caddy SchemaTests | PASS injected validation; publication/socket refuse |
+| 213 Malformed/conflicting/unbounded-non-overlay/unsupported inputs unchanged | E1 firewall PolicyTests/TransactionTests and Caddy SchemaTests | PASS injected validation; explicit full-overlay Caddy ingress remains valid; publication/socket refuse |
 | 214 Idempotency, failure, concurrency, unrelated-state retention | E1 `test_repeat_idempotent`, atomic apply/crash/tombstone tests; Caddy lock/compensation tests | PASS injected state and Caddy thread-lock checks; PENDING real firewall multiprocess lock/power-loss behavior |
 | 215 Boot/replacement/reconnect, unavailable dependencies/interfaces | E1 missing interface, hook loss, stale/unavailable inspection and recovery tests; units/guide | PASS refusal/recovery source; PENDING real lifecycle continuity |
 | 216 Public/SSH/NetBird preservation | No host mutation; dedicated-table contract and E1 public/provision tests | PENDING live baseline and lifecycle comparison |
@@ -372,7 +397,7 @@ table/hook deletion, systemd/boot behavior, real lock/power-loss durability,
 opaque host DNAT compatibility objects that may force refusal, IPv4-only static
 Caddy caller reservation, shared-edge caller trust, and residual upgraded client
 WebSockets. Permanent tombstones intentionally prevent unproved port retirement.
-Do not weaken validation, widen allowlists or activate unsupported topologies to
+Do not weaken validation, substitute unbounded non-overlay sources for the explicit full-overlay allowance, or activate unsupported topologies to
 make staging pass. A lifecycle that cannot demonstrate continuity requires backend
 quarantine/refusal, not a claim of eventual-repair safety.
 
@@ -380,7 +405,7 @@ quarantine/refusal, not a claim of eventual-repair safety.
 
 1. Obtain explicit disposable-host/staging approval and recovery console. Capture
    public/SSH/NetBird and both-family baselines before any mutation; choose exact
-   staging hostnames, ports, peer sources and stopped backend processes.
+   staging hostnames, ports, explicit full-overlay ingress sources and stopped backend processes.
 2. Review root installation/initialization/status-unit commands in the
    [Proposed Operator Commands](../init.d/62-firewall-rule/OPERATIONS.md#proposed-operator-commands-not-executed)
    section. Run them only as the operator,
@@ -475,7 +500,7 @@ Status is observed, not inferred. Static review is not an adapter/network check.
 | 1: Preserve public ingress | No live mutation; workflow forbids global shared-port restriction | Live baseline pending |
 | 2: Gate all private paths/upgrades | Workflow requires constrained terminal denial; implementation absent | Pending |
 | 3: Connection source, not headers | AGENTS, source skill and workflow explicitly require `remote_ip` | Enforcement pending |
-| 4: Explicit peer allowlist | Docs reject whole-overlay/gateway allowances | Schema/enforcement pending |
+| 4: Explicit overlay-wide or selected source policy | Docs support whole-overlay Caddy ingress with NetBird-owned peer ACLs; native host schema retains a conflicting whole-overlay restriction | Caddy schema/enforcement pending; native schema correction requires separate authorization |
 | 5: Observed source identity | Operator matrix requires distinct Caddy-observed peer addresses | Remote evidence pending |
 | 6: DNS is not authorization | Workflow separates split DNS/ACLs from Caddy gate | Remote public-IP test pending |
 | 7: No direct backend exposure | Dev private opt-in refusal source reviewed; no backend started | Runtime and transport pending |

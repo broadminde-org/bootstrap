@@ -30,7 +30,7 @@ export function preflight(env, project, inspect = liveInspection, routes = liveR
     throw new Error('private runner supports frontend-only startup; provision API/infra separately');
   }
   const hostname = env.DEV_PRIVATE_HOSTNAME;
-  if (!hostname || hostname.length > 253 || !hostname.includes('.') ||
+  if (!hostname || hostname.length > 253 || isIP(hostname) !== 0 || !hostname.includes('.') ||
       !hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
     throw new Error('explicit canonical DEV_PRIVATE_HOSTNAME required');
   }
@@ -65,7 +65,7 @@ export function preflight(env, project, inspect = liveInspection, routes = liveR
       rows.length !== 1 || route?.version !== 1 || route.intent !== 'private' || route.hostname !== hostname ||
       route.upstream?.transport !== 'host_tcp' || route.upstream.host !== bind ||
       route.upstream.port !== Number(port) || !Array.isArray(route.allowed_sources) ||
-      route.allowed_sources.length === 0) {
+      !route.allowed_sources.includes('100.64.0.0/10')) {
     throw new Error('matching effective gated Caddy route must precede backend startup');
   }
   if (Math.floor(Date.now() / 1000) - report.observed_at > 5) {

@@ -264,6 +264,8 @@ timeout() {
                           "/opt/infra/caddy/docs/central-caddy.md")
         self.assertFalse(result["status"]["running"])
         self.assertIn("register_private", result["registration"]["commands"])
+        self.assertEqual(result["registration"]["commands"]["topology"],
+                         "caddy-route topology --json")
         self.assertEqual(result["firewall"]["source_step"], "init.d/62-firewall-rule")
         self.assertNotIn("token", str(result).lower())
 
