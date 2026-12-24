@@ -75,6 +75,11 @@ Report denominators, repetitions, failures, and confidence-limiting factors. Com
 | Same error retried repeatedly | Failure policy and harness limits | Classify transient and permanent failures; bound materially different retries; add a stop condition |
 | Success claimed despite failed or missing checks | Verification and reporting | Require observed evidence, handle `incomplete`, and prohibit completion with failed or unrun required checks |
 | Execution stops for trivial ambiguity | Assumption policy | Permit documented reversible in-scope assumptions; escalate only material ambiguity |
+| Resolvable decision ends as only a blocker report | Decision acquisition | Request material input through permitted question/direct interaction with recommendation, alternatives, and operation unlocked |
+| Answer arrives but execution waits for generic continue | Answer continuation | Reconcile current request, permissions, and state; resume authorized dependent work and remove resolved blockers |
+| Stale or cancelled answer drives execution | Decision reconciliation | Discard obsolete choices; request the current material input if still needed |
+| Choice or harness reply substitutes for runtime approval | Authority and transport | Require actual approval interruption; verify routing, native correlation, and applicable delegated authority; peers/plans grant none |
+| Pending event causes spinning or a completion claim | Suspension and reporting | Use supported tracking/suspension, name the resumption event, and keep pending work unfinished |
 | Another route attempted after denial | Permission boundary | Stop the affected action; enforce denials outside the prompt; prohibit alternate-channel circumvention |
 | Correct result but too slow or expensive | Scope, effort, and orchestration | Remove low-value work/context, reuse stable prefixes, lower effort/mode, or parallelize only independent work |
 | Quality drops on long inputs | Context design | Retrieve focused evidence, split at meaningful milestones, and test at realistic context sizes |

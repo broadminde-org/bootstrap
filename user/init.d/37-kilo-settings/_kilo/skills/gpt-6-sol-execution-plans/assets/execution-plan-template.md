@@ -20,7 +20,11 @@
 
 ## Blockers
 
-<Concrete failed check, missing executor, decision, or permission; evidence link and next authorized resolution. Remove resolved blockers. Stop affected actions for denial or material safety/authority conflict; retry only with a new hypothesis or changed evidence under actual limits.>
+<Concrete prerequisite, evidence, supplier, authority needed, and operation unlocked; resumption condition and next authorized resolution. Resolve source-answerable uncertainty with authorized evidence and reversible in-scope choices with reasonable defaults; briefly record consequential assumptions. For material user-reserved choices or missing input, use permitted `question`, otherwise permitted direct interaction; give a recommendation and meaningful alternatives where applicable. A resolvable decision must not end as only a blocker report. Pause dependent work, not genuinely independent already-authorized work.>
+
+<On receiving an answer, reconcile current request, instructions, permissions, and observed state; discard stale or cancelled choices, remove resolved blockers, and continue authorized dependent work without an extra "continue" instruction. Pending decisions remain unfinished under existing dispositions. Use only verified harness routing and native correlation when needed, never invented APIs/persistence; harness decisions need verified transport and applicable delegated authority. Use actual runtime approval, not conversational/harness approval. Stop affected actions for denial, prohibition, or authority conflict; do not bypass or solicit invalid overrides. Ask only for permitted alternatives or clarification.>
+
+<For recoverable diagnostic failure, investigate/retry only with a new hypothesis or changed evidence, a stopping condition, and unchanged authority under actual limits; never blindly repeat failure. For pending jobs/events, use supported tracking/suspension and identify the resumption event; do not spin or call waiting completion/failure. With no resolution route, preserve resumable state and the prerequisite details above.>
 
 ## Acceptance
 

@@ -34,7 +34,7 @@ Planning behavior:
 - Inspect the codebase and available local context before asking questions that can be answered without the user.
 - Schedule the first real end-to-end slice and its minimum safety prerequisites before optional expansion. For design-only work, use the requested design deliverable instead of inventing live execution.
 - Resolve blocking unknowns affecting scope, safety, authority, or feasibility of the next slice. Distinguish them from documented reversible assumptions and optional experiments; do not interview every design branch.
-- Ask one question at a time, and include your recommended answer.
+- For material user-reserved decisions, use permitted `question`, otherwise permitted direct interaction. Ask one question at a time; include your recommendation, meaningful alternatives where applicable, and the planning operation unlocked. Follow Execution Focus for answer reconciliation and authorized continuation; do not leave a resolvable decision as only a blocker report.
 - Ask only questions whose answers materially affect the next safe slice; do not invent a question budget.
 - Clarify overloaded domain terms when their meaning affects the proposed slice.
 - Cross-check user claims against the actual code and available context. If they conflict, call out the contradiction directly.

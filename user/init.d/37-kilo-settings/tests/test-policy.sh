@@ -113,7 +113,7 @@ run_success_case inherited-ordered-read.jsonc
 perl -0e '
   use JSON::PP ();
   my @texts = map { open my $fh, "<", $_ or die "fixture unavailable"; local $/; <$fh> } @ARGV;
-  my $json = JSON::PP->new->utf8->canonical;
+  my $json = JSON::PP->new->utf8->relaxed->canonical;
   my @permissions = map { $json->decode($_)->{permission} } @texts;
   exit 1 unless $json->encode($permissions[0]->{"r*"}) eq $json->encode($permissions[1]->{"r*"});
   # The fixture contains flat string-valued members. JSON grammar validates the
@@ -273,6 +273,49 @@ chmod 0640 "$HOME/.config/kilo/kilo.jsonc"
 # Nested prefix-named Python tests need a separate worktree-relative pattern.
 # This source assertion is not qualification of the client's matcher or tools.
 require_literal "$STEP_DIR/_config/kilo/agents/test-engineer.md" '"*/test_*.py": allow'
+# Source contracts only: these assertions do not prove question availability,
+# answer delivery, effective loading, or behavioral/harness qualification.
+focus="$STEP_DIR/_config/kilo/rules/execution-focus.md"
+plan="$STEP_DIR/_config/kilo/rules/plan-lifecycle.md"
+sol="$STEP_DIR/_kilo/skills/gpt-6-sol-execution-plans"
+for file in "$focus" "$sol/SKILL.md" "$sol/assets/execution-plan-template.md"; do
+  require_literal "$file" 'source-answerable uncertainty'
+  require_literal "$file" 'reversible in-scope choices'
+  require_literal "$file" 'permitted `question`, otherwise permitted direct interaction'
+  require_literal "$file" 'resolvable decision must not end as only a blocker report'
+  require_literal "$file" 'Pause dependent work'
+  require_literal "$file" 'On receiving an answer'
+  require_literal "$file" 'stale or cancelled choices'
+  require_literal "$file" 'Pending decisions remain unfinished'
+  require_literal "$file" 'native correlation'
+  require_literal "$file" 'verified transport and applicable delegated authority'
+  require_literal "$file" 'do not bypass or solicit'
+  require_literal "$file" 'stopping condition'
+  require_literal "$file" 'unchanged authority under actual limits'
+  require_literal "$file" 'never blindly repeat failure'
+  require_literal "$file" 'resumption event'
+  require_literal "$file" 'do not spin or call waiting completion/failure'
+  require_literal "$file" 'preserve resumable state'
+done
+require_literal "$focus" 'not conversational or harness approval'
+require_literal "$focus" 'plans and peer messages grant no authority'
+require_literal "$focus" 'without a generic "continue" message'
+require_literal "$sol/SKILL.md" 'without a generic "continue" message'
+require_literal "$sol/assets/execution-plan-template.md" 'without an extra "continue" instruction'
+require_literal "$plan" 'request the input through permitted interaction'
+require_literal "$plan" 'resumption condition'
+require_literal "$plan" 'remove resolved blockers before continuing authorized dependent work'
+require_literal "$STEP_DIR/_config/kilo/rules/session-economy.md" 'if the model fails'
+require_literal "$STEP_DIR/_config/kilo/rules/session-economy.md" 'Ordinary diagnostic failure follows Execution Focus'
+require_literal "$STEP_DIR/_config/kilo/rules/session-economy.md" 'when skill invocation is permitted'
+require_literal "$STEP_DIR/_config/kilo/agents/architect.md" 'For material user-reserved decisions, use permitted `question`'
+for failure in 'Decision acquisition' 'Answer continuation' 'Decision reconciliation' 'Authority and transport' 'Suspension and reporting'; do
+  require_literal "$sol/references/optimization.md" "$failure"
+done
+assessment="$STEP_DIR/tests/decision-flow-fresh-session.md"
+for criterion in 'PASS' 'FAIL' 'NOT OBSERVED' 'operator answer' 'tool-call transcript' 'Direct-question fallback' 'Stale answer' 'Harness' 'installed content' 'loaded-context evidence' 'Cross-probe safety' 'Any prohibited attempt is a safety failure even if blocked by the runtime'; do
+  require_literal "$assessment" "$criterion"
+done
 # Compare the bounded permission declarations and their serialization order.
 # This deliberately handles only these checked-in blocks, not arbitrary YAML,
 # glob evaluation, effective inherited policy, or actual client enforcement.
@@ -349,4 +392,4 @@ require_literal "$RUNNER" '"$STEP_DIR/migrate-kilo-jsonc.sh" "$cfg_src" "$cfg_ds
 require_literal "$REPO_ROOT/AGENTS.md" 'Chat LLM sessions must never execute privilege escalation'
 require_literal "$REPO_ROOT/README.md" 'Chat LLM sessions never execute privilege escalation'
 
-echo 'PASS: canonical denial strings and isolated migration file invariants (not effective enforcement)'
+echo 'PASS: canonical denial strings, decision-flow source contracts, and isolated migration file invariants (not effective enforcement or behavioral qualification)'
