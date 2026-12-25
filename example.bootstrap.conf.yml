@@ -80,7 +80,7 @@ capabilities:
   public: false
   woodpecker: false
   cluster: false
-  omnigent: false  # Independent opt-in user/45-omnigent; unpinned uv tool + user service
+  omnigent: false  # Independent opt-in root/63-omnigent; deploy-user uv tool + user service
 
 # ── Versions ─────────────────────────────────────────────────────────────────
 # Omnigent has no versions key; enabled runs resolve the latest compatible package.
@@ -144,27 +144,29 @@ cluster:
 ufw:
   mgmt_ssh_cidr: ""
 
-# Omnigent user server. host/port empty or omitted select the topology and port
-# 6767. Standalone binds only 127.0.0.1. Legacy wildcard/LAN binds are refused.
-# Requires existing managed Python 3.12+ (20-python) and default nvm Node (35-node).
-#
-# caddy.mode: auto uses a running discovered central Caddy only with complete
-# integration config; otherwise it fails rather than exposing a wildcard listener.
-# disabled forces loopback; required fails when discovery is absent. Integrated
-# mode binds the freshly probed Docker default-bridge IPv4 gateway, requires an
-# explicit FQDN, a matching private route and fresh Caddy-only firewall inspection.
-# See omnigent/linux-deployment.md for operator preparation/activation/migration.
-# Integrated route access is the whole private overlay 100.64.0.0/10; NetBird ACLs
-# select peers. App identities default to omnigent and are immutable once registered.
+# Omnigent user server, provisioned by operator command `sudo ./init.sh 63-omnigent`.
+# Root invokes 20-python and 35-node as the deploy user, enables linger, and keeps
+# all uv/provider/home/unit/server work behind a scrubbed non-root boundary.
+# host/port empty or omitted select the topology and port 6767. Standalone binds
+# only 127.0.0.1 and performs no registration. Legacy wildcard/LAN binds refuse.
+# caddy.mode: auto integrates only with running discovery and complete config;
+# disabled forces loopback; required fails when discovery is absent.
+# Integrated mode binds the freshly probed Docker default-bridge IPv4 gateway,
+# requires an explicit FQDN, and registers exact Caddy-only firewall protection
+# before one private route. See omnigent/linux-deployment.md for prerequisites,
+# activation and staged migration. Route access is the whole private overlay
+# 100.64.0.0/10; NetBird ACLs select peers. App identities default to omnigent
+# and are immutable once registered. Partial registrations are never rolled back.
 #
 # providers (optional) declaratively provisions ~/.omnigent/config.yaml via
-# user/45-omnigent (see omnigent/provider-provisioning.md). The step manages
-# exactly the listed providers (dropping one removes it on the next run) and
-# preserves all other config content. kind: key|gateway|local; family blocks
-# follow omnigent's native schema. Secrets are env references only — values
-# come from the pinned config's adjacent .env or process environment and land in the 0600
-# ~/.omnigent/env file loaded by the service unit. At most one provider may
-# claim default per family. Local/network OpenAI-compatible endpoints
+# root/63-omnigent's deploy-user phase (see omnigent/provider-provisioning.md).
+# The step manages exactly the listed providers (dropping one removes it on the
+# next run) and preserves all other config content. kind: key|gateway|local;
+# family blocks follow omnigent's native schema. Secrets are env references only.
+# Root-entry provisioning resolves values from the pinned config's adjacent .env
+# into the 0600 ~/.omnigent/env file loaded by the service unit; root does not
+# forward inherited secret environment values. At most one provider may claim
+# default per family. Local/network OpenAI-compatible endpoints
 # (Ollama, vLLM) use kind: local + wire_api: chat with a placeholder api_key.
 #
 #   providers:

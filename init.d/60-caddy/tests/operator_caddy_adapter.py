@@ -120,6 +120,12 @@ class ActualAdapterTests(unittest.TestCase):
         self.assertIn(global_text, boundary.inputs)
         registry.validate_recovery_config(state, combined)
         tls = combined["apps"]["tls"]["automation"]["policies"]
+        defaults = [policy for policy in tls if not policy.get("subjects")]
+        self.assertEqual(len(defaults), 1)
+        default_issuer = defaults[0]["issuers"][0]
+        self.assertEqual(default_issuer["challenges"]["http"], {"disabled": True})
+        self.assertEqual(default_issuer["challenges"]["tls-alpn"], {"disabled": True})
+        self.assertEqual(default_issuer["challenges"]["dns"]["provider"]["name"], "acmedns")
         self.assertTrue(any("*.example.invalid" in p.get("subjects", []) for p in tls))
         dns_issuers = [i for p in tls for i in p.get("issuers", [])
                        if i.get("challenges", {}).get("dns", {}).get("provider", {}).get("name") == "acmedns"]
@@ -127,6 +133,8 @@ class ActualAdapterTests(unittest.TestCase):
         for issuer in dns_issuers:
             self.assertEqual(issuer.get("email"), "operator@example.invalid")
             self.assertIn("ca", issuer)
+            self.assertEqual(issuer["challenges"]["http"], {"disabled": True})
+            self.assertEqual(issuer["challenges"]["tls-alpn"], {"disabled": True})
         self.assertIn("admin", combined)
         self.assertIn("logging", combined)
         logs = combined["logging"]["logs"]

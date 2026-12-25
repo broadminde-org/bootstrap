@@ -16,6 +16,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -736,6 +737,26 @@ class Controller:
             raise Refusal("missing desired registry; do not clear existing protection")
         return validate_state(unseal(value), self.config)
 
+    def adopt_operator_config(self) -> dict:
+        if self.config is None:
+            raise Refusal("operator identity adoption requires Caddy configuration")
+        with self.store.lock():
+            value = self.store.read("state.json")
+            if value is None or self.store.read("journal.json") is not None:
+                raise Refusal("operator adoption requires stable existing registry state")
+            current = unseal(value)
+            current = validate_state(current, current["config"])
+            if current["config"] == self.config:
+                return {"version": 1, "status": "unchanged", "authoritative": False}
+            if current["config"] is not None:
+                raise Refusal("operator identity changed; stop backends before controlled migration")
+            candidate = copy.deepcopy(current)
+            candidate["config"] = self.config
+            candidate["generation"] += 1
+            validate_state(candidate, self.config)
+            self.store.write("state.json", seal(candidate))
+            return {"version": 1, "status": "operator-adopted", "authoritative": False}
+
     def journal(self, current: dict) -> dict | None:
         value = self.store.read("journal.json")
         if value is None:
@@ -969,6 +990,17 @@ def handle_status_connection(connection, factory: Callable[[], Controller],
     connection.sendall(data)
 
 
+def dispatch_status_connection(connection, factory: Callable[[], Controller]) -> None:
+    def run() -> None:
+        with connection:
+            try:
+                handle_status_connection(connection, factory)
+            except OSError:
+                # A disconnected observer cannot alter desired/effective state.
+                pass
+    threading.Thread(target=run, daemon=True).start()
+
+
 def serve_status(factory: Callable[[], Controller]) -> None:
     """Only a fixed, root-owned systemd-activated listening descriptor is used."""
     verify_socket_path()
@@ -980,12 +1012,7 @@ def serve_status(factory: Callable[[], Controller]) -> None:
             raise Refusal("root systemd status socket activation required")
         while True:
             connection, _ = listener.accept()
-            with connection:
-                try:
-                    handle_status_connection(connection, factory)
-                except OSError:
-                    # A disconnected observer cannot alter desired/effective state.
-                    continue
+            dispatch_status_connection(connection, factory)
 
 
 def socket_inspect(app: str) -> dict:
@@ -1030,6 +1057,7 @@ def main() -> int:
             p.add_argument("--json", action="store_true", required=True)
     sub.add_parser("list")
     sub.add_parser("reconcile")
+    sub.add_parser("adopt-operator")
     sub.add_parser("serve-status")
     initialize = sub.add_parser("initialize")
     initialize.add_argument("initial_template")
@@ -1058,7 +1086,9 @@ def main() -> int:
             return 0 if output["status"] != "unavailable" else 1
         config = load_config()
         controller = Controller(Store(), Nft(), config, Store(CACHE, 0o755))
-        if args.command == "initialize":
+        if args.command == "adopt-operator":
+            output = controller.adopt_operator_config()
+        elif args.command == "initialize":
             template = decode(safe_read(args.initial_template))
             keys(template, {"version", "apps"})
             if (type(template["version"]) is not int or template["version"] != 1 or

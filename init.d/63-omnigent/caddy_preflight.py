@@ -13,6 +13,7 @@ import sys
 import time
 
 LIMIT = 256 * 1024
+REPORT_LIMIT = 4 * 1024 * 1024
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
@@ -44,7 +45,7 @@ def decode(data):
     return value
 
 
-def snapshot(path):
+def snapshot(path, limit=LIMIT):
     path = Path(os.path.abspath(path))
     directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -59,11 +60,11 @@ def snapshot(path):
         os.close(directory)
     with os.fdopen(fd, "rb") as source:
         before = os.fstat(source.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size > LIMIT:
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
             fail("discovery must be a bounded regular file")
-        data = source.read(LIMIT + 1)
+        data = source.read(limit + 1)
         after = os.fstat(source.fileno())
-        if len(data) > LIMIT or (before.st_size, before.st_mtime_ns,
+        if len(data) > limit or (before.st_size, before.st_mtime_ns,
                                 before.st_ctime_ns) != (
                 after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             fail("discovery changed during capture")
@@ -197,6 +198,52 @@ def validate_routes(value, app, hostname, bind, port):
         fail("effective Omnigent route hostname, source gate or upstream is drifted")
 
 
+def expected_firewall_policy(app, port, topo):
+    if (not isinstance(app, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", app)
+            or type(port) is not int or not 1 <= port <= 65535):
+        fail("invalid Omnigent firewall identity")
+    return {"version": 1, "app": app, "owner": "bootstrap",
+            "purpose": "caddy_host_backend", "protocol": "tcp", "port": port,
+            "ingress_interface": topo["caddy_interface"],
+            "allowed_sources": [topo["caddy_address"] + "/32"]}
+
+
+def validate_registration(firewall, routes, route_app, firewall_app, hostname,
+                          bind, port, topo):
+    """Require converged registries and matching-or-absent owned identities.
+
+    An existing deny/tombstone is never converted back into a live registration.
+    A matching half-registration may be completed by the ordered root retry.
+    """
+    if (firewall.get("status") != "converged" or firewall.get("authoritative") is not True
+            or firewall.get("pending_journal") is not False
+            or not isinstance(firewall.get("desired"), dict)
+            or not isinstance(firewall["desired"].get("apps"), dict)):
+        fail("firewall registry is not converged and authoritative")
+    expected = expected_firewall_policy(firewall_app, port, topo)
+    entry = firewall["desired"]["apps"].get(firewall_app)
+    if entry is not None:
+        if (not isinstance(entry, dict) or entry.get("tombstone") is not False
+                or entry.get("policy") != expected):
+            fail("existing firewall identity, policy or tombstone is drifted")
+    if (routes.get("status") != "effective" or routes.get("pending_recovery") is not False
+            or routes.get("pending_provision") is not False
+            or not isinstance(routes.get("routes"), list)):
+        fail("private route registry is not effective and settled")
+    matches = [row for row in routes["routes"]
+               if isinstance(row, dict) and row.get("app") == route_app]
+    if len(matches) > 1:
+        fail("duplicate private route identity")
+    if matches:
+        route = matches[0]
+        if (route.get("intent") != "private" or type(route.get("version")) is not int
+                or route.get("version") != 1 or route.get("hostname") != hostname
+                or route.get("allowed_sources") != ["100.64.0.0/10"]
+                or route.get("upstream") != {"transport": "host_tcp", "host": bind,
+                                             "port": port}):
+            fail("existing route identity, deny state or policy is drifted")
+
+
 def command(executable, *args):
     try:
         result = subprocess.run([executable, *args], stdin=subprocess.DEVNULL,
@@ -229,7 +276,7 @@ def main():
     discover.add_argument("path", type=Path)
     hostname_parser = sub.add_parser("hostname")
     hostname_parser.add_argument("--hostname", required=True)
-    for name in ("topology", "firewall", "routes"):
+    for name in ("topology", "firewall", "routes", "firewall-policy"):
         command = sub.add_parser(name)
         command.add_argument("--app")
         command.add_argument("--hostname")
@@ -238,6 +285,15 @@ def main():
         command.add_argument("--requested-at", type=int)
         command.add_argument("--now", type=int)
         command.add_argument("--topology", required=True)
+    registration_parser = sub.add_parser("registration")
+    registration_parser.add_argument("--hostname", required=True)
+    registration_parser.add_argument("--bind", required=True)
+    registration_parser.add_argument("--port", required=True, type=int)
+    registration_parser.add_argument("--route-app", required=True)
+    registration_parser.add_argument("--firewall-app", required=True)
+    registration_parser.add_argument("--topology", required=True)
+    registration_parser.add_argument("--firewall-report-file", required=True, type=Path)
+    registration_parser.add_argument("--route-report-file", required=True, type=Path)
     gate_parser = sub.add_parser("gate")
     gate_parser.add_argument("--hostname", required=True)
     gate_parser.add_argument("--bind", required=True)
@@ -271,6 +327,16 @@ def main():
         topo = topology(decode(args.topology.encode()))
         if args.command == "topology":
             print(json.dumps(topo, sort_keys=True))
+            return
+        if args.command == "firewall-policy":
+            print(json.dumps(expected_firewall_policy(args.app, args.port, topo),
+                             indent=2, sort_keys=True))
+            return
+        if args.command == "registration":
+            validate_registration(decode(snapshot(args.firewall_report_file, REPORT_LIMIT)),
+                                  decode(snapshot(args.route_report_file, REPORT_LIMIT)), args.route_app,
+                                  args.firewall_app, args.hostname, args.bind,
+                                  args.port, topo)
             return
         data = sys.stdin.buffer.read(LIMIT + 1)
         if len(data) > LIMIT:

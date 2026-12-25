@@ -64,8 +64,14 @@ mappings; do not rely on per-site query-token redaction or log skipping.
 
 ## TLS
 
-Use Caddy's default automatic HTTPS for public names. Do not add a `tls` block
-unless the name needs DNS-01, such as a wildcard or a non-public name:
+Use Caddy's central automatic HTTPS without a `tls` block. Every automatically
+managed public or private name uses DNS-01 through acme-dns; HTTP-01 and
+TLS-ALPN-01 are disabled, so each name needs a public `_acme-challenge` CNAME to
+the existing account target. Overlay DNS supplies client resolution only and does
+not replace that public delegation. Missing credentials or delegation blocks
+issuance rather than selecting another challenge.
+
+A redundant explicit acme-dns policy is accepted but unnecessary:
 
 ```caddyfile
 tls {
@@ -73,10 +79,11 @@ tls {
 }
 ```
 
-The reconcile merge preserves per-site TLS policies and injects the global ACME
-identity (email and CA) into per-site issuers. Names without an explicit DNS-01
-policy use the global default, which is HTTP-01/TLS-ALPN. One DNS-01 provider
-(`acmedns`) is supported per host.
+The reconcile merge preserves intentional per-site TLS policies and injects the
+global ACME identity (email and CA) into per-site issuers. An explicit ACME policy
+without acme-dns, or with HTTP/TLS-ALPN enabled, is rejected as a conflict rather
+than silently rewritten. Non-ACME policies such as `internal` remain supported.
+One DNS-01 provider (`acmedns`) is supported per host.
 
 ## Backend Reachability
 

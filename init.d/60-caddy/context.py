@@ -99,7 +99,7 @@ def discovery(home: Path, running: bool, hostname: str, base_domain: str = "",
         "snippet_contract": {
             "public": "site blocks only; adapted hostname ownership must remain compatible",
             "private": "strict generated policy, not arbitrary snippets; no ordinary downgrade",
-            "tls_default": "automatic HTTPS; certificate issuance is not authorization",
+            "tls_default": "automatic HTTPS via acme-dns DNS-01 only; HTTP-01/TLS-ALPN-01 fallback disabled; certificate issuance is not authorization",
         },
         "static_assets": {
             "host_path": "/opt/infra/www",

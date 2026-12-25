@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="$(basename "$0")"
+printf '%s %s\n' "$cmd" "$*" >> "$TEST_LOG"
+case "$cmd" in
+  caddy-route)
+    [[ "$*" == 'topology --json' && "${TOPOLOGY_FAIL:-0}" == 0 ]] || exit 1
+    printf '%s\n' "$TOPOLOGY_JSON"
+    ;;
+  firewall-rule) exit 1 ;;
+  systemctl)
+    [[ "${SYSTEMCTL_FAIL:-0}" == 0 ]] || exit 1
+    if [[ "$1" == is-active ]]; then
+      unit="$3"
+      if [[ "$unit" == bootstrap-firewall-status.service && "${STATUS_SERVICE_ACTIVE:-0}" == 1 ]]; then
+        exit 0
+      fi
+      [[ "${INACTIVE_UNIT:-}" != "$unit" ]]
+    fi
+    ;;
+  install)
+    args=()
+    skip=0
+    for arg in "$@"; do
+      if [[ "$skip" == 1 ]]; then skip=0; continue; fi
+      case "$arg" in
+        -o|-g) skip=1 ;;
+        *) args+=("$arg") ;;
+      esac
+    done
+    /usr/bin/install "${args[@]}"
+    ;;
+  chown) ;;
+  *) exit 1 ;;
+esac

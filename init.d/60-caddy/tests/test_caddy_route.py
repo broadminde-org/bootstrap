@@ -11,6 +11,7 @@ import copy
 import fcntl
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -38,6 +39,18 @@ def config(host="app.example.invalid", handles=None):
         "listen": [":443"], "routes": [{"match": [{"host": [host]}],
         "handle": handles or [{"handler": "static_response", "status_code": 200}],
         "terminal": True}]}}}}}
+
+
+def dns_global():
+    return {"admin": {"listen": "unix//run/caddy-admin.sock"},
+            "apps": {"tls": {"automation": {"policies": [{"issuers": [{
+                "module": "acme", "email": "operator@example.invalid",
+                "ca": "https://acme-v02.api.letsencrypt.org/directory",
+                "challenges": {
+                    "dns": {"provider": {"name": "acmedns"}},
+                    "http": {"disabled": True},
+                    "tls-alpn": {"disabled": True},
+                }}]}]}}}}
 
 
 def recorded_config(state):
@@ -189,19 +202,18 @@ class SchemaTests(unittest.TestCase):
             engine.claims(adapted, managed=True, placeholders_only=True)
 
     def test_merge_preserves_global_tls_and_strict_sni(self):
-        global_config = {"admin": {"listen": "unix//run/caddy-admin.sock"},
-                         "apps": {"tls": {"automation": {"policies": [
-                             {"issuers": [{"module": "acme", "email": "operator@example.invalid"}]}]}}}}
+        global_config = dns_global()
         merged = engine.merge(global_config, config())
         self.assertEqual(merged["apps"]["tls"], global_config["apps"]["tls"])
         self.assertTrue(merged["apps"]["http"]["servers"]["srv0"]["strict_sni_host"])
         self.assertEqual(merged["admin"], global_config["admin"])
 
     def test_merge_enables_request_logs_and_removes_site_overrides(self):
-        global_config = {"logging": {"logs": {
+        global_config = dns_global()
+        global_config["logging"] = {"logs": {
             "access": {"writer": {"output": "file", "filename": "/data/logs/access.log"},
                        "encoder": {"format": "json"}, "include": ["http.log.access"]},
-            "default": {"writer": {"output": "stderr"}, "exclude": ["http.log.access"]}}}}
+            "default": {"writer": {"output": "stderr"}, "exclude": ["http.log.access"]}}}
         for intent in ("public", "private", "deny"):
             with self.subTest(intent=intent):
                 state = {"entries": {"app": {"intent": intent,
@@ -226,9 +238,66 @@ class SchemaTests(unittest.TestCase):
                         engine.assert_gate({"apps": {"http": {"servers": {name: server}}}},
                                            state["entries"]["app"])
 
+    def test_merge_preserves_explicit_non_acme_and_dns_policies(self):
+        explicit = {"apps": {"tls": {"automation": {"policies": [
+            {"subjects": ["internal.example.invalid"],
+             "issuers": [{"module": "internal"}]},
+            {"subjects": ["dns.example.invalid"], "issuers": [{
+                "module": "acme", "challenges": {"dns": {"provider": {
+                    "name": "acmedns", "config_file": "/etc/caddy/acmedns.json"}}}}]},
+        ]}}}}
+        merged = engine.merge(dns_global(), explicit)
+        policies = merged["apps"]["tls"]["automation"]["policies"]
+        self.assertEqual(policies[0], explicit["apps"]["tls"]["automation"]["policies"][0])
+        self.assertEqual(policies[1]["subjects"], ["dns.example.invalid"])
+        issuer = policies[1]["issuers"][0]
+        self.assertEqual(issuer["email"], "operator@example.invalid")
+        self.assertEqual(issuer["ca"], "https://acme-v02.api.letsencrypt.org/directory")
+        self.assertEqual(issuer["challenges"]["dns"]["provider"]["name"], "acmedns")
+        self.assertEqual(issuer["challenges"]["http"], {"disabled": True})
+        self.assertEqual(issuer["challenges"]["tls-alpn"], {"disabled": True})
+        self.assertNotIn("subjects", policies[-1])
+
+    def test_merge_rejects_missing_default_and_non_dns_acme(self):
+        with self.assertRaisesRegex(ValueError, "subject-less acme-dns DNS-01 default"):
+            engine.merge({}, {})
+        for challenge in (None, {}, {"disabled": False}):
+            with self.subTest(challenge=challenge):
+                conflicting = dns_global()
+                issuer = conflicting["apps"]["tls"]["automation"]["policies"][0]["issuers"][0]
+                issuer["challenges"].pop("dns")
+                if challenge is not None:
+                    issuer["challenges"]["http"] = challenge
+                with self.assertRaisesRegex(ValueError, "ACME requires acme-dns DNS-01"):
+                    engine.merge(conflicting, {})
+        for name in ("http", "tls-alpn"):
+            with self.subTest(challenge=name):
+                conflicting = dns_global()
+                issuer = conflicting["apps"]["tls"]["automation"]["policies"][0]["issuers"][0]
+                issuer["challenges"][name] = {}
+                with self.assertRaisesRegex(ValueError, "conflicts with DNS-01-only"):
+                    engine.merge(conflicting, {})
+        for module in ("acme", "zerossl"):
+            with self.subTest(module=module):
+                site = {"apps": {"tls": {"automation": {"policies": [{
+                    "subjects": ["legacy.example.invalid"], "issuers": [{"module": module}]
+                }]}}}}
+                with self.assertRaisesRegex(ValueError, "site TLS policy.*acme-dns DNS-01"):
+                    engine.merge(dns_global(), site)
+
+    def test_global_template_explicitly_disables_non_dns_challenges(self):
+        text = (SOURCE.parent.parent / "Caddyfile.tmpl").read_text()
+        issuer = text[text.index("\tcert_issuer acme {"):text.index("\t# Runtime diagnostics")]
+        self.assertIn("cert_issuer acme", issuer)
+        self.assertIn("dns acmedns /etc/caddy/acmedns.json", issuer)
+        self.assertIn("disable_http_challenge", issuer)
+        self.assertIn("disable_tlsalpn_challenge", issuer)
+        self.assertIn("\tacme_ca https://acme-v02.api.letsencrypt.org/directory", text)
+        self.assertIn("\temail ${ACME_EMAIL}", text)
+
     def test_empty_merge_does_not_create_http_server(self):
-        global_config = {"admin": {"listen": "unix//run/caddy-admin.sock"},
-                         "logging": {"logs": {"access": {"include": ["http.log.access"]}}}}
+        global_config = dns_global()
+        global_config["logging"] = {"logs": {"access": {"include": ["http.log.access"]}}}
         self.assertEqual(engine.merge(global_config, {}), global_config)
 
     def test_request_logging_variable_overrides_rejected_nested(self):
@@ -466,6 +535,20 @@ class TopologyTests(unittest.TestCase):
                     self.assertRaises(ValueError):
                 self.topology(responses)
 
+    def test_command_failure_reports_bounded_adapter_diagnostic(self):
+        error = subprocess.CalledProcessError(
+            1, "docker", stderr=(json.dumps({"level": "warn", "msg": "ignore warning"}) + "\n" +
+                                  json.dumps({"level": "error", "msg": "-:10: unrecognized global option: tls"}) + "\n").encode())
+        with patch("subprocess.run", side_effect=error):
+            with self.assertRaisesRegex(ValueError, "unrecognized global option: tls"):
+                engine.DockerBoundary().command(["adapt"])
+        api_error = subprocess.CalledProcessError(
+            22, "curl", output=b'{"error":"loading config: unknown field \\"tls_alpn\\""}',
+            stderr=b"curl: (22) The requested URL returned error: 400")
+        with patch("subprocess.run", side_effect=api_error):
+            with self.assertRaisesRegex(ValueError, 'unknown field.*tls_alpn'):
+                engine.DockerBoundary().command(["load"])
+
     def test_missing_duplicate_ipv6_only_mismatched_or_unrelated_hosts_rejected(self):
         variants = [
             b"127.0.0.1 localhost\n",
@@ -490,7 +573,7 @@ class TransactionTests(unittest.TestCase):
         scratch = Path.home() / ".tmpdir"
         scratch.mkdir(mode=0o700, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="caddy-engine-", dir=scratch))
-        (self.root / "Caddyfile").write_text("{}\n")
+        (self.root / "Caddyfile").write_text("dns-global\n")
         (self.root / "routes.d").mkdir()
         self.boundary = Boundary()
         self.registry = engine.Registry(self.root, self.boundary)
@@ -499,7 +582,19 @@ class TransactionTests(unittest.TestCase):
         self.candidate["entries"]["app"] = {"intent": "private", "policy": engine.policy(private_policy())}
         # Compilation itself is tested separately; transactional fixture contains
         # desired state verbatim so loss of any metadata is observable.
-        self.registry.compile = lambda state: (recorded_config(state), {})
+        self.registry.compile = lambda state, require_dns_default=True: (recorded_config(state), {})
+
+    def test_converged_unchanged_transaction_skips_reload(self):
+        self.boundary.live = recorded_config(self.prior)
+        self.registry.transact(self.prior, copy.deepcopy(self.prior))
+        self.assertEqual(self.boundary.loads, [])
+        self.assertFalse((self.root / ".route-journal.json").exists())
+
+    def test_unchanged_but_drifted_transaction_still_reconciles(self):
+        self.boundary.live = {}
+        self.registry.transact(self.prior, copy.deepcopy(self.prior))
+        self.assertEqual(self.boundary.loads, [recorded_config(self.prior)])
+        self.assertEqual(self.boundary.live, recorded_config(self.prior))
 
     def test_failed_first_private_retains_deny_intent(self):
         self.boundary.failures = 1
@@ -736,12 +831,49 @@ class TransactionTests(unittest.TestCase):
 
     def test_duplicate_host_rejected_before_load(self):
         registry = engine.Registry(self.root, self.boundary)
-        self.boundary.adapt = lambda text: config() if text is not None else {}
+        self.boundary.adapt = lambda text: dns_global() if text == "dns-global\n" else config()
         state = copy.deepcopy(self.prior)
         for app in ("one", "two"):
             state["entries"][app] = {"intent": "public", "snippet": "app.example.invalid { respond 200 }"}
         with self.assertRaises(ValueError):
             registry.compile(state)
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_register_and_reconcile_entry_points_retain_dns01_default(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        self.boundary.adapt = lambda text: dns_global() if text == "dns-global\n" else config()
+        source = self.root / "input.caddy"
+        source.write_text("app.example.invalid { respond 200 }\n")
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["register", "app", str(source)]), 0)
+        issuer = self.boundary.live["apps"]["tls"]["automation"]["policies"][0]["issuers"][0]
+        self.assertEqual(issuer["challenges"], {
+            "dns": {"provider": {"name": "acmedns"}},
+            "http": {"disabled": True}, "tls-alpn": {"disabled": True}})
+        self.assertEqual(issuer["email"], "operator@example.invalid")
+        self.assertIn("ca", issuer)
+        self.boundary.live = {}
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["reconcile"]), 0)
+        self.assertEqual(self.boundary.live["apps"]["tls"],
+                         dns_global()["apps"]["tls"])
+
+    def test_registration_entry_point_refuses_missing_default_and_explicit_fallback(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        source = self.root / "input.caddy"
+        source.write_text("app.example.invalid { respond 200 }\n")
+        self.boundary.adapt = lambda text: {} if text == "dns-global\n" else config()
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["register", "app", str(source)]), 1)
+        self.assertEqual(self.boundary.loads, [])
+        (self.root / "Caddyfile").write_text("legacy-global\n")
+        site = config()
+        site["apps"]["tls"] = {"automation": {"policies": [{
+            "subjects": ["app.example.invalid"], "issuers": [{"module": "acme"}]
+        }]}}
+        self.boundary.adapt = lambda text: dns_global() if text == "legacy-global\n" else site
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["register", "app", str(source)]), 1)
         self.assertEqual(self.boundary.loads, [])
 
     def test_temporary_public_registration_compiles_logs_then_returns_to_empty(self):
@@ -753,13 +885,13 @@ class TransactionTests(unittest.TestCase):
         source.write_text(snippet)
         candidate["entries"]["app"] = {"intent": "public",
             "snippet": engine.snapshot(source).decode()}
-        self.boundary.adapt = lambda text: {} if text == "{}\n" else config()
+        self.boundary.adapt = lambda text: dns_global() if text == "dns-global\n" else config()
         registry.transact(self.prior, candidate)
         self.assertEqual(registry.state()["entries"], candidate["entries"])
         self.assertEqual(self.boundary.live["apps"]["http"]["servers"]["srv0"]["logs"],
                          {"default_logger_name": "access"})
         registry.transact(candidate, self.prior)
-        self.assertEqual(self.boundary.live, {})
+        self.assertEqual(self.boundary.live, dns_global())
         self.assertEqual(registry.state()["entries"], {})
         self.assertEqual(registry.state()["legacy"], {})
 
@@ -775,7 +907,7 @@ class TransactionTests(unittest.TestCase):
                 state["entries"] = {app: {"intent": "public", "snippet": "fixture {}"}}
                 adapted = config()
                 adapted["apps"]["http"]["servers"]["srv0"]["routes"][0]["match"][0]["host"] = names
-                self.boundary.adapt = lambda text: {} if text == "{}\n" else adapted
+                self.boundary.adapt = lambda text: dns_global() if text == "dns-global\n" else adapted
                 if allowed:
                     registry.compile(state)
                 else:
@@ -794,8 +926,8 @@ class TransactionTests(unittest.TestCase):
         registry = engine.Registry(self.root, self.boundary)
         combined_conflict = False
         def adapt(text):
-            if text == "{}\n":
-                return {}
+            if text == "dns-global\n":
+                return dns_global()
             has_private = "app.example.invalid" in text
             has_public = "public.example.invalid" in text
             public = config("public.example.invalid", [{"handler": "reverse_proxy",
@@ -902,6 +1034,59 @@ class ProvisionTests(unittest.TestCase):
         self.boundary.live = self.registry.compile(self.registry.state())[0]
         self.registry.begin_provision()
 
+    def test_legacy_dns01_config_provisions_and_recovers_without_normalization_drift(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        legacy = dns_global()
+        challenges = legacy["apps"]["tls"]["automation"]["policies"][0]["issuers"][0]["challenges"]
+        challenges.pop("http")
+        challenges.pop("tls-alpn")
+        self.boundary.adapt = lambda text: copy.deepcopy(legacy)
+        self.boundary.live = copy.deepcopy(legacy)
+        with self.inherited():
+            self.registry.begin_provision()
+            self.assertEqual(self.registry.provision_journal()["config"], legacy)
+            self.registry.recover_provision()
+        self.assertEqual(self.boundary.live, legacy)
+        self.assertFalse(self.registry.provision_journal())
+
+    def test_legacy_prior_provisions_and_rolls_back_before_dns01_candidate(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        (self.root / "Caddyfile").write_text("legacy-global\n")
+        self.boundary.adapt = lambda text: {}
+        self.boundary.live = {}
+        with self.inherited():
+            self.registry.begin_provision()
+            self.assertEqual(self.registry.provision_journal()["config"], {})
+            with self.assertRaisesRegex(ValueError, "DNS-01 default"):
+                self.registry.finish_provision()
+        self.assertEqual(self.boundary.live, {})
+        self.assertFalse(self.registry.provision_journal())
+        self.assertEqual(self.registry.state(), self.prior)
+
+    def test_legacy_prior_finishes_after_dns01_template_render(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        (self.root / "Caddyfile").write_text("legacy-global\n")
+        self.boundary.adapt = lambda text: {}
+        self.boundary.live = {}
+        with self.inherited():
+            self.registry.begin_provision()
+            self.assertEqual(self.registry.provision_journal()["config"], {})
+            self.boundary.adapt = lambda text: dns_global()
+            self.registry.finish_provision()
+        self.assertEqual(self.boundary.live, dns_global())
+        self.assertFalse(self.registry.provision_journal())
+        self.assertEqual(self.registry.state(), self.prior)
+
+    def test_provisioning_still_rejects_live_drift(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        self.boundary.adapt = lambda text: dns_global()
+        self.boundary.live = {}
+        with self.inherited():
+            with self.assertRaisesRegex(ValueError, "requires converged prior config"):
+                self.registry.begin_provision()
+        self.assertEqual(self.boundary.loads, [])
+        self.assertFalse(self.registry.provision_journal())
+
     def test_begin_requires_inherited_lock(self):
         with patch.dict(os.environ):
             os.environ.pop("CADDY_ROUTE_LOCK_FD", None)
@@ -921,7 +1106,7 @@ class ProvisionTests(unittest.TestCase):
             new = self.root / "routes.d/new-wildcard.caddy"
             new.write_text("*.new.example.invalid { respond 200 }\n")
             self.registry.recover_provision()
-        self.assertEqual((self.root / "Caddyfile").read_text(), "{}\n")
+        self.assertEqual((self.root / "Caddyfile").read_text(), "dns-global\n")
         self.assertEqual((self.root / "Caddyfile").stat().st_mode & 0o777, 0o640)
         self.assertEqual(wildcard.stat().st_mode & 0o777, 0o640)
         self.assertFalse(new.exists())
@@ -1016,7 +1201,7 @@ class ProvisionTests(unittest.TestCase):
             (self.root / "Caddyfile").unlink()
         with self.registry.locked():
             self.registry.recover_provision()
-        self.assertEqual((self.root / "Caddyfile").read_text(), "{}\n")
+        self.assertEqual((self.root / "Caddyfile").read_text(), "dns-global\n")
 
     def test_corrupt_provision_journal_never_loads_or_changes_files(self):
         with self.inherited():

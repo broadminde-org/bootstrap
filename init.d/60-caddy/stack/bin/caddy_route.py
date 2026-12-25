@@ -304,8 +304,79 @@ def claims(config: dict, managed: bool = False, placeholders_only: bool = False)
     return hosts
 
 
-def merge(global_config: dict, app_config: dict) -> dict:
+def enforce_dns01_policies(policies: list, description: str) -> None:
+    """Require acme-dns and explicitly disable every non-DNS ACME solver."""
+    for automation in policies:
+        if not isinstance(automation, dict) or not isinstance(automation.get("issuers", []), list):
+            fail(f"{description}: malformed TLS automation policy")
+        for issuer in automation.get("issuers", []):
+            if not isinstance(issuer, dict):
+                fail(f"{description}: malformed TLS issuer")
+            if issuer.get("module") not in {"acme", "zerossl"}:
+                continue
+            challenges = issuer.get("challenges")
+            if not isinstance(challenges, dict):
+                fail(f"{description}: ACME requires acme-dns DNS-01; missing DNS provider is not permitted")
+            # Caddy's Caddyfile adapter emits the canonical JSON tls-alpn key;
+            # accept the legacy underscore spelling without retaining both.
+            if "tls_alpn" in challenges:
+                if "tls-alpn" in challenges:
+                    fail(f"{description}: duplicate TLS-ALPN challenge configuration")
+                challenges["tls-alpn"] = challenges.pop("tls_alpn")
+            dns = challenges.get("dns")
+            provider = dns.get("provider") if isinstance(dns, dict) else None
+            if not isinstance(provider, dict) or provider.get("name") != "acmedns":
+                fail(f"{description}: ACME requires acme-dns DNS-01; missing DNS provider is not permitted")
+            for challenge_name in ("http", "tls-alpn"):
+                challenge = challenges.get(challenge_name)
+                if challenge is not None and (
+                        not isinstance(challenge, dict) or challenge.get("disabled") is not True):
+                    fail(f"{description}: explicit {challenge_name} challenge conflicts with DNS-01-only policy; remove it")
+                if not isinstance(challenge, dict):
+                    challenges[challenge_name] = {}
+                challenges[challenge_name]["disabled"] = True
+
+
+def normalize_dns01_policies(policies: list) -> None:
+    """Normalize existing DNS-01 policies without rejecting legacy issuers."""
+    for automation in policies:
+        if not isinstance(automation, dict) or not isinstance(automation.get("issuers", []), list):
+            continue
+        for issuer in automation.get("issuers", []):
+            if not isinstance(issuer, dict) or issuer.get("module") not in {"acme", "zerossl"}:
+                continue
+            challenges = issuer.get("challenges")
+            if not isinstance(challenges, dict):
+                continue
+            if "tls_alpn" in challenges and "tls-alpn" not in challenges:
+                challenges["tls-alpn"] = challenges.pop("tls_alpn")
+            dns = challenges.get("dns")
+            provider = dns.get("provider") if isinstance(dns, dict) else None
+            if not isinstance(provider, dict) or provider.get("name") != "acmedns":
+                continue
+
+
+def validate_dns01_default(global_config: dict) -> None:
+    """Require one unambiguous subject-less central DNS-01 ACME default."""
+    policies = global_config.get("apps", {}).get("tls", {}).get("automation", {}).get("policies")
+    if not isinstance(policies, list):
+        fail("central Caddyfile requires a subject-less acme-dns DNS-01 default; apply root-tier 60-caddy")
+    defaults = [policy for policy in policies
+                if isinstance(policy, dict) and not policy.get("subjects")]
+    if len(defaults) != 1:
+        fail("central Caddyfile requires exactly one subject-less acme-dns DNS-01 default")
+    enforce_dns01_policies(policies, "central TLS policy")
+    if not any(issuer.get("module") == "acme" for issuer in defaults[0].get("issuers", [])):
+        fail("central default TLS policy requires an ACME issuer using acme-dns DNS-01")
+
+
+def merge(global_config: dict, app_config: dict, require_dns_default: bool = True) -> dict:
     result = copy.deepcopy(global_config)
+    if require_dns_default:
+        validate_dns01_default(result)
+    else:
+        normalize_dns01_policies(result.get("apps", {}).get("tls", {}).get(
+            "automation", {}).get("policies", []))
     if result.get("apps", {}).get("http", {}).get("servers"):
         fail("central Caddyfile must contain global options only")
     for key, value in app_config.items():
@@ -322,14 +393,18 @@ def merge(global_config: dict, app_config: dict) -> dict:
                 base = result.setdefault("apps", {}).setdefault("tls", {})
                 gp = base.setdefault("automation", {}).get("policies", [])
                 ap = copy.deepcopy(settings.get("automation", {}).get("policies", []))
+                if require_dns_default:
+                    enforce_dns01_policies(ap, "site TLS policy")
+                else:
+                    normalize_dns01_policies(ap)
                 identity = {}
                 for p in gp:
                     for issuer in p.get("issuers", []):
-                        if issuer.get("module") == "acme":
+                        if issuer.get("module") in {"acme", "zerossl"}:
                             identity.update({k: issuer[k] for k in ("email", "ca") if k in issuer})
                 for p in ap:
                     for issuer in p.get("issuers", []):
-                        if issuer.get("module") == "acme":
+                        if issuer.get("module") in {"acme", "zerossl"}:
                             issuer.update(identity)
                 base["automation"]["policies"] = ap + gp
     for server in result.get("apps", {}).get("http", {}).get("servers", {}).values():
@@ -400,7 +475,28 @@ class DockerBoundary:
                                     input=data, capture_output=True, timeout=60,
                                     check=True)
         except (OSError, subprocess.SubprocessError) as error:
-            raise RouteError("Caddy command failed; effective state unverified") from error
+            diagnostic = "Caddy command failed; effective state unverified"
+            stdout = getattr(error, "output", b"") or b""
+            stderr = getattr(error, "stderr", b"") or b""
+            details = []
+            for output in (stdout, stderr):
+                if not isinstance(output, bytes):
+                    continue
+                for raw_line in output[-16384:].decode("utf-8", "replace").splitlines():
+                    try:
+                        line = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        line = raw_line
+                    if isinstance(line, dict):
+                        text = str(line.get("error", line.get("msg", "")))
+                        if (line.get("level") in {"error", "fatal", "panic"}
+                                or "error" in line or "error" in text.lower()):
+                            details.append(text[:1000])
+                    elif output is stdout:
+                        details.append(str(line)[:1000])
+            if details:
+                diagnostic += ": " + " | ".join(details[-5:])
+            raise RouteError(diagnostic) from error
         if len(result.stdout) > LIMIT:
             fail("Caddy response too large")
         return result.stdout
@@ -538,7 +634,7 @@ class DockerBoundary:
                                     "/run/caddy-admin.sock", "http://localhost/config/"]))
 
     def load(self, config: dict) -> None:
-        self.command(["curl", "-fsS", "--unix-socket", "/run/caddy-admin.sock",
+        self.command(["curl", "-fsS", "-o", "-", "--unix-socket", "/run/caddy-admin.sock",
                       "-X", "POST", "-H", "Content-Type: application/json",
                       "--data-binary", "@-", "http://localhost/load"], encoded(config))
         if self.effective() != config:
@@ -756,7 +852,10 @@ class Registry:
         self.recover_provision()
         self.recover()
         prior = self.state()
-        config, _ = self.compile(prior)
+        # Admission compares the prior legacy/normalized effective config. The
+        # final candidate is strictly DNS-01-validated after root 60 renders the
+        # new template; requiring it here would deadlock every legacy upgrade.
+        config, _ = self.compile(prior, require_dns_default=False)
         if self.boundary.effective() != config:
             fail("provision begin requires converged prior config; reconcile before begin")
         files = {"Caddyfile": self.file_record(self.root / "Caddyfile")}
@@ -785,7 +884,7 @@ class Registry:
                 path.unlink()
                 self.sync_directory(path.parent)
         restored = self.state(seed=journal["state"])
-        config, _ = self.compile(restored)
+        config, _ = self.compile(restored, require_dns_default=False)
         if config != journal["config"]:
             fail("restored provision config differs; journal retained, operator recovery required")
         self.boundary.load(journal["config"])
@@ -810,7 +909,7 @@ class Registry:
             self.recover_provision()
             raise
 
-    def compile(self, state: dict) -> tuple:
+    def compile(self, state: dict, require_dns_default: bool = True) -> tuple:
         self.validate_state(state)
         reserved = host_tcp_ports(state)
         texts, ownership = [], {}
@@ -848,7 +947,7 @@ class Registry:
         # Stream the source-owned global snapshot too: atomic Caddyfile rename
         # must not leave adaptation reading an obsolete file bind-mount inode.
         global_config = self.boundary.adapt(snapshot(self.root / "Caddyfile").decode())
-        return merge(global_config, apps), ownership
+        return merge(global_config, apps, require_dns_default), ownership
 
     def validate_recovery_config(self, state: dict, config: dict) -> None:
         """Check recorded private ownership/gates without adapting mutable files."""
@@ -914,6 +1013,8 @@ class Registry:
                          or replacement["policy"]["hostname"] != entry["policy"]["hostname"])):
                 fail("private upstream identity immutable; retain endpoint reservation and use operator backend-retirement procedure")
         config, _ = self.compile(candidate)
+        if prior == candidate and self.boundary.effective() == config:
+            return
         recovery = copy.deepcopy(prior)
         # First private intent must never recover an earlier public upstream.
         for app, entry in candidate["entries"].items():

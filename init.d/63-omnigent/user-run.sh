@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# This script is invoked only through root 63-omnigent's scrubbed runuser
+# boundary. It deliberately sources the non-root user-tier common library.
 # shellcheck disable=SC1091
-. "$(dirname "$0")/../lib/common.sh"
+. "$(dirname "$0")/../../user/init.d/lib/common.sh"
 
+mode="${1:-install}"
+[[ "$mode" == preflight || "$mode" == install ]] || {
+  echo 'ERROR: user-run.sh accepts only preflight or install.' >&2; exit 1;
+}
 step_dir="$(cd "$(dirname "$0")" && pwd)"
 preflight="$step_dir/caddy_preflight.py"
 central_json="${OMNIGENT_CENTRAL_JSON:-/opt/infra/caddy/central.json}"
 caddy_route="${OMNIGENT_CADDY_ROUTE:-/usr/local/bin/caddy-route}"
 firewall_rule="${OMNIGENT_FIREWALL_RULE:-/usr/local/sbin/firewall-rule}"
 active=false
-
 die() {
   echo "ERROR: $*" >&2
   if [[ "$active" == true ]]; then
@@ -26,8 +31,6 @@ caddy_mode="$(get_omnigent_caddy_conf mode auto)"
 hostname="$(get_omnigent_caddy_conf hostname "")"
 route_app="$(get_omnigent_caddy_conf route_app omnigent)"
 firewall_app="$(get_omnigent_caddy_conf firewall_app omnigent)"
-prepare="${OMNIGENT_CADDY_PREPARE:-0}"
-[[ "$prepare" == 0 || "$prepare" == 1 ]] || die 'OMNIGENT_CADDY_PREPARE must be 0 or 1.'
 [[ "$caddy_mode" == auto || "$caddy_mode" == disabled || "$caddy_mode" == required ]] || die 'Invalid omnigent.caddy.mode; use auto, disabled or required.'
 if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then die 'Invalid omnigent.port.'; fi
 port=$((10#$port))
@@ -60,7 +63,6 @@ else
   fi
 fi
 if [[ "$integrated" != true ]]; then
-  [[ "$prepare" != 1 ]] || die 'Route preparation requires integrated Caddy mode.'
   [[ -z "$host" || "$host" == 127.0.0.1 ]] || die 'Standalone mode requires omitted/empty omnigent.host or 127.0.0.1; remove legacy wildcard/LAN binds and follow the migration guide.'
   host=127.0.0.1
 fi
@@ -69,15 +71,25 @@ fi
 unit_dir="$HOME/.config/systemd/user"
 unit="$unit_dir/omnigent.service"
 for path in "$HOME" "$unit_dir"; do safe_path "$path"; done
-[[ -d "$HOME/.tmpdir" ]] || die 'Missing user scratch directory ~/.tmpdir; run user step 37.'
+[[ -d "$HOME" && ! -L "$HOME" && -O "$HOME" ]] || die 'Unsafe deploy home.'
+if [[ -e "$HOME/.tmpdir" || -L "$HOME/.tmpdir" ]]; then
+  [[ -d "$HOME/.tmpdir" && ! -L "$HOME/.tmpdir" && -O "$HOME/.tmpdir" ]] || die 'Unsafe user scratch directory ~/.tmpdir.'
+else
+  (umask 077 && mkdir "$HOME/.tmpdir") || die 'Cannot create user scratch directory ~/.tmpdir.'
+fi
 path="$unit"
 while [[ "$path" != / ]]; do
   [[ ! -L "$path" ]] || die "Refusing symlink unit path: $path"
   path="$(dirname "$path")"
 done
-marker='# bootstrap-managed: user/init.d/45-omnigent'
+marker='# bootstrap-managed: init.d/63-omnigent'
+retired_marker='# bootstrap-managed: user/init.d/45-omnigent'
 if [[ -e "$unit" ]]; then
-  if [[ ! -f "$unit" ]] || ! grep -Fxq "$marker" "$unit"; then die 'Foreign omnigent.service; review manually.'; fi
+  if [[ ! -f "$unit" ]] || ! grep -Fxq "$marker" "$unit"; then
+    if [[ ! -f "$unit" ]] || ! grep -Fxq "$retired_marker" "$unit"; then
+      die 'Foreign omnigent.service; review manually.'
+    fi
+  fi
 fi
 fragment="$(systemctl --user show omnigent.service -p FragmentPath --value)"
 [[ -z "$fragment" || "$fragment" == "$unit" ]] || die 'Foreign/vendor omnigent.service; review manually.'
@@ -129,30 +141,13 @@ check_listeners() {
 }
 check_listeners "$listeners"
 
-policy_dir="$HOME/.local/state/omnigent/caddy"
-policy_file="$policy_dir/private-route.json"
-if [[ "$prepare" == 1 ]]; then
-  # Preparation writes only the non-secret operator route policy. Build every
-  # owned directory component without following links and rename atomically.
-  path="$HOME"
-  for component in .local .local/state .local/state/omnigent .local/state/omnigent/caddy; do
-    path="$path/${component##*/}"
-    if [[ -e "$path" || -L "$path" ]]; then
-      [[ -d "$path" && ! -L "$path" && -O "$path" ]] || die "Unsafe Omnigent runtime path: $path"
-    else
-      (umask 077 && mkdir "$path") || die "Cannot create Omnigent runtime path: $path"
-    fi
-  done
-  candidate="$(/usr/bin/python3 "$preflight" policy --hostname "$hostname" --bind "$host" --port "$port")" || die 'Cannot render private route policy.'
-  if [[ -L "$policy_file" || ( -e "$policy_file" && ( ! -f "$policy_file" || ! -O "$policy_file" ) ) ]]; then die 'Unsafe existing private route policy.'; fi
-  if [[ ! -f "$policy_file" ]] || [[ "$(< "$policy_file")" != "$candidate" ]]; then
-    scratch_policy="$(mktemp "$policy_dir/.private-route.XXXXXX")"
-    chmod 0600 "$scratch_policy"
-    printf '%s\n' "$candidate" > "$scratch_policy"
-    mv "$scratch_policy" "$policy_file"
-  fi
-  echo "Prepared non-secret private route policy: $policy_file"
-  echo 'Operator next: register matching root-owned firewall protection and this private route, then run normal step 45. No Omnigent files or services were changed.'
+if [[ "$mode" == preflight ]]; then
+  printf 'OMNIGENT_HOST=%s\n' "$host"
+  printf 'OMNIGENT_PORT=%s\n' "$port"
+  printf 'OMNIGENT_INTEGRATED=%s\n' "$integrated"
+  printf 'OMNIGENT_HOSTNAME=%s\n' "$hostname"
+  printf 'OMNIGENT_ROUTE_APP=%s\n' "$route_app"
+  printf 'OMNIGENT_FIREWALL_APP=%s\n' "$firewall_app"
   exit 0
 fi
 
@@ -189,7 +184,7 @@ if [[ "$tmux_version" =~ ^tmux\ ([0-9]+)\.([0-9]+) ]] && (( BASH_REMATCH[1] > 3 
 else
   echo 'tmux >=3.3 missing; ask the operator to run root step 05-packages.'
 fi
-if command -v bwrap >/dev/null; then echo 'bubblewrap present.'; else echo 'bubblewrap missing; ask the operator to run root step 08-omnigent-deps.'; fi
+if command -v bwrap >/dev/null; then echo 'bubblewrap present.'; else echo 'bubblewrap missing unexpectedly; root 63-omnigent installs it before this user phase.'; fi
 
 # Inventory and tree metadata catch version, dependency and environment changes;
 # hashing the uv receipt avoids recursively reading every installed file.
@@ -279,9 +274,9 @@ done
 check_listeners "$listeners"
 linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
 echo "Linger: ${linger:-unknown}"
-[[ "$linger" == yes ]] || echo "Operator command: sudo loginctl enable-linger $(id -un)"
+[[ "$linger" == yes ]] || die 'Deploy-user linger is not enabled; root 63-omnigent must enable it before activation.'
 if [[ "$integrated" == true ]]; then
-  echo '45-omnigent: private Central Caddy backend provisioned; live HTTPS, packet-path and persistence acceptance remain operator milestones.'
+  echo '63-omnigent: private Central Caddy backend provisioned; live HTTPS, packet-path and persistence acceptance remain operator milestones.'
 else
-  echo '45-omnigent: loopback-only web-server unit provisioned; live UI and persistence not qualified.'
+  echo '63-omnigent: loopback-only web-server unit provisioned; live UI and persistence not qualified.'
 fi

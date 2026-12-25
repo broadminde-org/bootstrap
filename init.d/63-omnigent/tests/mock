@@ -64,19 +64,33 @@ case "$cmd" in
         route_count=0; [[ ! -f "$HOME/.mock-route-count" ]] || route_count="$(< "$HOME/.mock-route-count")"
         route_count=$((route_count + 1)); printf '%s\n' "$route_count" > "$HOME/.mock-route-count"
         [[ "${ROUTES_FAIL_CALL:-0}" == 0 || "$route_count" -lt "$ROUTES_FAIL_CALL" ]] || exit 1
-        [[ -z "${ROUTES_DELAY:-}" ]] || sleep "$ROUTES_DELAY"; printf '%s\n' "$ROUTES_JSON" ;;
+        [[ -z "${ROUTES_DELAY:-}" ]] || sleep "$ROUTES_DELAY"
+        if [[ -n "${ROUTE_REGISTRY_JSON:-}" && ! -f "$HOME/.mock-route-registered" ]]; then
+          printf '%s\n' "$ROUTE_REGISTRY_JSON"
+        else
+          printf '%s\n' "$ROUTES_JSON"
+        fi ;;
+      validate-private) : ;;
+      register-private) [[ "${ROUTE_REGISTER_FAIL:-0}" == 0 ]] || exit 1; touch "$HOME/.mock-route-registered" ;;
       *) exit 1 ;;
     esac ;;
   firewall-rule)
     [[ "${FIREWALL_FAIL:-0}" == 0 ]] || exit 1
-    firewall_count=0; [[ ! -f "$HOME/.mock-firewall-count" ]] || firewall_count="$(< "$HOME/.mock-firewall-count")"
-    firewall_count=$((firewall_count + 1)); printf '%s\n' "$firewall_count" > "$HOME/.mock-firewall-count"
-    [[ "${FIREWALL_FAIL_CALL:-0}" == 0 || "$firewall_count" -lt "$FIREWALL_FAIL_CALL" ]] || exit 1
-    if [[ "${FIREWALL_NOW:-0}" == 1 ]]; then
-      /usr/bin/python3 -c 'import json,os,time; value=json.loads(os.environ["FIREWALL_JSON"]); value["observed_at"]=int(time.time()); print(json.dumps(value))'
-    else
-      printf '%s\n' "$FIREWALL_JSON"
-    fi ;;
+    case "$1" in
+      list) printf '%s\n' "$FIREWALL_REGISTRY_JSON" ;;
+      validate|preview) : ;;
+      add) [[ "${FIREWALL_REGISTER_FAIL:-0}" == 0 ]] || exit 1 ;;
+      inspect)
+        firewall_count=0; [[ ! -f "$HOME/.mock-firewall-count" ]] || firewall_count="$(< "$HOME/.mock-firewall-count")"
+        firewall_count=$((firewall_count + 1)); printf '%s\n' "$firewall_count" > "$HOME/.mock-firewall-count"
+        [[ "${FIREWALL_FAIL_CALL:-0}" == 0 || "$firewall_count" -lt "$FIREWALL_FAIL_CALL" ]] || exit 1
+        if [[ "${FIREWALL_NOW:-0}" == 1 ]]; then
+          /usr/bin/python3 -c 'import json,os,time; value=json.loads(os.environ["FIREWALL_JSON"]); value["observed_at"]=int(time.time()); print(json.dumps(value))'
+        else
+          printf '%s\n' "$FIREWALL_JSON"
+        fi ;;
+      *) exit 1 ;;
+    esac ;;
   timeout) shift; [[ "$1" == *s ]] && shift; "$@" ;;
   date)
     if [[ "$*" == +%s ]]; then
@@ -92,7 +106,20 @@ case "$cmd" in
       fi
     else /bin/date "$@"; fi ;;
   systemd-analyze) [[ "${VERIFY_FAIL:-0}" == 0 ]] ;;
-  loginctl) printf 'no\n' ;;
+  loginctl) printf 'yes\n' ;;
   tmux) printf 'tmux 3.3a\n' ;;
   bwrap) : ;;
+  apt-get) : ;;
+  id)
+    if [[ "${OMNIGENT_TEST_ROOT_ID:-0}" == 1 && "$*" == -u ]]; then printf '0\n'; else /usr/bin/id "$@"; fi ;;
+  runuser)
+    home=''
+    for arg in "$@"; do [[ "$arg" == HOME=* ]] && home="${arg#HOME=}"; done
+    printf 'deploy-home=%s\n' "$home" >> "$TEST_LOG"
+    case "$*" in
+      *20-python/run.sh*) [[ "${PREREQUISITE_FAIL:-0}" != 20 ]] ; exit $? ;;
+      *35-node/run.sh*) [[ "${PREREQUISITE_FAIL:-0}" != 35 ]] ; exit $? ;;
+    esac
+    shift 3
+    "$@" ;;
 esac

@@ -209,17 +209,35 @@ operator gates. Do not publish a private backend before protection is verified.
 
 | Case | Mechanism | Snippet needs |
 |---|---|---|
-| Public name (`ci.broadminde.org`) | default ACME HTTP/TLS-ALPN | nothing — auto |
-| Wildcard / non-public name | DNS-01 via acme-dns CNAME delegation | `tls { dns acmedns /etc/caddy/acmedns.json }` |
+| Public or private automatically managed name | **DNS-01 only**, through the central acme-dns issuer | nothing — the global default applies |
+| Wildcard name | DNS-01 through the same acme-dns account | the managed wildcard policy is retained; app snippets need no duplicate `tls` block |
+| Intentional non-ACME site policy (for example a manually supplied certificate or `internal` issuer) | Explicit site policy | preserved unchanged |
 
-Per-site `tls` policies are preserved at reconcile (the merge in `caddy-route`'s
-`reconcile`): subject-scoped DNS-01 policies keep their `subjects`, the global
-issuer's `email`/`ca` identity is injected into their acme issuers, and subject
-policies are ordered ahead of the subject-less default. DNS-01 via acme-dns
-therefore applies only to names that declare it (wildcard zones, plus any app
-snippet with its own `tls { dns acmedns … }` block); every other name uses the
-default HTTP-01/TLS-ALPN challenges. One DNS-01 provider (acmedns) per host —
-introducing a different DNS provider requires reworking the merge logic.
+The global Caddyfile configures one subject-less ACME default using
+`dns acmedns /etc/caddy/acmedns.json` and explicitly disables both HTTP-01 and
+TLS-ALPN-01. This is a host-wide default, not a wildcard-only feature. Every
+automatically managed public or private name therefore needs its own public
+`_acme-challenge` delegation, including names under a configured wildcard zone
+when Caddy obtains a more-specific certificate.
+
+Per-site TLS policies are preserved at registration and reconcile. Subject-scoped
+DNS-01 policies keep their `subjects`, the global issuer's `email`/`ca` identity
+is injected into their ACME issuers, both non-DNS challenges are explicitly
+disabled on every accepted ACME issuer, and subject policies are ordered ahead of
+the subject-less default. An explicit ACME policy without acme-dns DNS-01, or with an
+enabled `http` or `tls_alpn` challenge, conflicts with the central no-fallback
+contract: registration/reconciliation fails with an actionable error rather than
+rewriting that policy. Non-ACME intentional policies remain supported. Only the
+existing `acmedns` DNS provider is supported for ACME.
+
+Missing credentials or DNS-01 module support causes configuration/provider or
+issuance failure; missing public delegation leaves issuance pending or failed.
+**Neither condition permits HTTP-01 or TLS-ALPN-01 fallback.** Inspect Caddy logs,
+supply the prerequisite, and retry. Existing valid certificates are not deleted
+by this source change, but new issuance and renewal use DNS-01. Applying the
+default to an existing host requires delegations for every automatically managed
+hostname; public A/AAAA records alone are no longer sufficient. Review explicit
+site ACME policies before applying it.
 
 ### DNS-01 setup
 
@@ -232,8 +250,10 @@ Run once per host:
 On first registration it writes `acmedns.json` and prints a generic
 `_acme-challenge.<your-name>` CNAME pattern and an example, not a list of
 configured names. If credentials already exist, it skips registration without
-printing DNS records. `bootstrap-access` handles registration and prints the
-configured CNAMEs; applying the root-tier step remains a manual operator action.
+printing DNS records. Reuse the existing account's `fulldomain`; do not create a
+new account per site or expose the credential file. `bootstrap-access` handles
+registration and prints the configured wildcard CNAMEs; applying the root-tier
+step remains a manual operator action.
 
 After creating or replacing `acmedns.json`, recreate the container so the
 individual bind mount and the DNS provider load the new credentials. A reload
@@ -248,19 +268,28 @@ This is a manual operator action. An existing private or corrupt registry requir
 an approved recovery window with backends stopped and a reviewed gated recovery
 generation; do not blindly recreate shared Caddy or resume an older public config.
 
-One `acmedns-register` run yields one acme-dns account. Each zone label
-requires its own `_acme-challenge` CNAME pointing at the same fulldomain:
+One `acmedns-register` run yields one acme-dns account. Each certificate subject
+requires its own `_acme-challenge` CNAME in the **public authoritative DNS zone**,
+pointing at that same account `fulldomain`:
 
 ```
-_acme-challenge.<label>.<base_domain>  CNAME  <uuid>.auth.acme-dns.io
+_acme-challenge.<name>.<base_domain>  CNAME  <existing-acme-dns-account-fulldomain>
 ```
 
-For the `host` label, the CNAME is `_acme-challenge.<hostname>.<base_domain>`.
-For the `*` label, the CNAME is `_acme-challenge.<base_domain>` for the
-wildcard. The apex needs its own registered app site and certificate.
+For the `host` wildcard label, the CNAME is
+`_acme-challenge.<hostname>.<base_domain>`. For the `*` label, the CNAME is
+`_acme-challenge.<base_domain>` for the wildcard. The apex needs its own
+registered app site, delegation and certificate. Overlay/NetBird DNS records only
+resolve names for clients; they do not supply the public delegation that Let's
+Encrypt follows for DNS-01 validation. Do not assume an overlay-only name can be
+issued without the public `_acme-challenge` CNAME.
+
 Acme-dns holds max 2 TXT records per account — stagger first issuance if errors
 appear (the wildcard zone render prints each `*.zone` it writes; certificates
-provision internally within a few minutes).
+provision internally within a few minutes). Before applying the DNS-01 default to
+an existing central stack, inventory all current hostnames and create every
+required delegation; then apply root-tier `60-caddy` and inspect route convergence,
+Caddy logs and certificate state. No offline test proves delegation or issuance.
 
 ## Wildcard zones
 
@@ -472,7 +501,7 @@ Use an application endpoint that exists when `/healthz` is not provided.
 | HTTP 404 | Confirm the request hostname exactly matches the site address; inspect the live config and test with `curl --resolve` |
 | HTTP 502 | Test the upstream from inside Caddy; verify the container name, port, health, and `edge` network membership |
 | Host upstream unreachable | Bind the service to its verified default-bridge gateway (never assume loopback translation); test `host.docker.internal:<port>` from Caddy |
-| TLS or certificate failure | Verify A/AAAA/CNAME records, inspect `docker logs caddy --tail 100`, then inspect certificate configuration |
+| TLS or certificate failure | Verify the name's public `_acme-challenge` CNAME to the existing acme-dns account, credential bind mount and provider logs; overlay/client A/AAAA/CNAME resolution alone is insufficient. Never work around it by enabling HTTP-01/TLS-ALPN-01 |
 | Caddy unavailable | Run `docker inspect caddy --format '{{json .State}}' \| jq .`, then inspect runtime logs and port conflicts |
 
 `caddy-route list` and `list --json` both print JSON. `status` is `effective`,

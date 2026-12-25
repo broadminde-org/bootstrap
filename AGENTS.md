@@ -96,7 +96,7 @@ Current capability map (verify against `*/.requires` files before editing):
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
 | `public` | `init.d/54-crowdsec` |
 | `cluster` | `init.d/65-bmcluster` (independent of `docker` and `dev`) |
-| `omnigent` | root `init.d/08-omnigent-deps` (bubblewrap) + `user/init.d/45-omnigent` (independent opt-in; unpinned uv tool, user service, declarative `omnigent.providers` model-provider rendering) |
+| `omnigent` | root `init.d/63-omnigent` (independent opt-in; prerequisite orchestration, integrated Caddy/firewall registration, deploy-user uv tool/service and declarative `omnigent.providers` rendering) |
 | `woodpecker` | RETIRED — `init.d/45-woodpecker-local.disabled`; the local backend agent runs as the deploy user via a user systemd unit provisioned by the ci repo's `init.d/20-agent-local` |
 
 Optional `host.hostname` is applied by root `01-hostname` before
@@ -209,37 +209,41 @@ secret values; do not capture or publish it in result artifacts.
 
 ## SSH Server Policy
 
-Omnigent's independent user step `45-omnigent` uses existing managed Python
-3.12+ and default nvm Node, and upgrades the unpinned uv tool with copy link
-mode, no downloads or force. Standalone defaults to `127.0.0.1:6767`; legacy
-wildcard/LAN binds are refused. `omnigent.caddy.mode` is `auto|disabled|required`.
+Omnigent's independent root step `63-omnigent` orchestrates existing user steps
+20 and 35 as `DEPLOY_USER` with the pinned config, enables linger, and verifies
+the real per-user manager. Root owns only bubblewrap, infrastructure registration
+and policy artifacts; uv, providers, all home writes, the marked user unit and
+server process run through a scrubbed `runuser` environment as the deploy user.
+The deploy-user phase uses managed Python 3.12+ and default nvm Node, and upgrades
+the unpinned uv tool with copy link mode, no downloads or force. Standalone
+defaults to `127.0.0.1:6767`, performs no registration, and refuses legacy
+wildcard/LAN binds. `omnigent.caddy.mode` is `auto|disabled|required`.
 Integrated mode requires an explicit FQDN, fresh sanitized `caddy-route topology`
 verification of the Docker default-bridge gateway/interface and static Caddy
-caller on its separately derived edge-bridge interface, fresh exact firewall
-protection and one effective `100.64.0.0/10` private
-route before tool/provider/unit mutation, repeated immediately before every
-start/restart and in the integrated unit's `ExecStartPre` so systemd recovery,
-login and boot starts cannot bypass it. Existing listeners and activated sockets
-must match the selected numeric address and port exactly.
-`OMNIGENT_CADDY_PREPARE=1` writes only
-the non-secret operator route policy. Route/firewall registration and endpoint
-migration remain root/operator staging; active bind/port changes are refused,
-and old private identities retain deny/tombstone state. The marked user unit
-reloads only on change, restarts on same-endpoint install/provider changes, and
-repairs inactive state. Foreign units/listeners are never adopted or killed.
-Changing the nvm default requires rerunning the step. The step also declaratively
-provisions model providers from the nested `omnigent.providers` conf map (parsed with
+caller on its separately derived edge-bridge interface. Root validates and
+registers exact Caddy-only firewall protection before one `100.64.0.0/10`
+private route, then requires a fresh gate before tool/provider/unit mutation,
+immediately before every start/restart and in the integrated unit's
+`ExecStartPre`. Existing listeners and activated sockets must match the selected
+numeric address and port exactly. Partial registrations are preserved without
+automatic deny/deregister/rollback. Tombstones and active bind/port changes are
+refused; staged migration uses new identities. A marked unit from retired user
+step 45 may be adopted at the same endpoint; foreign units/listeners are never
+adopted or killed. The marked user unit reloads only on change, restarts on
+same-endpoint install/provider changes, and repairs inactive state. Changing the
+nvm default requires rerunning the step. The step also declaratively provisions
+model providers from the nested `omnigent.providers` conf map (parsed with
 PyYAML via the tool interpreter, not conf.sh's flat reader): owned entries are
 deep-merged into `~/.omnigent/config.yaml`, validated with omnigent's own
 parser, and their `env:VAR`/`$VAR` secrets resolve from the pinned config's
-adjacent `.env`
-or process environment into the 0600 `~/.omnigent/env` file loaded via the
-unit's `EnvironmentFile=`. Dropping a provider from the conf removes it on the
-next run; kinds are `key|gateway|local` and `api_key_ref` must be `env:VAR`.
-Agents run only offline tests; live
-service, native harness, cloud firewall, linger and reboot acceptance remain
-operator work. See `omnigent/linux-deployment.md` and
-`omnigent/provider-provisioning.md`.
+adjacent `.env` or process environment into the 0600 `~/.omnigent/env` file
+loaded via the unit's `EnvironmentFile=`. Root's scrubbed boundary does not
+forward inherited secret environment values, so root-entry provisioning uses the
+adjacent `.env`. Dropping a provider from the conf removes it on the next run;
+kinds are `key|gateway|local` and `api_key_ref` must be `env:VAR`.
+Agents run only offline tests; live service, native harness, cloud firewall,
+linger and reboot acceptance remain operator work. See
+`omnigent/linux-deployment.md` and `omnigent/provider-provisioning.md`.
 
 Root step 51 owns `/etc/ssh/sshd_config.d/00-bootstrap-sshd.conf` from its
 single tracked template. SSH is key-only from the outset: password and
@@ -371,9 +375,18 @@ imports or an `uv run` command that could create a project environment.
   Do not trust forwarded headers without explicit approval and observed evidence.
   Unsupported private transports must fail before backend startup.
 - App firewall tooling lives in root-tier `62-firewall-rule`; it owns only its
-  dedicated nftables app table, never Docker/UFW/NetBird tables. Installing the
-  CLI or listing desired policy does not prove effective protection. Mutations
-  remain operator-only; agents must not execute sudo or use Docker as escalation.
+  dedicated nftables app table, never Docker/UFW/NetBird tables. With running
+  central Caddy or an existing registry, the step derives/preserves the Caddy
+  caller identity, initializes only a fresh complete-absent registry, reconciles
+  owned state, enables the reconciliation timer/status socket and verifies
+  convergence. Fresh non-Caddy hosts defer activation rather than sealing an
+  absent caller identity. A legacy sealed null-config registry may adopt the
+  current Caddy identity through the executor only with no pending journal;
+  applications and tombstones are preserved. Changed non-null identities and
+  incomplete state refuse.
+  Installing the CLI, converged registry or desired-policy listing does not prove
+  effective per-app protection. Mutations remain operator-only; agents must not
+  execute sudo or use Docker as escalation.
 
 - Steps and libs carry `shellcheck` annotations; keep them clean.
 - Compare-before-write for any managed file (sudoers, profile blocks,

@@ -1,4 +1,4 @@
-# bootstrap-managed: user/init.d/45-omnigent
+# bootstrap-managed: init.d/63-omnigent
 [Unit]
 Description=Omnigent web server
 

@@ -4,6 +4,14 @@
 	admin unix//run/caddy-admin.sock
 	email ${ACME_EMAIL}
 	acme_ca https://acme-v02.api.letsencrypt.org/directory
+	# All automatically managed certificates use DNS-01 only. Missing acme-dns
+	# credentials/delegation blocks issuance; neither HTTP-01 nor TLS-ALPN-01
+	# is an implicit fallback. Per-site ACME policies must satisfy the same rule.
+	cert_issuer acme {
+		dns acmedns /etc/caddy/acmedns.json
+		disable_http_challenge
+		disable_tlsalpn_challenge
+	}
 	# Runtime diagnostics remain separate from HTTP request records.
 	log default {
 		output stderr

@@ -4,6 +4,7 @@ import contextlib
 import copy
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -37,6 +38,29 @@ class RegressionTests(unittest.TestCase):
             "openai": {"base_url": "https://example.invalid/v1",
                        "api_key_ref": "env:TEST_OMNIGENT_KEY"},
         }
+
+    def test_registration_reads_large_reports_from_bounded_files(self):
+        firewall = self.root / "firewall.json"
+        routes = self.root / "routes.json"
+        padding = "x" * 140000
+        firewall.write_text(json.dumps({
+            "status": "converged", "authoritative": True, "pending_journal": False,
+            "desired": {"apps": {}}, "padding": padding,
+        }))
+        routes.write_text(json.dumps({
+            "status": "effective", "pending_recovery": False, "pending_provision": False,
+            "routes": [], "padding": padding,
+        }))
+        topology = {"version": 1, "default_bridge_gateway": "172.17.0.1",
+                    "default_bridge_interface": "docker0", "caddy_network": "edge",
+                    "caddy_address": "172.29.0.2", "caddy_interface": "br-edge",
+                    "host_gateway": "172.17.0.1"}
+        argv = ["caddy_preflight.py", "registration", "--hostname", "omni.example.invalid",
+                "--bind", "172.17.0.1", "--port", "6767", "--route-app", "omnigent",
+                "--firewall-app", "omnigent", "--topology", json.dumps(topology),
+                "--firewall-report-file", str(firewall), "--route-report-file", str(routes)]
+        with patch("sys.argv", argv):
+            self.assertIsNone(preflight.main())
 
     def test_missing_discovery_parents_are_absent(self):
         output = io.StringIO()

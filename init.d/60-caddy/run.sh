@@ -606,12 +606,12 @@ if [[ "$was_running" -eq 1 ]]; then
   echo ""
   echo "=== Post-condition assertions ==="
 
-  # Validate rendered Caddyfile adapts.
-  if docker exec caddy caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+  # Validate the actual host snapshot, not a stale individual bind-mount inode.
+  if docker exec -i caddy caddy adapt --config - --adapter caddyfile < "$STACK_DIR/Caddyfile" >/dev/null 2>&1; then
     echo "  PASS: Caddyfile adapts"
   else
     echo "  FAIL: Caddyfile does not adapt:"
-    docker exec caddy caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 || true
+    docker exec -i caddy caddy adapt --config - --adapter caddyfile < "$STACK_DIR/Caddyfile" 2>&1 || true
     exit 1
   fi
 

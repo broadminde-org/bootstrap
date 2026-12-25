@@ -4,22 +4,29 @@ Disposition: active. Source and offline provisioning support are implemented.
 Live service, Caddy packet-path, HTTPS/UI/API, linger and reboot acceptance remain
 operator milestones; no installed or running service is qualified by this document.
 
-Entry point: `user/init.d/45-omnigent/run.sh`, after the baseline Python and Node
-steps. Provider provisioning is specified in `provider-provisioning.md`.
+Entry point: operator command `sudo ./init.sh 63-omnigent` from the repository
+root. Root orchestrates the baseline Python and Node steps as the deploy user;
+`user-run.sh` is an internal non-root phase, not a second operator entry point.
+Provider provisioning is specified in `provider-provisioning.md`.
 
 ## Scope And Installation Contract
 
-- User-tier unpinned `uv tool install --upgrade` with copy link mode, existing
+- Root 63 installs bubblewrap, invokes existing user steps 20 and 35 with the
+  runner-pinned config and a scrubbed `runuser` environment, enables linger, and
+  verifies the real per-user manager. It owns only host prerequisites and
+  infrastructure/policy artifacts. Disabling `omnigent` does not uninstall it.
+- Deploy-user unpinned `uv tool install --upgrade` with copy link mode, existing
   uv-managed CPython 3.12+, no interpreter download and no forced replacement.
+  Every uv/provider/home/unit/application-state write and the server process stay
+  with that account; root's home and inherited secret environment are not used.
 - A marked systemd **user** unit under `~/.config/systemd/user/`, with the default
   nvm Node directory in its explicit PATH. Changing that alias requires a rerun.
 - Compare-before-write, systemd unit verification, reload only on unit change,
   same-endpoint restart on tool/provider change, and no restart on a no-op rerun.
-- Foreign units/drop-ins/listeners are refused, never adopted or killed. Native
-  harness readiness (tmux 3.3+ and bubblewrap) is separate from web readiness.
-  If bubblewrap is absent, the operator runs `sudo ./init.sh 08-omnigent-deps`
-  from the repository root; expected result is a successful apt install, verified
-  non-privileged with `bwrap --version`. Disabling `omnigent` does not uninstall it.
+- Foreign units/drop-ins/listeners are refused, never adopted or killed. A marked
+  unit from retired user step 45 is adopted only at the same live endpoint.
+  Native harness readiness (tmux 3.3+ and bubblewrap) is separate from web
+  readiness; verify bubblewrap non-privileged with `bwrap --version`.
 - Existing application identity, databases, sessions, provider/user configuration
   and user extras remain intact. No worker enrollment or credential generation.
 
@@ -67,13 +74,15 @@ Public/open-LAN modes and per-peer Caddy CIDRs are outside this step.
 
 1. Add `omnigent: true` under `capabilities:` in the target gitignored host conf.
    Use `caddy.mode: disabled`, or `auto` with central Caddy absent.
-2. As the deploy user, from the repository root, run:
+2. **Operator root shell, from the repository root:** run:
 
    ```bash
-   ./user/init.sh 20-python
-   ./user/init.sh 35-node
-   ./user/init.sh 45-omnigent
+   sudo ./init.sh 63-omnigent
    ```
+
+   Expected: bubblewrap and version-pinned user prerequisites are present, linger
+   is enabled, and the real deploy-user manager activates the marked unit.
+   Standalone never calls route or firewall registration CLIs.
 
 3. Expected result: an active marked unit listening on `127.0.0.1:6767`. Verify:
 
@@ -91,24 +100,51 @@ previous non-loopback access; prove that during acceptance.
 ## Central Caddy Preparation And Activation
 
 Use synthetic FQDNs only in examples. The operator supplies the real canonical
-lowercase FQDN, verifies recovery access and NetBird ACLs, and owns all route and
-firewall registration. Step 45 never registers or removes either identity.
+lowercase FQDN, verifies recovery access and NetBird ACLs, and ensures central
+Caddy is running. Root step 62 owns the shared firewall registry, derives and
+preserves the root-owned Caddy caller identity from fresh sanitized topology,
+reconciles owned nftables state, and enables the reconciliation timer and status
+socket. Run `sudo ./init.sh 62-firewall-rule` before step 63 when that foundation
+has not yet been provisioned. Step 63 then registers only the selected Omnigent
+identities. Existing identity changes, incomplete registries and non-converged
+state refuse rather than resetting protection. `OMNIGENT_CADDY_PREPARE` is retired.
+
+### DNS-01 Certificate Prerequisite
+
+Central Caddy uses its existing acme-dns DNS-01 issuer for every automatically
+managed certificate and does not fall back to HTTP-01 or TLS-ALPN-01. For the
+configured Omnigent hostname `omni.broadminde.org`, create this record in the
+**public authoritative** `broadminde.org` DNS zone:
+
+```text
+_acme-challenge.omni.broadminde.org  CNAME  <existing-acme-dns-account-fulldomain>
+```
+
+Use the account target printed by the existing
+`/opt/infra/caddy/bin/acmedns-register` registration, or obtain it securely from
+the protected `/opt/infra/caddy/acmedns.json` without publishing its contents.
+Do not invent a target, register another account solely for this hostname, or put
+credentials in bootstrap config. Existing registration output and protected local
+state are authoritative; this document intentionally contains no live target.
+
+The separate overlay DNS record for `omni.broadminde.org` supplies client
+resolution to the NetBird service address. It does **not** replace the public
+`_acme-challenge` CNAME that Let's Encrypt follows for DNS-01 validation. The
+configured `dev`/`host` wildcard subjects do not cover this exact hostname, so do
+not add it to wildcard configuration merely to obtain a certificate. Before
+applying central Caddy's changed default or expecting Omnigent HTTPS, ensure the
+central acme-dns credentials and this public delegation exist. Missing
+prerequisites cause failed/pending issuance, never another challenge mechanism.
+
+Certificate issuance is independent of private authorization: retain the exact
+`100.64.0.0/10` Caddy ingress gate, NetBird peer ACLs, and the native backend's
+Caddy-only `/32` firewall policy. A publicly delegated challenge name does not
+make the Omnigent site publicly reachable.
+
+### Route And Service Activation
 
 1. Configure `omnigent.caddy.hostname`, optionally new app identities, and leave
-   `host` empty. From the repository root, as the deploy user, run:
-
-   ```bash
-   OMNIGENT_CADDY_PREPARE=1 ./user/init.sh 45-omnigent
-   ```
-
-   Preparation validates config, unit/listener ownership and fresh topology, then
-   compare-before-writes an atomic 0600 non-secret policy at
-   `~/.local/state/omnigent/caddy/private-route.json`. It does **not** install or
-   upgrade Omnigent, render providers, write/reload the unit, start/restart the
-   service, register routes or mutate firewall state. It refuses an active service
-   whose endpoint would change.
-
-2. Inspect sanitized topology as the deploy user:
+   `host` empty. Optionally inspect sanitized topology as the deploy user:
 
    ```bash
    caddy-route topology --json
@@ -118,48 +154,45 @@ firewall registration. Step 45 never registers or removes either identity.
    Caddy network, static Caddy address, Caddy edge-bridge interface and identical
    host gateway. The default and edge interfaces are distinct identities.
 
-3. **Operator root shell, from the repository root:** create a firewall policy
-   using the exact topology values and selected port/app. Its schema is exactly:
-
-   ```json
-   {
-     "version": 1,
-     "app": "omnigent",
-     "owner": "bootstrap",
-     "purpose": "caddy_host_backend",
-     "protocol": "tcp",
-     "port": 6767,
-     "ingress_interface": "<caddy_interface>",
-     "allowed_sources": ["<caddy_address>/32"]
-   }
-   ```
-
-   Register authoritative protection and the prepared private route:
+2. **Operator root shell, from the repository root:** provision the shared
+   firewall foundation if necessary, then run Omnigent:
 
    ```bash
-   sudo /usr/local/sbin/firewall-rule add omnigent /absolute/operator/omnigent-firewall.json
-   sudo /usr/local/bin/caddy-route register-private omnigent /home/<deploy-user>/.local/state/omnigent/caddy/private-route.json
+   sudo ./init.sh 62-firewall-rule
+   sudo ./init.sh 63-omnigent
    ```
 
-   Replace identities consistently when non-default apps are configured. Expected:
-   fresh `firewall-rule inspect` is protected and `caddy-route list` is effective
-   with no pending journal. These root commands are manual operator actions;
-   agents must never execute them.
+   Step 62 is idempotent and preserves existing applications and tombstones. A
+   fresh host without central Caddy defers registry activation; integrated mode
+   requires running central Caddy and its fresh sanitized topology.
 
-4. As the deploy user, from the repository root, run normal activation:
+   Step 63 validates config, prerequisites, user manager, owned unit state,
+   active endpoint and current listeners before registration. It freshly inspects
+   topology and compare-before-writes non-secret 0600 policies under root-owned
+   `/var/lib/bootstrap-omnigent/`. The firewall policy has owner `bootstrap`,
+   purpose `caddy_host_backend`, the selected TCP port and Caddy interface, and
+   exactly `<caddy_address>/32`; the route has exactly `100.64.0.0/10` and a
+   `host_tcp` upstream to the selected gateway/port.
 
-   ```bash
-   ./user/init.sh 45-omnigent
-   ```
+3. Integrated execution runs `firewall-rule validate` and `preview`, then
+   `caddy-route validate-private`. Existing matching registrations converge;
+   pending recovery, tombstones, denied routes and identity/source/interface drift
+   refuse before mutation. Registration order is `firewall-rule add`, then
+   `caddy-route register-private`, then a fresh strict gate. A partial failure
+   retains already registered protection and never installs/activates Omnigent or
+   automatically denies/deregisters anything. Correct the reported cause and rerun
+   the same command only while the selected identities remain eligible. A failed
+   first route transaction can recover to `intent: deny`; the next run deliberately
+   refuses that identity, so operator review and staged migration to a new identity
+   are required rather than another same-identity registration attempt.
 
-   Before any tool/provider/unit mutation this requires fresh authoritative exact
-   firewall inspection, one matching effective private route with no pending
-   recovery/provision, and an unexpired firewall observation after route inspection.
-   Cached snapshots and CLI installation do not authorize activation. The complete
-   check is repeated immediately before start/restart and by integrated
-   `ExecStartPre`, so systemd recovery, login and boot starts cannot bypass it.
-   The listener must exactly match the selected numeric address before and after
-   activation; wildcard, IPv6 and additional sockets are refused.
+4. Only after that gate does the deploy-user phase install/upgrade Omnigent,
+   render providers and manage the unit. It repeats the complete gate before
+   tool/provider/unit mutation and immediately before start/restart; integrated
+   `ExecStartPre` retains it for systemd recovery, login and boot. Cached snapshots
+   and CLI installation do not authorize activation. The listener must exactly
+   match the selected numeric address before and after activation; wildcard, IPv6
+   and additional sockets are refused.
 
 5. Non-privileged verification:
 
@@ -187,11 +220,11 @@ For each migration:
    then stops Omnigent (`systemctl --user stop omnigent.service` as the deploy
    user), closing upgraded sessions. To roll back exposure, deny the new route
    before stopping its backend as well.
-2. Update endpoint/FQDN and new app config; run preparation.
-3. Operator registers new root-owned protection and the new private route, retaining
-   old deny/tombstone state.
-4. Run normal step 45 to verify and activate. Same-endpoint unchanged reruns do
-   not restart. Any active endpoint change is refused rather than migrated.
+2. Update endpoint/FQDN and new app config.
+3. Run `sudo ./init.sh 63-omnigent` from the repository root. It registers the new
+   root-owned protection and private route before activation, retaining old
+   deny/tombstone state. Same-endpoint unchanged reruns do not restart. Any active
+   endpoint change is refused rather than migrated.
 
 A failed preflight changes nothing and reports an already-running service without
 claiming it was stopped or quarantined. Inspection is a point-in-time observation,
@@ -199,17 +232,17 @@ not a lifecycle lease; there is no activation-state database.
 
 ## Persistence And Acceptance
 
-Linger is reported but never enabled by the step. If required, a trusted operator
-runs `sudo loginctl enable-linger <deploy-user>` from any working directory, then
-the deploy user verifies `loginctl show-user "$USER" -p Linger` and
+Root 63 enables linger and verifies the real per-user manager before activation;
+a missing/unusable manager is a hard failure, never a reason to create a system
+service. The deploy user can verify `loginctl show-user "$USER" -p Linger` and
 `systemctl --user status omnigent.service`. Boot persistence requires a separate
 operator reboot test. The unit intentionally has no `After=network-online.target`;
 `Restart=on-failure` provides retry, not a readiness claim.
 
-Offline entry point:
+Offline entry point (ordinary user, never sudo):
 
 ```bash
-bash user/init.d/45-omnigent/tests/test-provisioning.sh
+bash init.d/63-omnigent/tests/test-provisioning.sh
 ```
 
 Operator integrated acceptance must additionally prove Caddy reachability and

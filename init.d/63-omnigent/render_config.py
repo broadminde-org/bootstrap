@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Render bootstrap-managed Omnigent provider configuration.
 
-Part of user/init.d/45-omnigent. Runs with the omnigent uv tool's own
-interpreter (PyYAML and the omnigent package are guaranteed present there).
+Part of init.d/63-omnigent's deploy-user phase. Runs with the omnigent uv
+tool's own interpreter (PyYAML and the omnigent package are guaranteed present
+there).
 
 Reads the nested `omnigent.providers` map from the resolved bootstrap conf
 (which lib/conf.sh's flat awk reader cannot represent), deep-merges the owned

@@ -26,6 +26,7 @@ class ComposeRetryTests(unittest.TestCase):
         route.chmod(0o700)
         (self.home / "source.yaml").write_text("new service\n")
         (self.home / "compose.yaml").write_text("old service\n")
+        (self.home / "Caddyfile").write_text("fixture config\n")
         (self.home / ".env").write_text(
             "CROWDSEC_BOUNCER_KEY=\nCADDY_EDGE_IPV4=old\n"
         )
@@ -119,6 +120,28 @@ central_json() { return 0; }
         self.assertTrue(self.pending.exists())
         self.assertEqual(self.run_source().returncode, 0)
         self.assertFalse(self.pending.exists())
+
+    def test_postcondition_streams_current_host_caddyfile(self) -> None:
+        (self.home / "Caddyfile").write_text("current host config\n")
+        validation = section("  # Validate the actual host snapshot",
+                             "  # CrowdSec bouncer link")
+        mocks = r'''
+docker() {
+  [[ "$#" -eq 9 && "$1" == exec && "$2" == -i && "$3" == caddy &&
+     "$4" == caddy && "$5" == adapt && "$6" == --config && "$7" == - &&
+     "$8" == --adapter && "$9" == caddyfile ]] || return 91
+  local adapted
+  adapted="$(cat)"
+  [[ "$adapted" == "current host config" ]]
+}
+'''
+        result = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\n" + mocks + validation],
+            env={**os.environ, "STACK_DIR": str(self.home)},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS: Caddyfile adapts", result.stdout)
 
     def test_private_and_corrupt_refusal_retains_pending(self) -> None:
         for manifest in ('{"entries":{"app":{"intent":"private"}}}', 'corrupt'):

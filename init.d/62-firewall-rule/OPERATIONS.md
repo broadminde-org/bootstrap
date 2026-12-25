@@ -228,9 +228,9 @@ both hook attachments and full rules, no journal and a live non-tombstoned app.
 `caller_identity` is null for overlay, or root-derived address/interface for
 Caddy only after live reservation/bridge proof. Unknown requests and corrupt state return no policy/error
 details. Client verifies root peer and response consistency with no cache
-fallback. The service uses backlog16 and one total five-second monotonic
-request deadline (not a fresh timeout per recv), with
-bounded 1 KiB requests/256 KiB responses. Registry shared locks are nonblocking;
+fallback. The service uses backlog16 and a total five-second monotonic request
+deadline per connection (not a fresh timeout per recv), with concurrent connection
+handling and bounded 1 KiB requests/256 KiB responses. Registry shared locks are nonblocking;
 busy registry is unavailable. Reads/sends and nft/Docker subprocess timeouts
 consume remaining request time; late observations close without delivery.
 Read-only full-ruleset/Docker stdout/stderr use bounded draining and terminate
@@ -272,37 +272,45 @@ activation or Docker network inspection.
 ```
 
 Also review `./init.sh --from 62`; a resume runs later provisioning steps and
-is not an inert test. Installer installs executor/five units and directories only,
-never enables/reloads/starts services, writes operator identity or changes nft.
+is not an inert test. Step 62 installs the executor/five units and directories.
+With running central Caddy, it validates fresh sanitized topology and creates or
+compare-checks the root-owned 0600 caller identity. It initializes only a fresh
+registry with no state, lock, journal or live owned table, then reconciles the
+owned table, reloads systemd, enables the reconciler/timer/status socket, starts
+the reconciler/timer/socket, restarts changed active observer/socket units, and
+requires an authoritative converged inspection plus a successful root-peer status
+observer request. Timer and socket activity are checked independently.
+An existing registry is reconciled even if central discovery is temporarily absent.
+When an existing sealed null-configuration registry first gains central Caddy, the
+executor adopts the current operator identity only if no journal is pending; apps
+and tombstones are preserved and non-null identity changes still refuse.
+A fresh host without central Caddy defers registry activation rather than sealing
+an absent caller identity. Existing caller-identity changes, incomplete registry
+state, initialization/reconciliation failures and non-converged inspection refuse;
+no applications or tombstones are reset.
 
-Initialize once with no state, lock, journal or live owned table. `initialize`
-accepts only exact version1/empty-apps template, not arbitrary registry content;
-config is captured from the root file. It checks absence before writes, claims
-lock with O_EXCL/nofollow, rechecks under lock and fsync/atomically commits
-sealed initial state without applying nft. A crash may leave a lock but no
-state: investigate as operator, never reinitialize automatically or clear
-protection as a missing-state fallback. From root in the reviewed repository:
+Initialization uses only the exact version-1 empty-apps template and captures the
+root caller config in sealed state. The executor checks absence before writes,
+claims the lock with O_EXCL/nofollow, rechecks under lock and fsync/atomically
+commits the initial state without applying nft. A crash may leave a lock but no
+state: investigate as operator; step 62 does not reinitialize it or clear
+protection as a missing-state fallback.
+
+After step 62 converges, application policies can be registered and checked:
 
 ```bash
-/usr/bin/python3 -I /usr/local/sbin/firewall-rule initialize "$(pwd)/init.d/62-firewall-rule/initial-state.example.json"
 /usr/bin/python3 -I /usr/local/sbin/firewall-rule validate fixture-api /absolute/overlay-policy.json
 /usr/bin/python3 -I /usr/local/sbin/firewall-rule preview fixture-api /absolute/overlay-policy.json
 /usr/bin/python3 -I /usr/local/sbin/firewall-rule register fixture-api /absolute/overlay-policy.json
 /usr/bin/python3 -I /usr/local/sbin/firewall-rule check-live fixture-api
-systemctl daemon-reload
-systemctl enable bootstrap-firewall-rule.service bootstrap-firewall-rule.timer
-systemctl start bootstrap-firewall-rule.timer
-systemctl enable --now bootstrap-firewall-status.socket
 ```
 
-For Caddy initialization, install reviewed actual operator JSON0600 first and
-then use the same initialize command to capture it in sealed state. Examples
-are placeholders. Never manually install unsealed state or rewrite active
-registry/config to migrate. Expected check-live: `status:protected`, authoritative true,
-pending false and correct port/purpose. This remains a point-in-time check.
+Never manually install unsealed state or rewrite active registry/config to migrate.
+Expected check-live: `status:protected`, authoritative true, pending false and
+correct port/purpose. This remains a point-in-time check.
 
-Systemd units are installation-only source. Reconciler is ordered before
-network-pre/Docker but cannot guard already-running services or arbitrary
+The reconciler is ordered before network-pre/Docker but cannot guard
+already-running services or arbitrary
 manager hooks. Optional backend units may require/order after
 `bootstrap-firewall-check@APP.service` and use the narrow root-owned pre-start:
 
@@ -335,6 +343,7 @@ Focused offline command from repository root (ordinary user):
 
 ```bash
 /usr/bin/python3 -I -B -m unittest discover -s init.d/62-firewall-rule/tests -p 'test_*.py' -v
+bash init.d/62-firewall-rule/tests/test-provisioning.sh
 ```
 
 Test boundaries inject Controller storage/nft Python objects and mocked OS

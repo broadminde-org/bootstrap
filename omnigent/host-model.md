@@ -76,7 +76,7 @@ designing cluster-manager auto-enrollment around it.
 - Server: systemd user unit `omnigent.service` →
   `omni server --host 0.0.0.0 --port 6767` in the December 22 snapshot.
   This is a legacy endpoint, not behavior supported by the current
-  `user/init.d/45-omnigent` source, which refuses wildcard binds.
+  `init.d/63-omnigent` source, which refuses wildcard binds.
   Current runtime state has not been reverified; endpoint migration and live
   qualification remain operator work under `linux-deployment.md`.
 - `server: http://localhost:6767` is set in `~/.omnigent/config.yaml`
@@ -84,4 +84,4 @@ designing cluster-manager auto-enrollment around it.
   preserves other top-level keys, so this survives provisioning runs.
 - Local host registration (`omnigent login` + `omnigent host enable`)
   not yet done in this snapshot; registration is rollout action 4 and
-  backporting validated configuration into step 45 is action 9.
+  backporting validated configuration into root step 63 is action 9.

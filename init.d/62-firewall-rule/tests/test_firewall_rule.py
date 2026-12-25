@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import socket
 from pathlib import Path
 import unittest
 from contextlib import contextmanager
@@ -179,6 +180,23 @@ class TransactionTests(unittest.TestCase):
 
     def register(self, app="fixture", port=18443):
         return self.controller.mutate("register", app, example(app, port))
+
+    def test_legacy_null_operator_adoption_preserves_apps_and_is_idempotent(self):
+        self.register()
+        config = {"version": 1, "caddy_address": "192.0.2.10", "caddy_interface": "br-edge"}
+        controller = fw.Controller(self.store, self.nft, config, topology=lambda *_: None)
+        before = copy.deepcopy(self.controller.desired())
+        self.assertEqual(controller.adopt_operator_config()["status"], "operator-adopted")
+        adopted = controller.desired()
+        self.assertEqual(adopted["config"], config)
+        self.assertEqual(adopted["apps"], before["apps"])
+        self.assertEqual(adopted["generation"], before["generation"] + 1)
+        generation = adopted["generation"]
+        self.assertEqual(controller.adopt_operator_config()["status"], "unchanged")
+        self.assertEqual(controller.desired()["generation"], generation)
+        self.store.files["journal.json"] = fw.seal({"version": 1})
+        with self.assertRaisesRegex(fw.Refusal, "stable existing registry"):
+            controller.adopt_operator_config()
 
     def test_both_families_one_atomic_owned_table_transaction(self):
         self.register()
@@ -391,6 +409,22 @@ class StatusTests(unittest.TestCase):
 
     def request(self, data=b'{"app":"fixture"}'):
         return fw.status_request(data, lambda: self.controller)
+
+    def test_idle_connection_does_not_block_another_status_request(self):
+        idle_server, idle_client = socket.socketpair()
+        active_server, active_client = socket.socketpair()
+        try:
+            fw.dispatch_status_connection(idle_server, lambda: self.controller)
+            fw.dispatch_status_connection(active_server, lambda: self.controller)
+            active_client.settimeout(1)
+            active_client.sendall(b'{"app":"fixture"}\n')
+            response = bytearray()
+            while not response.endswith(b"\n"):
+                response.extend(active_client.recv(65536))
+            self.assertEqual(fw.decode(response)["status"], "protected")
+        finally:
+            for connection in (idle_client, active_client):
+                connection.close()
 
     def test_live_status_is_one_app_and_readonly(self):
         self.controller.mutate("register", "other", example("other", 18444))

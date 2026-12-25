@@ -34,29 +34,37 @@ deploy user.
 
 ### Omnigent User Server
 
-The independent `omnigent` capability selects `user/init.d/45-omnigent`.
-It upgrades the unpinned PyPI tool with uv, copy link mode, existing managed
-CPython 3.12+, and no interpreter downloads or forced replacement. The marked
-systemd user unit uses the default nvm Node in its explicit PATH; changing that
-alias requires rerunning the step. Standalone mode binds `127.0.0.1:6767` by
-default; legacy wildcard/LAN binds are refused. Optional `omnigent.caddy`
-configuration selects a verified private central-Caddy native-TCP backend.
-Integrated activation requires a freshly probed default-bridge gateway, exact
-Caddy-only firewall protection and an effective overlay-gated private route.
-It never registers routes, mutates firewall state or migrates an active listener.
+The independent `omnigent` capability selects root-tier `init.d/63-omnigent`.
+From the repository root, the operator runs `sudo ./init.sh 63-omnigent`. Root
+installs bubblewrap, resolves the deploy account, invokes the existing
+`20-python` and `35-node` user steps through a scrubbed `runuser` boundary,
+enables linger, and verifies the real per-user systemd manager. Omnigent, uv,
+providers, home-directory files, the marked user unit and server process always
+run as the deploy user, never as root.
 
-Add `omnigent: true` under `capabilities:` in the target gitignored host config,
-then run `./user/init.sh 45-omnigent` as the deploy user. For Caddy integration,
-run `OMNIGENT_CADDY_PREPARE=1 ./user/init.sh 45-omnigent` first: it writes only the
-non-secret private route policy for the operator's root-owned registration steps.
-Normal activation follows after protection and route registration. See
-[Linux deployment](omnigent/linux-deployment.md) for exact staging, migration and
-rollback ordering. Missing user bus, Python, Node, discovery, protection, foreign
-unit or conflicting listener fails before tool/provider/service mutation. Root
-step 08 supplies bubblewrap only when `omnigent` is enabled; native harness
+The step upgrades the unpinned PyPI tool with uv, copy link mode, managed
+CPython 3.12+, and no interpreter downloads or forced replacement. The unit uses
+the default nvm Node in its explicit PATH; changing that alias requires a rerun.
+Standalone mode binds `127.0.0.1:6767`; legacy wildcard/LAN binds are refused.
+Optional `omnigent.caddy` configuration selects a native-TCP backend on the
+freshly probed default-bridge gateway. Integrated execution validates and
+registers the exact Caddy-only firewall policy first and one
+`100.64.0.0/10`-gated private route second, then rechecks protection before
+installation and every start/restart. The same gate remains in `ExecStartPre`.
+Standalone performs no route/firewall mutation. Partial registration is retained
+for diagnosis and retry only while its identities remain eligible; a recovered
+route denial requires staged new-identity migration. The step never automatically
+denies or deregisters identities or migrates an active listener.
+
+Step 62 owns firewall registry initialization and root-owned Caddy caller setup;
+central-Caddy startup, DNS/NetBird configuration, live acceptance and explicit
+migration denial remain operator actions. Run `sudo ./init.sh 62-firewall-rule`
+before `63-omnigent` when the shared foundation has not yet been provisioned. See
+[Linux deployment](omnigent/linux-deployment.md) for prerequisites, migration and
+rollback ordering. Missing prerequisites, user bus, discovery, protection,
+foreign unit or conflicting listener fails before activation. Native harness
 readiness (tmux 3.3+, bubblewrap) is reported separately from service state.
-Root execution, linger and reboot acceptance remain manual operator actions.
-Offline tests: `bash user/init.d/45-omnigent/tests/test-provisioning.sh`.
+Offline tests: `bash init.d/63-omnigent/tests/test-provisioning.sh`.
 
 ### Python tooling (20-python, 22-python-dev)
 
@@ -502,14 +510,17 @@ prerequisites fails before any step runs.
 | `dev` | 06-playwright-deps, user-tier 22-python-dev, 25-go, 39-playwright, 97-gh-auth-instructions, 98-npm-shared + 99-go-shared | `false` |
 | `public` | 54-crowdsec | `false` |
 | `cluster` | 65-bmcluster (preparation only; no Docker/Go dependency) | `false` |
-| `omnigent` | root-tier 08-omnigent-deps (bubblewrap) + user-tier 45-omnigent (unpinned uv tool + systemd user service) | `false` |
+| `omnigent` | root-tier 63-omnigent (prerequisites, integrated registration, deploy-user uv tool + systemd user service) | `false` |
 | `woodpecker` | RETIRED — 45-woodpecker-local.disabled (local agent runs as deploy user via ci repo) | `false` |
 
 Always-run root-tier steps (no `.requires`): 01-hostname, 02-apt, 05-packages, 10-user,
 20-groups, 30-sudo, 40-profile, 51-ssh-hardening, 52-ufw,
 53-fail2ban, 56-ssh-client, 58-mdns, 59-gh-cli, 62-firewall-rule. Step 62 installs
-root-owned app policy tooling; installation is not backend activation or proof of
-network enforcement. The user tier always runs;
+root-owned app policy tooling and, with running central Caddy or an existing
+registry, initializes/reconciles the registry and enables its reconciliation and
+inspection units. Fresh non-Caddy hosts defer registry activation rather than
+sealing an absent caller identity. Installation or convergence is not backend
+activation or proof of packet-path enforcement. The user tier always runs;
 per-step gating applies (e.g. 22-python-dev requires only `dev`, while 20-python
 is unconditional; 60-caddy-context requires `docker` + `caddy`).
 
@@ -805,7 +816,6 @@ bootstrap/
 │   ├── 05-packages/                  # git, curl, wget, vim, htop, unzip, ca-certificates, sudo,
 │   │   └── packages.txt              #   gnupg, gettext-base, jq, openssl, direnv, build-essential
 │   ├── 06-playwright-deps/           # browser shared libs (Chromium/Firefox/WebKit; dev-gated)
-│   ├── 08-omnigent-deps/             # bubblewrap (omnigent-gated)
 │   ├── 10-create-deploy-user/        # useradd + chpasswd + sudo group + SSH key enrollment (idempotent)
 │   ├── 20-groups/                    # DEPLOY_USER → groups from groups.txt
 │   │   └── groups.txt                # adm, docker, sudo, systemd-journal, kvm, libvirt
@@ -827,6 +837,7 @@ bootstrap/
 │   ├── 59-gh-cli/                    # GitHub CLI from the official signed APT repository
 │   ├── 60-caddy/                     # single /opt/infra host Compose project, root:admins
 │   ├── 62-firewall-rule/             # root-owned app policy registry and owned inet nftables protection
+│   ├── 63-omnigent/                  # root orchestration + deploy-user Omnigent service (omnigent-gated)
 │   └── 65-bmcluster/                 # signed prebuilt release, locked account, disabled unit (cluster-gated)
 ├── user/                   # USER-tier — runs as the deploy user, not as root
 │   ├── init.sh                       # user-tier runner — refuses root
@@ -846,7 +857,6 @@ bootstrap/
 │   │   ├── 37-kilo-settings/         # deploys Kilo context, permissions, and global LLM safety rules
 │   │   ├── 38-woodpecker-cli/        # installs pinned Woodpecker CLI into ~/.local/bin/
 │   │   ├── 39-playwright/            # installs Playwright into nvm + browsers into user cache (dev-gated)
-│   │   ├── 45-omnigent/              # independent opt-in uv tool + user service
 │   │   ├── 40-npx-skills/            # installs agent skills via npx skills CLI
 │   │   ├── 60-caddy-context/         # per-user skills/docs only; no stack provisioning
 │   │   ├── 97-gh-auth-instructions/  # points operators to the interactive ~/scripts/github-access helper (dev-gated)

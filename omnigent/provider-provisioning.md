@@ -113,29 +113,31 @@ and are rendered into the same 0600 env file even without providers. They are
 preserved across provider updates and unchanged rerenders; the application makes
 them inert after an account exists.
 
-Step behavior (implemented in `user/init.d/45-omnigent`, user-tier — it
-touches `$HOME`):
+Step behavior (implemented in `init.d/63-omnigent/user-run.sh`; root 63 invokes
+it as the deploy user through a scrubbed environment because it touches `$HOME`):
 
-1. After topology/ownership and, in integrated mode, fresh Caddy topology,
-   firewall and private-route preflight succeed, `run.sh` invokes
-   `render_config.py` with the omnigent tool's own interpreter (PyYAML + omnigent
-   package guaranteed present post-install). Failed preflight renders nothing.
-   The flat conf.sh awk reader cannot represent the nested map, so the
-   renderer parses the resolved bootstrap conf itself with PyYAML.
+1. After root prerequisite orchestration, topology/ownership checks and, in
+   integrated mode, firewall-before-route registration plus a fresh gate succeed,
+   `user-run.sh` invokes `render_config.py` with the omnigent tool's own
+   interpreter (PyYAML + omnigent package guaranteed present post-install).
+   Failed prerequisites, registration or preflight render nothing. The flat
+   conf.sh awk reader cannot represent the nested map, so the renderer parses
+   the resolved bootstrap conf itself with PyYAML.
 2. Absent/empty `providers` map = converge-removes previously owned
    providers (tracked in `~/.omnigent/.bootstrap-providers`) and the env
    file unless declarative admin-seed values are present; otherwise no-op.
-3. Schema-validates entries, resolves every `env:VAR`/`$VAR` reference from
+3. Schema-validates entries and resolves every `env:VAR`/`$VAR` reference from
    the process environment or the `.env` adjacent to the runner-pinned bootstrap
-   config (parsed, never sourced;
-   `OMNIGENT_<VAR>` fallback honored), fails loudly listing missing names.
+   config (parsed, never sourced; `OMNIGENT_<VAR>` fallback honored). Root 63
+   deliberately forwards no inherited secret environment values, so its supported
+   entry point uses the adjacent `.env`. Missing names fail loudly.
 4. Deep-merges owned entries into `~/.omnigent/config.yaml` preserving all
    unrelated content; validates the merged result with omnigent's own
    parser (`onboarding.provider_config`) in a scratch config home before
    writing anything. Note: the first managed write reformats the file via
    PyYAML (comments are dropped, extras preserved).
 5. Writes `config.yaml` (0600), `~/.omnigent/env` (0600), and the state
-   file compare-before-write; reports `RESULT: changed ...` so run.sh
+   file compare-before-write; reports `RESULT: changed ...` so user-run.sh
    restarts the service only on real changes. The unit template gained
    `EnvironmentFile=-%h/.omnigent/env`.
 

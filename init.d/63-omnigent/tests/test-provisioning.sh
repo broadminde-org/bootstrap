@@ -2,20 +2,22 @@
 # shellcheck disable=SC2016
 set -euo pipefail
 [[ "$EUID" != 0 ]] || { echo 'Run as non-root.' >&2; exit 1; }
-ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 [[ -d "$HOME/.tmpdir" ]] || { echo 'Provision ~/.tmpdir first.' >&2; exit 1; }
 REAL_HOME="$HOME"
+REAL_USER="$(/usr/bin/id -un)"
 scratch="$(mktemp -d "$HOME/.tmpdir/omnigent-tests.XXXXXX")"
 repo="$scratch/repo"
 mkdir -p "$repo/user/init.d/lib" "$repo/init.d/lib" "$scratch/bin"
-cp -R "$ROOT/user/init.d/45-omnigent" "$repo/user/init.d/"
+cp -R "$ROOT/init.d/63-omnigent" "$repo/init.d/"
 cp "$ROOT/user/init.sh" "$repo/user/"
+sed 's/if \[\[ \$EUID -ne 0 \]\];/if [[ ${OMNIGENT_TEST_ROOT_ID:-0} != 1 ]];/' "$ROOT/init.sh" > "$repo/init.sh"
 cp "$ROOT/user/init.d/lib/common.sh" "$repo/user/init.d/lib/"
-cp "$ROOT/init.d/lib/conf.sh" "$repo/init.d/lib/"
+cp "$ROOT/init.d/lib/conf.sh" "$ROOT/init.d/lib/common.sh" "$ROOT/init.d/lib/user.sh" "$ROOT/init.d/lib/env.sh" "$repo/init.d/lib/"
 cp "$ROOT/example.bootstrap.conf.yml" "$repo/"
 export TEST_BIN="$scratch/bin" PATH="$scratch/bin:/usr/bin:/bin"
-for cmd in uv python systemctl ss systemd-analyze loginctl tmux bwrap caddy-route firewall-rule timeout date; do
-  cp "$ROOT/user/init.d/45-omnigent/tests/mock" "$TEST_BIN/$cmd"
+for cmd in uv python systemctl ss systemd-analyze loginctl tmux bwrap caddy-route firewall-rule timeout date id runuser apt-get; do
+  cp "$ROOT/init.d/63-omnigent/tests/mock" "$TEST_BIN/$cmd"
   chmod +x "$TEST_BIN/$cmd"
 done
 export TEST_LOG="$scratch/log" BOOTSTRAP_CONFIG_FILE="$repo/bootstrap.conf.yml"
@@ -27,8 +29,8 @@ reset() {
   cp "$TEST_BIN/python" "$HOME/.nvm/versions/node/v22.1.0/bin/node"
   printf 'capabilities:\n  omnigent: true\nversions:\n  python: "3.13"\n' > "$BOOTSTRAP_CONFIG_FILE"
   : > "$TEST_LOG"
-  unset MISSING_PYTHON OLD_PYTHON BUS_FAIL INSTALL_FAIL VERIFY_FAIL PACKAGE_CHANGE FRAGMENT DROPINS LISTENER POST_LISTENER ACTIVE START_FAIL RENDER_FAIL CONF_PROVIDERS OMNIGENT_CENTRAL_JSON OMNIGENT_CADDY_ROUTE OMNIGENT_FIREWALL_RULE OMNIGENT_CADDY_PREPARE
-  unset TOPOLOGY_JSON TOPOLOGY_FAIL FIREWALL_JSON FIREWALL_FAIL FIREWALL_NOW FIREWALL_FAIL_CALL ROUTES_JSON ROUTES_FAIL ROUTES_FAIL_CALL ROUTES_DELAY DATE_TICK
+  unset MISSING_PYTHON OLD_PYTHON BUS_FAIL INSTALL_FAIL VERIFY_FAIL PACKAGE_CHANGE FRAGMENT DROPINS LISTENER POST_LISTENER ACTIVE START_FAIL RENDER_FAIL CONF_PROVIDERS OMNIGENT_CENTRAL_JSON OMNIGENT_CADDY_ROUTE OMNIGENT_FIREWALL_RULE
+  unset TOPOLOGY_JSON TOPOLOGY_FAIL FIREWALL_JSON FIREWALL_FAIL FIREWALL_NOW FIREWALL_FAIL_CALL ROUTES_JSON ROUTES_FAIL ROUTES_FAIL_CALL ROUTES_DELAY DATE_TICK PREREQUISITE_FAIL FIREWALL_REGISTRY_JSON FIREWALL_REGISTER_FAIL ROUTE_REGISTER_FAIL ROUTE_REGISTRY_JSON
   mkdir -p "$scratch/central"
   : > "$scratch/central/placeholder"
   export OMNIGENT_CENTRAL_JSON="$scratch/central/central.json"
@@ -40,13 +42,15 @@ reset() {
   FIREWALL_JSON='{"version":1,"app":"omnigent","status":"protected","authoritative":true,"observed_at":0,"policy":{"version":1,"app":"omnigent","owner":"bootstrap","purpose":"caddy_host_backend","protocol":"tcp","port":6767,"ingress_interface":"br-edge","allowed_sources":["172.24.0.2/32"]},"tombstone":false,"caller_identity":{"address":"172.24.0.2","interface":"br-edge"},"pending_journal":false}'
   FIREWALL_JSON="$(/usr/bin/python3 -c 'import json,sys,time; value=json.loads(sys.argv[1]); value["observed_at"]=int(time.time()); print(json.dumps(value))' "$FIREWALL_JSON")"
   export FIREWALL_JSON FIREWALL_NOW=1
+  FIREWALL_REGISTRY_JSON="$(/usr/bin/python3 -c 'import json,sys; value=json.loads(sys.argv[1]); print(json.dumps({"version":1,"status":"converged","authoritative":True,"pending_journal":False,"desired":{"apps":{value["app"]:{"policy":value["policy"],"tombstone":False}}}}))' "$FIREWALL_JSON")"
+  export FIREWALL_REGISTRY_JSON
   export ROUTES_JSON='{"status":"effective","pending_recovery":false,"pending_provision":false,"routes":[{"app":"omnigent","version":1,"intent":"private","hostname":"omni.example.invalid","allowed_sources":["100.64.0.0/10"],"upstream":{"transport":"host_tcp","host":"172.17.0.1","port":6767}}]}'
   export ACTIVE=0
 }
 fail() { echo "FAIL: $* ($scratch/output)" >&2; exit 1; }
 run() {
   local expected="$1" status=0; shift
-  bash "$repo/user/init.d/45-omnigent/run.sh" > "$scratch/output" 2>&1 || status=$?
+  bash "$repo/init.d/63-omnigent/user-run.sh" > "$scratch/output" 2>&1 || status=$?
   if [[ "$expected" == ok ]]; then [[ "$status" == 0 ]] || fail 'unexpected failure'; else [[ "$status" != 0 ]] || fail 'unexpected success'; fi
   checks=$((checks + 1))
 }
@@ -117,7 +121,7 @@ reset; export POST_LISTENER='LISTEN 0 128 0.0.0.0:6767 0.0.0.0:* users:(("omni",
 for flag in false omitted; do
   reset; printf 'capabilities:\n' > "$BOOTSTRAP_CONFIG_FILE"
   [[ "$flag" == omitted ]] || printf '  omnigent: false\n' >> "$BOOTSTRAP_CONFIG_FILE"
-  bash "$repo/user/init.sh" 45-omnigent > "$scratch/output" 2>&1 || fail 'runner skip failed'
+  OMNIGENT_TEST_ROOT_ID=1 bash "$repo/init.sh" 63-omnigent > "$scratch/output" 2>&1 || fail 'root runner skip failed'
   has "$scratch/output" 'capability not enabled'; [[ ! -s "$TEST_LOG" ]] || fail 'skip invoked tool'; checks=$((checks + 1))
 done
 reset; export START_FAIL=1; run bad
@@ -159,7 +163,7 @@ for mode in auto required; do
   has "$unit" 'ExecStartPre=/usr/bin/python3'
   has "$unit" 'gate --hostname omni.example.invalid --bind 172.17.0.1 --port 6767'
   has "$unit" '--route-app omnigent --firewall-app omnigent'
-  /usr/bin/python3 "$repo/user/init.d/45-omnigent/caddy_preflight.py" gate \
+  /usr/bin/python3 "$repo/init.d/63-omnigent/caddy_preflight.py" gate \
     --hostname omni.example.invalid --bind 172.17.0.1 --port 6767 \
     --route-app omnigent --firewall-app omnigent --caddy-route "$TEST_BIN/caddy-route" \
     --firewall-rule "$TEST_BIN/firewall-rule" || fail 'integrated ExecStartPre guard failed'
@@ -171,14 +175,19 @@ has "$scratch/output" 'exactly'; absent "$TEST_LOG" 'tool install'
 reset; central_present; printf 'omnigent:\n  caddy:\n    hostname: 192.0.2.10\n' >> "$BOOTSTRAP_CONFIG_FILE"; run bad; absent "$TEST_LOG" 'tool install'
 reset; central_present; printf 'omnigent:\n  caddy:\n    hostname: 2001:db8::10\n' >> "$BOOTSTRAP_CONFIG_FILE"; run bad; absent "$TEST_LOG" 'tool install'
 reset; central_present; integrated_conf; export TOPOLOGY_FAIL=1; run bad; absent "$TEST_LOG" 'tool install'
-# Preparation is policy-only, atomic, idempotent and requires integrated mode.
-reset; central_present; integrated_conf; export OMNIGENT_CADDY_PREPARE=1; run ok
-policy="$HOME/.local/state/omnigent/caddy/private-route.json"
-has "$policy" '"hostname": "omni.example.invalid"'; has "$policy" '"host": "172.17.0.1"'; has "$policy" '"100.64.0.0/10"'
-[[ ! -e "$HOME/.config/systemd/user/omnigent.service" ]] || fail 'preparation wrote unit'
+# Selection preflight is read-only apart from creating the user scratch dir.
+reset; central_present; integrated_conf
+bash "$repo/init.d/63-omnigent/user-run.sh" preflight > "$scratch/output" 2>&1 || fail 'selection preflight failed'
+has "$scratch/output" 'OMNIGENT_HOST=172.17.0.1'; has "$scratch/output" 'OMNIGENT_INTEGRATED=true'
+[[ ! -e "$HOME/.config/systemd/user/omnigent.service" ]] || fail 'preflight wrote unit'
 absent "$TEST_LOG" 'tool install'; absent "$TEST_LOG" render_config.py; absent "$TEST_LOG" daemon-reload; absent "$TEST_LOG" ' start '
-mtime="$(stat -c %Y "$policy")"; run ok; [[ "$(stat -c %Y "$policy")" == "$mtime" ]] || fail 'unchanged preparation rewrote policy'
-reset; central_present; integrated_conf; run ok; export ACTIVE=1 LISTENER='LISTEN 0 128 172.17.0.1:6767 0.0.0.0:* users:(("omni",pid=123,fd=3))' OMNIGENT_CADDY_PREPARE=1
+checks=$((checks + 1))
+# A marked unit from retired user 45 is adopted only at the same live endpoint.
+reset; mkdir -p "$HOME/.config/systemd/user"
+printf '# bootstrap-managed: user/init.d/45-omnigent\n[Service]\nExecStart=%s/.local/bin/omni server --host 127.0.0.1 --port 6767\n' "$HOME" > "$HOME/.config/systemd/user/omnigent.service"
+export ACTIVE=1 LISTENER='LISTEN 0 128 127.0.0.1:6767 0.0.0.0:* users:(("omni",pid=123,fd=3))'
+run ok; has "$HOME/.config/systemd/user/omnigent.service" '# bootstrap-managed: init.d/63-omnigent'; has "$TEST_LOG" restart
+reset; central_present; integrated_conf; run ok; export ACTIVE=1 LISTENER='LISTEN 0 128 172.17.0.1:6767 0.0.0.0:* users:(("omni",pid=123,fd=3))'
 json_change TOPOLOGY_JSON 'value["default_bridge_gateway"]="172.17.0.9"; value["host_gateway"]="172.17.0.9"'
 : > "$TEST_LOG"; run bad; has "$scratch/output" 'differs from selected'; absent "$TEST_LOG" 'tool install'
 # Fresh protection requires exact app/port/interface/caller/source identity.
@@ -238,7 +247,7 @@ checks=$((checks + 1))
 # Direct renderer scenarios with the real omnigent tool interpreter, when present.
 real_python="$REAL_HOME/.local/share/uv/tools/omnigent/bin/python"
 if [[ -x "$real_python" ]]; then
-  "$real_python" -m unittest discover -s "$ROOT/user/init.d/45-omnigent/tests" -p 'test_regressions.py' || fail 'renderer/preflight regressions failed'
+  "$real_python" -m unittest discover -s "$ROOT/init.d/63-omnigent/tests" -p 'test_regressions.py' || fail 'renderer/preflight regressions failed'
   direct="$scratch/direct"
   mkdir -p "$direct"
   cat > "$direct/conf.yml" <<'EOF'
@@ -268,7 +277,7 @@ EOF
   render() {
     env -u AZURE_OPENAI_API_KEY -u AZURE_OPENAI_BASE_URL \
       -u OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME -u OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD \
-      "$real_python" "$ROOT/user/init.d/45-omnigent/render_config.py" \
+      "$real_python" "$ROOT/init.d/63-omnigent/render_config.py" \
       --bootstrap-conf "$direct/conf.yml" --config "$direct/config.yaml" \
       --env-file "$direct/env" --dotenv "$direct/.env" --state "$direct/state"
   }
@@ -311,7 +320,7 @@ EOF
   printf 'OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME=test-admin\nOMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD=test-password\n' > "$direct/admin/.env"
   admin_render() {
     env -u OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME -u OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD \
-      "$real_python" "$ROOT/user/init.d/45-omnigent/render_config.py" \
+      "$real_python" "$ROOT/init.d/63-omnigent/render_config.py" \
       --bootstrap-conf "$direct/admin/conf.yml" --config "$direct/admin/config.yaml" \
       --env-file "$direct/admin/env" --dotenv "$direct/admin/.env" --state "$direct/admin/state"
   }
@@ -334,10 +343,6 @@ EOF
 else
   echo 'SKIP: real omnigent tool interpreter unavailable; direct renderer scenarios skipped'
 fi
-reset
-mv "$repo/$(hostname).conf.yml" "$scratch/previous-host.conf.yml"
-bash "$repo/user/init.sh" 45-omnigent > "$scratch/output" 2>&1 || fail 'enabled runner failed'
-has "$TEST_LOG" 'tool install'; checks=$((checks + 1))
 for values in defaults configured empty; do
   reset
   case "$values" in
@@ -348,4 +353,76 @@ for values in defaults configured empty; do
   actual="$(bash -c '. "$1"; printf "%s:%s" "$(get_omnigent_conf host "")" "$(get_omnigent_conf port 6767)"' bash "$repo/init.d/lib/conf.sh")"
   [[ "$actual" == "$expected" ]] || fail 'getter parsing/default mismatch'; checks=$((checks + 1))
 done
+
+# Root orchestration uses the real runner and step with a mocked runuser/root
+# boundary. No privileged command, real service or host registration is used.
+if [[ -f "$repo/$(hostname).conf.yml" ]]; then
+  mv "$repo/$(hostname).conf.yml" "$scratch/previous-host.conf.yml"
+fi
+run_root() {
+  local expected="$1" status=0
+  env OMNIGENT_TEST_ROOT_ID=1 OMNIGENT_TEST_MODE=1 \
+    OMNIGENT_TEST_DEPLOY_HOME="$HOME" OMNIGENT_TEST_PATH="$PATH" \
+    OMNIGENT_TEST_RUNTIME_DIR="$scratch/runtime" \
+    OMNIGENT_TEST_STATE_DIR="$scratch/state-${HOME##*/}" \
+    BOOTSTRAP_USER="$REAL_USER" \
+    bash "$repo/init.sh" 63-omnigent > "$scratch/output" 2>&1 || status=$?
+  if [[ "$expected" == ok ]]; then [[ "$status" == 0 ]] || fail 'unexpected root failure'; else [[ "$status" != 0 ]] || fail 'unexpected root success'; fi
+  checks=$((checks + 1))
+}
+[[ ! -e "$ROOT/init.d/08-omnigent-deps" && ! -e "$ROOT/user/init.d/45-omnigent" ]] || fail 'retired Omnigent steps remain'
+reset; run_root ok
+has "$TEST_LOG" '20-python/run.sh'; has "$TEST_LOG" '35-node/run.sh'
+has "$TEST_LOG" "deploy-home=$HOME"; has "$TEST_LOG" 'user-run.sh preflight'; has "$TEST_LOG" 'user-run.sh install'
+/usr/bin/python3 - "$TEST_LOG" <<'EOF' || fail 'root orchestration order'
+import sys
+text = open(sys.argv[1]).read()
+positions = [text.index(value) for value in ("20-python/run.sh", "35-node/run.sh", "user-run.sh preflight", "user-run.sh install")]
+assert positions == sorted(positions)
+EOF
+absent "$TEST_LOG" 'caddy-route topology'; absent "$TEST_LOG" 'firewall-rule add'; absent "$TEST_LOG" 'register-private'
+[[ "$(stat -c %u "$HOME/.config/systemd/user/omnigent.service")" == "$(/usr/bin/id -u "$REAL_USER")" ]] || fail 'unit not owned by deploy user'
+for prerequisite in 20 35; do
+  reset; export PREREQUISITE_FAIL="$prerequisite"; run_root bad
+  absent "$TEST_LOG" 'tool install'; absent "$TEST_LOG" 'caddy-route topology'; absent "$TEST_LOG" 'firewall-rule add'
+done
+reset; central_present; integrated_conf; run_root ok
+has "$TEST_LOG" 'firewall-rule validate omnigent'; has "$TEST_LOG" 'firewall-rule preview omnigent'
+has "$TEST_LOG" 'validate-private omnigent'; has "$TEST_LOG" 'firewall-rule add omnigent'; has "$TEST_LOG" 'register-private omnigent'
+/usr/bin/python3 - "$TEST_LOG" <<'EOF' || fail 'firewall/route/activation ordering'
+import sys
+text = open(sys.argv[1]).read()
+positions = [text.index(value) for value in ("firewall-rule validate", "validate-private", "firewall-rule add", "register-private", "user-run.sh install")]
+assert positions == sorted(positions)
+assert "user-run.sh install" in text[text.index("register-private"):]
+EOF
+state="$scratch/state-${HOME##*/}"
+has "$state/omnigent.private-route.json" '"100.64.0.0/10"'; has "$state/omnigent.firewall.json" '"caddy_host_backend"'
+[[ "$(stat -c %a "$state/omnigent.private-route.json")" == 600 && "$(stat -c %a "$state/omnigent.firewall.json")" == 600 ]] || fail 'policy artifact modes'
+export ACTIVE=1 LISTENER='LISTEN 0 128 172.17.0.1:6767 0.0.0.0:* users:(("omni",pid=123,fd=3))'
+: > "$TEST_LOG"; run_root ok; absent "$TEST_LOG" daemon-reload; absent "$TEST_LOG" 'restart omnigent.service'
+for failure in firewall route; do
+  reset; central_present; integrated_conf
+  if [[ "$failure" == firewall ]]; then export FIREWALL_REGISTER_FAIL=1; else export ROUTE_REGISTER_FAIL=1; fi
+  run_root bad; absent "$TEST_LOG" 'tool install'; absent "$TEST_LOG" 'start omnigent.service'; absent "$TEST_LOG" 'caddy-route deny'; absent "$TEST_LOG" deregister
+  [[ ! -e "$HOME/.config/systemd/user/omnigent.service" ]] || fail "unit written after $failure registration failure"
+done
+reset; central_present; integrated_conf; export ROUTE_REGISTER_FAIL=1; run_root bad
+has "$TEST_LOG" 'firewall-rule add omnigent'; absent "$TEST_LOG" 'tool install'
+reset; central_present; integrated_conf; export FIREWALL_FAIL_CALL=1; run_root bad
+absent "$TEST_LOG" 'tool install'; absent "$TEST_LOG" 'start omnigent.service'
+# Existing tombstones/denied routes and pending recovery refuse before add.
+reset; central_present; integrated_conf
+json_change FIREWALL_REGISTRY_JSON 'value["desired"]["apps"]["omnigent"]["tombstone"]=True'
+run_root bad; absent "$TEST_LOG" 'firewall-rule add'; absent "$TEST_LOG" 'tool install'
+reset; central_present; integrated_conf; export ROUTE_REGISTRY_JSON="$ROUTES_JSON"
+json_change ROUTE_REGISTRY_JSON 'value["routes"][0]["intent"]="deny"'
+run_root bad; absent "$TEST_LOG" 'firewall-rule add'; absent "$TEST_LOG" 'tool install'
+reset; central_present; integrated_conf; export ROUTE_REGISTRY_JSON="$ROUTES_JSON"
+json_change ROUTE_REGISTRY_JSON 'value["pending_recovery"]=True'
+run_root bad; absent "$TEST_LOG" 'firewall-rule add'; absent "$TEST_LOG" 'tool install'
+# A fresh route may complete after an already matching firewall registration.
+reset; central_present; integrated_conf; export ROUTE_REGISTRY_JSON='{"status":"effective","pending_recovery":false,"pending_provision":false,"routes":[]}'
+run_root ok; has "$TEST_LOG" 'register-private omnigent'; has "$TEST_LOG" 'tool install'
+
 echo "PASS: $checks isolated scenarios; scratch retained at $scratch"

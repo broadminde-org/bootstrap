@@ -64,13 +64,15 @@ install just the prerequisite from a root shell in the bootstrap repository:
 ```
 
 Expected result: `/usr/local/sbin/firewall-rule` and its systemd units are
-installed, with no units enabled or firewall mutation. Public Caddy provisioning
+installed. With running central Caddy or an existing registry, the step also
+initializes/reconciles the registry, configures caller identity, enables the
+reconciliation timer/status socket, and mutates only the owned nftables table;
+fresh non-Caddy hosts defer registry activation. Public Caddy provisioning
 only warns if the CLI is absent; private startup refuses an absent or unusable
-CLI. Before starting private listeners, the operator must also initialize the
-registry, configure caller identity and register policy using
+CLI. Before starting private listeners, the operator must register policy using
 `init.d/62-firewall-rule/OPERATIONS.md`, verify exact live protection, and establish
-the matching effective source-gated private Caddy route. CLI installation is not
-startup authorization.
+the matching effective source-gated private Caddy route. CLI installation or
+registry convergence is not startup authorization.
 
 On the approved disposable host, record these non-secret diagnostics manually.
 Root shell commands are for the operator only; do not paste secret-bearing output.
@@ -92,9 +94,10 @@ before early accepts/conntrack, actual NetBird interface lifecycle, both familie
 no unprotected alternative publication/direct-routing path and retained SSH/access.
 These diagnostics alone do not prove continuity. Inspect sanitized Docker network
 and publication data manually without disclosing container environment/credentials.
-Do not deploy the untested source or grant broad sudo access. Step 62's installer
-is inert: it installs root-owned files/units but does not initialize policy, enable
-services, reload a daemon, mutate rules or start a backend.
+Do not deploy the untested source or grant broad sudo access. Step 62's
+provisioning scope is the shared firewall registry, its root-owned caller identity,
+the dedicated owned nftables table, and its reconciliation/inspection units; it
+never starts an application backend.
 
 ## Source Contracts
 
@@ -103,7 +106,7 @@ services, reload a daemon, mutate rules or start a backend.
 | `init.d/62-firewall-rule` | Versioned native TCP schema, root registry, atomic dedicated inet table, permanent deny tombstones |
 | `init.d/60-caddy/stack/bin/caddy_route.py` | Public/private intent, exact hostname ownership, terminal source-IP gate, full effective config and durable recovery |
 | `user/init.d/30-scripts/scripts/dev.d/private-preflight.mjs` | Explicit private frontend startup, live exact firewall and Caddy route checks, no automatic mutation |
-| `user/init.d/45-omnigent` | Loopback or verified native Omnigent backend; sanitized topology plus fresh exact firewall/route activation checks, policy-only preparation, no route/firewall mutation |
+| `init.d/63-omnigent` | Root prerequisite/registration orchestration and deploy-user loopback or verified native Omnigent backend; exact firewall-before-route registration, fresh activation gates and no root-owned application files |
 | `user/init.d/30-scripts/tests/private-dev-fixture` | Explicit Vite host/HMR config, API/WS and frontend counters, disposable probe |
 | `init.d/60-caddy/context.py` | Source docs/skills for user 60-caddy-context and root-generated discovery at /opt/infra/caddy/central.json |
 
@@ -186,7 +189,9 @@ npm run frontend
 The default is loopback-only local calibration, not Docker-Caddy reachability.
 For approved native-host staging, configure `PRIVATE_DEV_TRANSPORT=host_tcp`, an
 explicit numeric bind, both firewall app IDs and both private Caddy route IDs.
-Root status socket activation is manual. Both API and frontend must see fresh
+Root step 62 provisions the status socket and reconciliation timer when central
+Caddy or an existing registry is available; fresh non-Caddy hosts defer registry
+activation. Both API and frontend must see fresh
 authoritative root inspection and matching effective private Caddy identities
 before listening. Failed/missing inspection refuses; no cache or caller assertion
 substitutes for live protection. See fixture README for exact configuration keys.
@@ -209,14 +214,15 @@ exposure window. Do not activate until applicable operator lifecycle gates pass.
 
 Omnigent uses the same native-TCP protection contract but binds only the freshly
 probed default-bridge gateway, with exactly one overlay-wide (`100.64.0.0/10`)
-Caddy route and a caller-only `/32` firewall source. Its preparation command writes
-only the non-secret private route policy. Registration is root/operator staging;
-normal step 45 activation performs fresh topology/firewall/route checks before
-any tool/provider/unit mutation. FQDN/upstream changes need a new route app; port
-changes need new route and firewall apps. Deny the old route before stopping the
-old backend and retain tombstones. Active endpoint migration is never performed
-by restarting the unit. Exact commands and acceptance are in
-`omnigent/linux-deployment.md`.
+Caddy route and a caller-only `/32` firewall source. Root step 63 validates both
+policies, registers firewall protection before the private route, and requires a
+fresh topology/firewall/route gate before deploy-user installation and every
+start/restart. Standalone performs no registration. Partial registrations remain
+for diagnosis and retry; no automatic deny, deregistration or rollback occurs.
+FQDN/upstream changes need a new route app; port changes need new route and
+firewall apps. Deny the old route before stopping the old backend and retain
+tombstones. Active endpoint migration is never performed by restarting the unit.
+Exact commands and acceptance are in `omnigent/linux-deployment.md`.
 
 ## Offline Checks
 

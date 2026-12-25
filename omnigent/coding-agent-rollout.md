@@ -27,7 +27,7 @@ documentation is secondary and must be verified against the install.
 
 - Historical December 22 observations below are retained evidence, not a fresh
   runtime qualification. The legacy wildcard endpoint in `host-model.md` is
-  refused by current step 45; operator endpoint migration and acceptance under
+  refused by current root step 63; operator endpoint migration and acceptance under
   `linux-deployment.md` precede live rollout checks.
 - Server was installed and running in the December 22 snapshot.
 - 2026-12-22: declarative provider provisioning implemented (step 45 +
@@ -94,7 +94,7 @@ documentation is secondary and must be verified against the install.
 9. Backport validated configuration into provisioning where appropriate
    (compare-before-write; tracked example updated for any new config keys).
    Candidates: declarative `omnigent.server` conf key rendering `server:`
-   into config.yaml and local host enablement in step 45. Admin-seed env
+   into config.yaml and local host enablement in root step 63. Admin-seed env
    rendering is already implemented and covered by renderer regression tests.
 
 ## Blockers
