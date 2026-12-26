@@ -7,6 +7,7 @@ debug-with-logs
 go
 gpt-6-sol-execution-plans
 init-d
+omnigent
 package-version-lookup
 ponytail
 python
