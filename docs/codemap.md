@@ -207,22 +207,26 @@ dependency preparation is performed by the file helper.
 `kilo.json` and bootstrap `.kilocodeignore` remain create-once/user-maintained,
 with filename-only manual-merge notices. The JSONC migrator admits a bounded
 recognized structure, orders managed Bash and named seeded-server tool/resource
-denials after overlapping local allows, preserves unrelated permissions and
-sensitive-read prompts, validates the effective config and restores exact JSONC
-bytes/modes on failure. Ambiguous/conflicting structures receive screened manual
+denials after overlapping local allows, and preserves unrelated permissions and
+sensitive-read prompts. Validation is offline and structural only; the migrator
+never invokes a client, restores exact JSONC bytes/modes only after interrupted
+installation, and reports synchronization status without effective-client
+qualification. Ambiguous/conflicting structures receive screened manual
 merge guidance. These permissions do not prove visibility, connection state,
 arbitrary-server closure or an OS sandbox.
 
 ### Official-client permission configuration and evidence limits
 
-`37-kilo-settings/run.sh` uses the official client supplied by step 36, with no
-private capability gate or implicit client installation. File/selection/state
-preflight and JSONC structural preflight precede deployment writes; nvm/client
-availability checks remain. Config files deploy and receipt-owned retirement runs
-before create-once `kilo.json`, JSONC migration/validation, workspace ignore
-seeding and skill deployment. Client diagnostics from JSONC validation are neither
-relayed nor retained. The existing `kilo config check` command is unchanged; its
-availability on an identified official release is not established by stub tests.
+`37-kilo-settings/run.sh` performs offline file/structural synchronization only
+and never invokes the Kilo client: no nvm or client availability prerequisite
+remains. File/selection/state preflight and JSONC structural preflight precede
+deployment writes. Config files deploy and receipt-owned retirement runs before
+create-once `kilo.json`, JSONC structural migration, workspace ignore seeding
+and skill deployment. Effective-configuration validation (`kilo debug config`)
+is a separate operator action against the official client supplied by step 36;
+client diagnostics from any such validation are neither relayed nor retained by
+this step, and its availability on an identified official release is not
+established by stub tests.
 
 The three affected `_config/kilo/agents/*.md` files use documented YAML
 `permission` overrides. [Official permission rules](https://kilo.ai/docs/customize/agent-permissions)

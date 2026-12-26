@@ -43,6 +43,27 @@ contract below does not establish live acceptance.
 
 ### Native Codex Provisioning
 
+Optional `Azure_Kimi`/`Azure_Claude` entries declare `optional: true`, stripped
+before native parsing. The renderer skips missing/empty referenced inputs and
+removes previously owned skipped entries/env references without uninstalling
+CLIs. Invalid present configuration fails; GPT remains required. Its single
+readiness decision selects owned selected-nvm Pi installation for Kimi and
+emits `claude-native` for ready Claude. The helper validates the owned
+tool-bundled Claude SDK executable with an explicit-path version probe, then
+exposes a symlink at owned selected-nvm `bin/claude`. Missing/incompatible bundles
+and foreign existing CLIs/links refuse; no vendor/global install runs. Server and
+worker share the selected-nvm PATH. Native generic anthropic providers set
+`base_url` and `apiKeyHelper` in protected invocation settings, never global
+credential config. No first-party login is needed on the credential-ready
+configured path. Live Azure auth headers/model compatibility remain unproven.
+
+Approved scoped defaults leave Azure_AI `default: true`, set Azure_Claude
+`default: anthropic` and Azure_Kimi `default: pi`; Pi must not fall back to
+Claude. The main native Claude picker is distinct from the `claude-sdk` agent.
+New sessions explicitly select Azure_Claude and its deployment model, or Pi and
+its Kimi shortlist. Offline probes do not qualify native execution, model calls
+or live worker behavior. See `provider-provisioning.md`.
+
 The deploy-user phase uses the installed Omnigent tool interpreter and its
 `harness_cli_installed("openai")` compatibility gate. Compatible selected-nvm
 Codex installations are retained; otherwise `try_install_harness_cli("openai")`
@@ -328,6 +349,18 @@ the same host after the rerun, rather than a duplicate registration. Integrated
 enrollment must use the validated HTTPS endpoint; standalone uses its selected
 loopback endpoint. A running unit alone is not proof of a connected worker.
 Live step/rerun and UI confirmation remain unperformed operator acceptance.
+
+For native Claude/Pi acceptance, the operator runs the same step 63 command and
+reruns it from the repository root. Expected: `claude-native` readiness for
+credential-ready Azure_Claude, a compatible owned SDK target exposed at the
+selected-nvm `bin/claude`, the same selected-nvm PATH in server and worker, and
+the same connected worker after rerun. As the deploy user, inspect the link and
+unit PATH without printing credentials. In the UI, create new native Claude
+sessions explicitly selecting Azure_Claude/model and Pi sessions selecting the
+Kimi shortlist; confirm Pi does not fall back to Claude and the configured
+credential-ready path does not require first-party login. These checks are
+distinct from the SDK agent. Actual model calls must separately qualify Azure
+authentication headers and deployment-model compatibility; neither is proven.
 
 Operator integrated acceptance must additionally prove Caddy reachability and
 reserved caller identity; direct-backend denial on relevant interfaces/families,

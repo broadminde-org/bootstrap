@@ -91,6 +91,29 @@ rollback ordering. Missing prerequisites, user bus, discovery, protection,
 foreign unit or conflicting listener fails before activation. Native harness
 readiness (tmux 3.3+, bubblewrap) is reported separately from service state.
 Offline tests: `bash init.d/63-omnigent/tests/test-provisioning.sh`.
+
+Azure_Kimi and Azure_Claude support bootstrap-only `optional: true`: missing or
+empty referenced inputs skip provider and harness, while invalid present config
+fails. Skipped owned entries/env references are removed, installed CLIs retained.
+Ready Kimi provisions owned selected-nvm Pi; ready Claude emits `claude-native`.
+The helper validates the owned Omnigent tool's Claude SDK bundle by explicit-path
+version probe, then exposes its executable by symlink at owned selected-nvm
+`bin/claude`. Foreign existing CLIs/links and missing/incompatible bundles refuse;
+no vendor/global Claude installer runs. Server and worker use the same PATH.
+Native generic anthropic providers use `base_url` and `apiKeyHelper` in protected
+invocation settings, not global credential config. No first-party login is needed
+on the credential-ready configured path. Live Azure auth headers and model
+compatibility are not proven.
+
+Approved scoped defaults keep `Azure_AI: default: true`, set Azure_Claude's
+`default: anthropic` and Azure_Kimi's `default: pi`; Pi must not fall back to
+Claude. The main native Claude picker is distinct from the `claude-sdk` agent.
+Create new sessions explicitly selecting `Azure_Claude` and its deployment model,
+or Pi and its Kimi shortlist. Required GPT and unconditional Codex provisioning
+are unchanged. Operator step 63 and an idempotent rerun must verify the owned
+link, shared PATH, same connected worker and these explicit new-session choices;
+actual Pi/Claude model calls remain separate operator acceptance. See
+`omnigent/provider-provisioning.md`.
 Syntax/lint and this existing regression suite are offline checks only. Agents
 never run privileged provisioning; the operator must run step 63 and rerun it,
 then confirm the same connected local worker in the admin UI. Live acceptance
@@ -954,7 +977,7 @@ Every step in both tiers is designed to be safe to re-run:
 - `20-python` — checks uv's version and only uv-managed CPython; matching numeric major/minor/exact requests are reused without patch upgrades. Resolves Python `latest` from the selected uv's catalog after uv setup, with no hardcoded fallback.
 - `22-python-dev` — requires only `dev`; unpinned `uv tool install --upgrade` resolves Ruff against an explicit existing managed interpreter with Python downloads disabled and no `--force`. Already-current tools are not unnecessarily reinstalled; failures remain nonzero. Disabling `dev` leaves existing tools installed.
 - `36-kilo` — resolves `@kilocode/cli@latest` through npm, removes legacy native and nvm-local Kilo installs, and verifies the installed package version.
-- `37-kilo-settings` — deploys canonical agents, commands, rules, default skills and explicitly selected optional skills, preserving destination-only extras. Managed destination edits are overwritten on an approved deployment. Deselected installed optionals are reported and retained without refresh, not uninstalled. Per-file deployment receipts live outside loaded context at `~/.local/state/bootstrap/kilo-context/` (directory `0700`, files `0600`), advancing after each successful write/comparison. Roots, paths, manifests, selections and receipts are preflighted before deployment. Explicit retired files are deleted only when authentic deployment receipts identify unchanged content; modified files, unknown legacy ownership and nested extras are preserved. The step does not provision scratch directories or timers. Existing `kilo.json` and bootstrap `.kilocodeignore` remain user-maintained, with filename-only manual-merge notices, never raw diffs. Recognized JSONC receives managed instructions and ordered Bash/named seeded-MCP denials, with validation and exact JSONC-only rollback. Tool permissions, visibility and server connections are distinct; no startup or sandbox guarantee follows. Rollout is nontransactional: earlier file writes/receipts/retirement survive a later JSONC failure. Source edits are not live until separately approved rollout and operator-chosen reload; review the complete destination/receipt recovery set and verify fresh-session discovery.
+- `37-kilo-settings` — deploys canonical agents, commands, rules, default skills and explicitly selected optional skills, preserving destination-only extras. Managed destination edits are overwritten on an approved deployment. Deselected installed optionals are reported and retained without refresh, not uninstalled. Per-file deployment receipts live outside loaded context at `~/.local/state/bootstrap/kilo-context/` (directory `0700`, files `0600`), advancing after each successful write/comparison. Roots, paths, manifests, selections and receipts are preflighted before deployment. Explicit retired files are deleted only when authentic deployment receipts identify unchanged content; modified files, unknown legacy ownership and nested extras are preserved. The step does not provision scratch directories or timers. Existing `kilo.json` and bootstrap `.kilocodeignore` remain user-maintained, with filename-only manual-merge notices, never raw diffs. Recognized JSONC receives managed instructions and ordered Bash/named seeded-MCP denials through offline structural checks only; the step never invokes the client, and effective-configuration validation is a separate operator action. Tool permissions, visibility and server connections are distinct; no startup or sandbox guarantee follows. Rollout is nontransactional: earlier file writes/receipts/retirement survive a later JSONC failure. Source edits are not live until separately approved rollout and operator-chosen reload; review the complete destination/receipt recovery set and verify fresh-session discovery.
 
 - `39-playwright` — requires `dev`; installs `@playwright/test` into the deploy user's default nvm Node version if absent and restores missing browser binaries in `~/.cache/ms-playwright` without privilege escalation. Disabling `dev` does not remove prior installs.
 
@@ -1003,8 +1026,13 @@ the requirement before equivalent enforcement can be declared. Current official
 new-platform documentation is the configuration reference, not proof of support
 in every release. Tool availability, effective permission composition and runtime
 behavior require a separately authorized check against an identified official
-release with authentic receipts. The existing `kilo config check` invocation is
-retained; its availability and acceptance on that release remain unverified here.
+release with authentic receipts. Step 37 performs offline structural
+synchronization only and never invokes the client; effective-configuration
+validation is a separate operator action (`kilo debug config`) under separately
+authorized client execution, with raw output screened. Structural admission
+failures reject with manual-merge guidance; JSONC rollback covers only
+interrupted installation of the staged file. Successful synchronization is not
+permission-enforcement qualification.
 No source or stubbed-test result is live qualification or deployment authority.
 
 Private dev routing is tracked separately in
@@ -1021,13 +1049,14 @@ bash user/init.d/37-kilo-settings/tests/test-deployment.sh
 ```
 
 The policy test checks exact declarations/order and isolated JSONC migration. The
-deployment test operates on a copied repository and disposable HOME, with stubbed
-nvm and a client accepting only the existing JSONC validation command. It checks
-normal deployment without a capability API, preflight rejection before writes,
+deployment test operates on a copied repository and disposable HOME with a client
+stub that rejects any invocation. They check
+normal deployment without nvm or a client, preflight rejection before writes,
 agent copying, optional-skill retention/refresh, receipt-owned retirement,
-selected reverse import, JSONC-only rollback and screened validator diagnostics
-(including tracing). Neither invokes an installed Kilo client or proves matcher,
-permission enforcement, tool visibility or server connection behavior. These
+selected reverse import, offline JSONC migration with mode preservation, and
+idempotent unchanged/changed JSONC paths. Neither invokes an installed Kilo
+client or proves matcher, permission enforcement, tool visibility or server
+connection behavior. These
 scripts currently use GNU-style `sha256sum`, `stat -c` and migration utilities;
 stock macOS execution is not established. Do not install tools to run them under
 this bounded patch authorization.

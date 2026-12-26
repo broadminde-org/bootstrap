@@ -80,6 +80,25 @@ omnigent:
         wire_api: responses
         models:
           default: gpt-6.1-sol
+    Azure_Kimi:
+      optional: true
+      kind: gateway
+      default: pi
+      openai:
+        base_url: $AZURE_KIMI_BASE_URL
+        api_key_ref: env:AZURE_KIMI_API_KEY
+        wire_api: chat
+        models:
+          default: REPLACE_WITH_AZURE_KIMI_DEPLOYMENT_ID
+    Azure_Claude:
+      optional: true
+      kind: gateway
+      default: anthropic
+      anthropic:
+        base_url: $AZURE_CLAUDE_BASE_URL
+        api_key_ref: env:AZURE_CLAUDE_API_KEY
+        models:
+          default: REPLACE_WITH_AZURE_CLAUDE_DEPLOYMENT_ID
     ollama:
       kind: local
       openai:
@@ -96,6 +115,71 @@ Provider entries use omnigent's native family-block schema (`openai:`,
 `cli-config`, and `bedrock` require interactive setup and are rejected.
 `api_key_ref` must be `env:VAR` (keychain refs are interactive-only).
 
+### Optional Azure Kimi and Claude
+
+The user chose to add placeholders first and supply API keys later. The tracked
+example keeps these entries commented out with synthetic endpoints; the YAML
+above illustrates their eventual shape, not an activation instruction. Keep
+`Azure_AI` and its `default: true` GPT path unchanged. Approved scoped defaults
+are Azure_Claude `default: anthropic` and Azure_Kimi `default: pi`; Pi must not
+fall back to Claude. `models.default` selects a model within that provider, not
+a global default. These approved defaults do not activate commented placeholders.
+
+- `AZURE_KIMI_BASE_URL`: the deployment's OpenAI Chat-compatible API base, e.g.
+  `https://azure-kimi.example.invalid/openai/v1/`. Use the base supplied for the
+  actual Azure deployment, not a full `/chat/completions` operation URL. Kimi
+  requires `wire_api: chat` and a Chat-compatible Pi or OpenAI Agents SDK
+  harness, **not Codex** (the existing GPT Responses/Codex path is separate).
+- `AZURE_CLAUDE_BASE_URL`: the native Claude anthropic API base, e.g.
+  `https://azure-claude.example.invalid/anthropic`. The base ends in
+  `/anthropic`, not `/messages` or `/openai/v1/`. Use the `anthropic` family
+  for the main native Claude picker, distinct from the `claude-sdk` agent;
+  do not add OpenAI's `wire_api` field.
+- Replace both `REPLACE_WITH_AZURE_*_DEPLOYMENT_ID` values with the actual
+  deployment IDs accepted by the respective endpoint, not guessed model names.
+  `AZURE_KIMI_API_KEY` and `AZURE_CLAUDE_API_KEY` are names only; no key values
+  are included in these templates. Endpoint variables are optional alternatives
+  to literal non-secret bases in the supported bootstrap configuration.
+
+`optional: true` is bootstrap-only boolean metadata, stripped before native
+parsing. Schema errors and present invalid endpoints/values fail. Missing or
+empty referenced endpoint/key values skip the whole optional provider with
+provider/variable names only; required providers (including GPT) remain strict.
+Previously owned skipped providers are removed and their env references omitted;
+unmanaged providers and installed CLIs remain. The renderer emits one readiness
+decision consumed by user-run, with no second dotenv parser.
+
+Ready `Azure_Kimi` provisions Pi through Omnigent's installed harness API, only
+within the owned selected-nvm npm prefix/package; foreign binaries, destination
+ancestors and installer-contract drift refuse. Compatible Pi is retained and
+fresh uncached compatibility is checked after any install. Ready `Azure_Claude`
+emits `claude-native`. The helper reuses the deploy-user-owned `claude-agent-sdk`
+bundled executable under the Omnigent tool environment, validates its supported
+Claude version range with an explicit-path probe, then exposes a symlink at the
+owned selected-nvm `bin/claude`. Foreign existing CLIs/links refuse, rather than
+being adopted or overwritten. No vendor curl installer or global Claude install
+runs. Missing/incompatible SDK bundles fail clearly and require operator tool
+provisioning. Server and worker use the same selected-nvm PATH.
+
+The native generic anthropic provider sets `base_url` and `apiKeyHelper` in
+protected invocation settings, not global credential configuration. The
+credential-ready configured path needs no first-party login. Explicit-path
+version readiness does not prove live Azure authentication headers or deployment
+model compatibility; both remain unproven. Codex provisioning stays unconditional
+and unchanged.
+
+The main native Claude picker is not the `claude-sdk` agent: reusing the SDK's
+bundled executable supplies the native CLI, not SDK-agent session selection.
+Create new sessions explicitly selecting `Azure_Claude` and the configured
+deployment model; for Pi, explicitly choose from the Kimi shortlist, with no
+fallback to Claude. Existing sessions do not establish these new selections.
+Operator acceptance from the repository root runs `sudo ./init.sh 63-omnigent`
+and reruns the same command. Verify `claude-native` readiness, the compatible
+owned bundle/link, shared server/worker PATH, unchanged worker identity and
+connectivity, and explicit new-session picker/shortlist behavior without
+first-party login on the credential-ready path. Actual Pi/Claude model calls and
+Azure auth-header/model compatibility remain separate live operator checks.
+
 Secrets: only env-var **names** in the tracked/example config; values come
 from the `.env` adjacent to the runner-pinned bootstrap config (parsed, never
 shell-sourced; first duplicate assignment wins) or the process environment.
@@ -105,7 +189,7 @@ name across providers and renders a single gitignored environment file at
 `omnigent.service` via `EnvironmentFile=-%h/.omnigent/env`. This satisfies
 the deferred requirement in `linux-deployment.md` that credential
 configuration explicitly account for the service environment. Missing env
-values fail loudly, listing the needed `.env` keys before any provider or
+values for required providers fail loudly, listing the needed `.env` keys before any provider or
 environment-file mutation; no unresolved provider entries are rendered.
 For bootstrap-owned providers, `base_url` references are expanded into literal
 non-secret endpoints in the generated config, so native terminals need not inherit
@@ -135,7 +219,8 @@ it as the deploy user through a scrubbed environment because it touches `$HOME`)
    the process environment or the `.env` adjacent to the runner-pinned bootstrap
    config (parsed, never sourced; `OMNIGENT_<VAR>` fallback honored). Root 63
    deliberately forwards no inherited secret environment values, so its supported
-   entry point uses the adjacent `.env`. Missing names fail loudly.
+    entry point uses the adjacent `.env`. Missing required names fail loudly;
+    optional entries with missing names skip provider and harness provisioning.
 4. Deep-merges owned entries into `~/.omnigent/config.yaml` preserving all
    unrelated content; validates the merged result with omnigent's own
    parser (`onboarding.provider_config`) in a scratch config home before
