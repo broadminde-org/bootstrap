@@ -13,6 +13,7 @@ set -euo pipefail
 
 step_dir="$(cd "$(dirname "$0")" && pwd)"
 preflight="$step_dir/caddy_preflight.py"
+acme_dns="$step_dir/acme_dns.py"
 user_run="$step_dir/user-run.sh"
 test_mode="${OMNIGENT_TEST_MODE:-0}"
 [[ "$test_mode" == 0 || "$test_mode" == 1 ]] || { echo 'ERROR: OMNIGENT_TEST_MODE must be 0 or 1.' >&2; exit 1; }
@@ -62,7 +63,7 @@ if [[ "$test_mode" == 1 ]]; then
     ACTIVE START_FAIL RENDER_FAIL CONF_PROVIDERS TOPOLOGY_JSON TOPOLOGY_FAIL \
     FIREWALL_JSON FIREWALL_FAIL FIREWALL_NOW FIREWALL_FAIL_CALL ROUTES_JSON \
     ROUTES_FAIL ROUTES_FAIL_CALL ROUTES_DELAY DATE_TICK PREREQUISITE_FAIL \
-    FIREWALL_REGISTRY_JSON FIREWALL_REGISTER_FAIL ROUTE_REGISTER_FAIL ROUTE_REGISTRY_JSON; do
+    FIREWALL_REGISTRY_JSON FIREWALL_REGISTER_FAIL ROUTE_REGISTER_FAIL ROUTE_REGISTRY_JSON OMNIGENT_UFW; do
     [[ -z "${!name+x}" ]] || deploy_extra+=("$name=${!name}")
   done
 fi
@@ -138,17 +139,29 @@ fi
 
 caddy_route=/usr/local/bin/caddy-route
 firewall_rule=/usr/local/sbin/firewall-rule
+ufw=/usr/sbin/ufw
+acme_config=/opt/infra/caddy/acmedns.json
 if [[ "$test_mode" == 1 ]]; then
   caddy_route="${OMNIGENT_CADDY_ROUTE:-$caddy_route}"
   firewall_rule="${OMNIGENT_FIREWALL_RULE:-$firewall_rule}"
+  ufw="${OMNIGENT_UFW:-$ufw}"
+  acme_config="${OMNIGENT_ACME_CONFIG:-$acme_config}"
 fi
-[[ -x "$caddy_route" && -x "$firewall_rule" ]] || die 'Integrated mode requires installed caddy-route and firewall-rule CLIs.'
+[[ -x "$caddy_route" && -x "$firewall_rule" && -x "$ufw" ]] || die 'Integrated mode requires installed caddy-route, firewall-rule and ufw CLIs.'
 
 # Fresh root-side discovery is independent of the user preflight observation.
 topology_json="$(timeout 20s "$caddy_route" topology --json)" || die 'Fresh root Caddy topology inspection failed.'
 topology="$(python3 "$preflight" topology --topology "$topology_json")" || die 'Root Caddy topology is inconsistent.'
 gateway="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gateway"])' "$topology")"
+caddy_address="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["caddy_address"])' "$topology")"
+caddy_interface="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["caddy_interface"])' "$topology")"
 [[ "$gateway" == "$host" ]] || die 'Caddy gateway changed between user and root preflight; retry without activating.'
+
+dns_report=(--hostname "$hostname" --acme-config "$acme_config")
+if [[ "$test_mode" == 1 ]]; then
+  dns_report+=(--mock-status "${OMNIGENT_TEST_DNS_STATUS:-present}")
+fi
+python3 "$acme_dns" "${dns_report[@]}" || die 'Integrated acme-dns credentials are missing or invalid; no route was registered.'
 
 if [[ "$test_mode" == 1 ]]; then
   install -d -m 0700 "$state_dir"
@@ -201,10 +214,23 @@ python3 "$preflight" registration --hostname "$hostname" --bind "$host" --port "
 # Failure after either mutation intentionally leaves protection registered for
 # diagnosis and retry. Never deny/deregister automatically during partial work.
 "$firewall_rule" add "$firewall_app" "$firewall_policy" >/dev/null || die 'Firewall registration failed; Omnigent was not installed or activated.'
+ufw_state="$(timeout 10s "$ufw" status numbered | python3 "$preflight" ufw \
+  --app "$firewall_app" --bind "$host" --port "$port" --topology "$topology_json")" || \
+  die 'UFW is inactive, unavailable, or its managed Omnigent allowance is drifted.'
+case "$ufw_state" in
+  present) ;;
+  absent)
+    "$ufw" allow in on "$caddy_interface" from "$caddy_address" to "$host" \
+      port "$port" proto tcp comment "bootstrap Omnigent Caddy backend $firewall_app" >/dev/null || \
+      die 'UFW Caddy-to-Omnigent allowance failed; firewall protection was retained.'
+    ;;
+  *) die 'Unexpected UFW allowance inspection result.' ;;
+esac
 "$caddy_route" register-private "$route_app" "$route_policy" || die 'Private route registration failed; firewall protection was retained and Omnigent was not activated.'
 python3 "$preflight" gate --hostname "$hostname" --bind "$host" --port "$port" \
   --route-app "$route_app" --firewall-app "$firewall_app" --caddy-route "$caddy_route" \
-  --firewall-rule "$firewall_rule" || die 'Post-registration protection gate failed; Omnigent was not activated.'
+  --firewall-rule "$firewall_rule" --ufw "$ufw" || die 'Post-registration protection gate failed; Omnigent was not activated.'
 
 run_as_deploy bash "$user_run" install
+python3 "$acme_dns" "${dns_report[@]}" || die 'Cannot recheck the Omnigent DNS-01 public delegation after activation.'
 echo '63-omnigent: integrated server provisioned; live HTTPS, packet-path, persistence and reboot acceptance remain operator milestones.'

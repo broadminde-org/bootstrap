@@ -222,9 +222,14 @@ when Caddy obtains a more-specific certificate.
 
 Per-site TLS policies are preserved at registration and reconcile. Subject-scoped
 DNS-01 policies keep their `subjects`, the global issuer's `email`/`ca` identity
-is injected into their ACME issuers, both non-DNS challenges are explicitly
-disabled on every accepted ACME issuer, and subject policies are ordered ahead of
-the subject-less default. An explicit ACME policy without acme-dns DNS-01, or with an
+is injected into their ACME issuers, and subject policies are ordered ahead of
+the subject-less default. Caddy's auto-HTTPS adapter can emit an empty private
+subject policy; merge explicitly gives that policy the global DNS-01 issuer so
+it cannot suppress the default and fall back to HTTP/TLS-ALPN. Both fallback
+challenges must be absent or explicitly disabled on accepted ACME issuers; the
+central template explicitly disables both. The compiler does not synthesize
+adapter-unstable `disabled` objects for policies that already contain only DNS.
+An explicit ACME policy without acme-dns DNS-01, or with an
 enabled `http` or `tls_alpn` challenge, conflicts with the central no-fallback
 contract: registration/reconciliation fails with an actionable error rather than
 rewriting that policy. Non-ACME intentional policies remain supported. Only the

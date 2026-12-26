@@ -432,6 +432,37 @@ def objects(state: dict) -> list[dict]:
             *[{"rule": rule} for rule in rules(state)]]
 
 
+def compatible_objects(live: list[dict] | None, desired: list[dict]) -> bool:
+    """Tolerate only NetBird's known external-chain compatibility insertions.
+
+    The operator accepts its wt0 INPUT bypass under NetBird ACLs. Counter values
+    vary with traffic; every other foreign object still causes drift/refusal.
+    """
+    if live is None:
+        return desired is None
+    candidates = [
+        {"family": "inet", "table": TABLE, "chain": "input",
+         "expr": [match({"meta": {"key": "iifname"}}, "wt0"), {"accept": None}]},
+        {"family": "inet", "table": TABLE, "chain": "forward",
+         "expr": [match({"meta": {"key": "oifname"}}, "wt0"),
+                  {"match": {"left": {"ct": {"key": "state"}}, "op": "in",
+                             "right": ["established", "related"]}}, {"accept": None}]},
+        {"family": "inet", "table": TABLE, "chain": "forward",
+         "expr": [match({"meta": {"key": "iifname"}}, "wt0"), {"accept": None}]},
+    ]
+    retained = []
+    for obj in live:
+        rule = obj.get("rule") if isinstance(obj, dict) else None
+        if not rule or set(rule) - {"family", "table", "chain", "expr"}:
+            retained.append(obj)
+            continue
+        comparable = dict(rule, expr=[item for item in rule.get("expr", [])
+                                      if not isinstance(item, dict) or "counter" not in item])
+        if comparable not in candidates:
+            retained.append(obj)
+    return retained == desired
+
+
 def transaction(state: dict, exists: bool) -> dict:
     commands = ([{"delete": {"table": {"family": "inet", "name": TABLE}}}]
                 if exists else [])
@@ -774,7 +805,7 @@ class Controller:
             self.journal(state)
             live = self.nft.live()
             report["effective"] = live
-            report["effective_drift"] = live != objects(state)
+            report["effective_drift"] = not compatible_objects(live, objects(state))
             report["drift"] = report["effective_drift"] or report["pending_journal"]
             report["status"] = "drift" if report["drift"] else "converged"
         except Refusal as exc:
@@ -786,7 +817,7 @@ class Controller:
         tx = transaction(candidate, live is not None)
         self.nft.check(tx)
         self.nft.apply(tx)
-        if self.nft.live() != objects(candidate):
+        if not compatible_objects(self.nft.live(), objects(candidate)):
             raise Refusal("post-apply effective drift; journal retained, backend must stay stopped")
         self.store.write("state.json", seal(candidate))
         if self.cache is not None:
@@ -829,7 +860,7 @@ class Controller:
             live = self.nft.live()
             tx = transaction(candidate, live is not None)
             self.nft.check(tx)  # fail before durable intent on syntax/backend failure
-            if candidate == previous and live == objects(candidate):
+            if candidate == previous and compatible_objects(live, objects(candidate)):
                 return self.report(previous)
             candidate["generation"] += 1
             journal = {"version": 1, "previous": previous, "candidate": candidate,

@@ -136,7 +136,8 @@ The `caddy_host_backend` caller remains the exact reserved Caddy identity.
 Private route JSON has exactly `version`, `hostname`, `allowed_sources` and
 `upstream` (`transport`, `host`, integer `port`). `host_tcp` uses an explicit IP;
 `edge_tcp` uses a service label and does not prove shared-edge isolation. CIDRs
-must be explicit. For overlay ingress, use the entire overlay and delegate peer
+must be explicit; an empty list explicitly disables source-IP gating. For overlay
+ingress, allow the entire overlay or leave the route ungated and delegate peer
 authorization to NetBird ACLs; on an open LAN, source-CIDR restrictions are
 optional. Broad Caddy ingress does not broaden the separately protected native
 backend caller policy. Unknown fields, duplicate keys and unsupported forms
@@ -213,8 +214,8 @@ backend quarantine/refusal; timer repair and a pre-start check do not prove no
 exposure window. Do not activate until applicable operator lifecycle gates pass.
 
 Omnigent uses the same native-TCP protection contract but binds only the freshly
-probed default-bridge gateway, with exactly one overlay-wide (`100.64.0.0/10`)
-Caddy route and a caller-only `/32` firewall source. Root step 63 validates both
+probed default-bridge gateway, with one Caddy route without source-IP limiting
+and a caller-only `/32` firewall source. Root step 63 validates both
 policies, registers firewall protection before the private route, and requires a
 fresh topology/firewall/route gate before deploy-user installation and every
 start/restart. Standalone performs no registration. Partial registrations remain
@@ -316,10 +317,11 @@ The operator installed the updated step 62 executor, verified source equality,
 reserved Caddy's address and registered a native test policy. Manual reconciliation
 produced a protected authoritative check at 05:16 UTC; recurring NetBird wt0 accepts
 caused drift and refusal again by 05:21. At 05:25 the operator accepted that
-recurrence and relies on NetBird ACLs. Backend isolation is operator-accepted,
-not independently test-verified; no inspection/startup bypass exists. Do not resume
-reconciliation/redesign for this issue without a separate request. Latest recorded
-offline integration passed 149 tests, including 77 firewall tests.
+recurrence and relies on NetBird ACLs. Current inspection tolerates only those
+exact known external-chain rules with variable counters; other foreign drift
+still refuses. The broad wt0 INPUT accept bypasses app denial by design of this
+accepted trust model, not as independently test-verified Caddy-only isolation.
+Latest recorded offline integration passed 149 tests, including 77 firewall tests.
 See the acceptance record's operator compatibility follow-up; earlier unchanged-host
 statements describe the source finishing pass, not later manual operator work.
 

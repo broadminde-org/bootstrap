@@ -91,6 +91,18 @@ case "$cmd" in
         fi ;;
       *) exit 1 ;;
     esac ;;
+  ufw)
+    case "$*" in
+      'status numbered')
+        printf 'Status: active\n'
+        if [[ -f "$HOME/.mock-ufw-registered" ]]; then
+          printf '[ 1] 172.17.0.1 6767/tcp on br-edge    ALLOW IN    172.24.0.2                   # bootstrap Omnigent Caddy backend omnigent\n'
+        fi ;;
+      'allow in on br-edge from 172.24.0.2 to 172.17.0.1 port 6767 proto tcp comment bootstrap Omnigent Caddy backend omnigent')
+        [[ "${UFW_ALLOW_FAIL:-0}" == 0 ]] || exit 1
+        : > "$HOME/.mock-ufw-registered" ;;
+      *) exit 1 ;;
+    esac ;;
   timeout) shift; [[ "$1" == *s ]] && shift; "$@" ;;
   date)
     if [[ "$*" == +%s ]]; then

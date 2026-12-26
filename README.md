@@ -48,9 +48,15 @@ the default nvm Node in its explicit PATH; changing that alias requires a rerun.
 Standalone mode binds `127.0.0.1:6767`; legacy wildcard/LAN binds are refused.
 Optional `omnigent.caddy` configuration selects a native-TCP backend on the
 freshly probed default-bridge gateway. Integrated execution validates and
-registers the exact Caddy-only firewall policy first and one
-`100.64.0.0/10`-gated private route second, then rechecks protection before
-installation and every start/restart. The same gate remains in `ExecStartPre`.
+registers the exact Caddy-only firewall policy first, a narrow marked UFW
+Caddy-to-backend allowance and one private route without Caddy source-IP limiting
+second, then rechecks protection before installation and every start/restart. The
+non-privileged app-firewall/route portion of that gate remains in `ExecStartPre`.
+Integrated runs print the exact public DNS-01 CNAME and existing acme-dns target,
+then report whether a public resolver confirms it. Missing or unverifiable DNS
+produces an explicit certificate warning without stopping the private service;
+credentials are never printed. Central Caddy, not Omnigent, acquires and renews
+the certificate.
 Standalone performs no route/firewall mutation. Partial registration is retained
 for diagnosis and retry only while its identities remain eligible; a recovered
 route denial requires staged new-identity migration. The step never automatically

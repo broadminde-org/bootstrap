@@ -313,6 +313,32 @@ class TransactionTests(unittest.TestCase):
         self.nft.current[-1]["rule"]["expr"][-1] = {"accept": None}
         self.assertTrue(self.controller.inspect()["drift"])
 
+    def test_known_netbird_external_chain_rules_do_not_cause_drift_or_reapply(self):
+        self.register()
+        applied = len(self.nft.applied)
+        wt_input = {"rule": {"family": "inet", "table": fw.TABLE, "chain": "input", "expr": [
+            fw.match({"meta": {"key": "iifname"}}, "wt0"),
+            {"counter": {"packets": 170, "bytes": 19240}}, {"accept": None}]}}
+        wt_forward_established = {"rule": {"family": "inet", "table": fw.TABLE,
+                                           "chain": "forward", "expr": [
+            fw.match({"meta": {"key": "oifname"}}, "wt0"),
+            {"match": {"left": {"ct": {"key": "state"}}, "op": "in",
+                       "right": ["established", "related"]}},
+            {"counter": {"packets": 0, "bytes": 0}}, {"accept": None}]}}
+        wt_forward = {"rule": {"family": "inet", "table": fw.TABLE, "chain": "forward", "expr": [
+            fw.match({"meta": {"key": "iifname"}}, "wt0"),
+            {"counter": {"packets": 0, "bytes": 0}}, {"accept": None}]}}
+        self.nft.current[2:2] = [wt_input]
+        self.nft.current.extend([wt_forward_established, wt_forward])
+        report = self.controller.inspect()
+        self.assertEqual(report["status"], "converged")
+        self.assertFalse(report["effective_drift"])
+        self.assertEqual(self.controller.check_live("fixture")["status"], "protected")
+        self.controller.mutate("reconcile")
+        self.assertEqual(len(self.nft.applied), applied)
+        self.nft.current[2]["rule"]["expr"][0]["match"]["right"] = "eth0"
+        self.assertTrue(self.controller.inspect()["effective_drift"])
+
     def test_unavailable_is_not_empty_or_converged(self):
         self.register()
         self.nft.unavailable = True

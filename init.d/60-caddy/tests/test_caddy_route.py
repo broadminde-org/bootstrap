@@ -114,7 +114,6 @@ class SchemaTests(unittest.TestCase):
                            ("hostname", "https://app.example.invalid"),
                            ("hostname", "*.example.invalid"),
                            ("hostname", "app.example.invalid:443"),
-                           ("allowed_sources", []),
                            ("allowed_sources", ["192.0.2.1/24"])]:
             p = private_policy()
             p[key] = value
@@ -138,6 +137,29 @@ class SchemaTests(unittest.TestCase):
                 text = engine.private_snippet({"intent": "private", "policy": normalized})
                 self.assertIn(f"remote_ip {source}", text)
                 self.assertIn('respond "Forbidden" 403', text)
+
+    def test_empty_sources_generate_ungated_proxy(self):
+        p = private_policy()
+        p["allowed_sources"] = []
+        entry = {"intent": "private", "policy": engine.policy(p)}
+        text = engine.private_snippet(entry)
+        self.assertNotIn("remote_ip", text)
+        self.assertNotIn("Forbidden", text)
+        self.assertEqual(text, "app.example.invalid {\n reverse_proxy app:5173\n}\n")
+        engine.assert_gate(config(handles=[{"handler": "reverse_proxy",
+                                            "upstreams": [{"dial": "app:5173"}]}]), entry)
+        with self.assertRaises(ValueError):
+            engine.assert_gate(config(handles=[{"handler": "reverse_proxy",
+                                                "upstreams": [{"dial": "other:5173"}]}]), entry)
+        gated = copy.deepcopy(entry)
+        gated["policy"]["allowed_sources"] = ["192.0.2.10/32"]
+        with self.assertRaises(ValueError):
+            engine.assert_gate(config(handles=[{"handler": "subroute", "routes": [
+                {"match": [{"remote_ip": {"ranges": ["192.0.2.10/32"]}}],
+                 "group": "g0", "handle": [{"handler": "reverse_proxy",
+                                            "upstreams": [{"dial": "app:5173"}]}]},
+                {"group": "g0", "handle": [{"handler": "static_response",
+                                            "status_code": 403}]}]}]), entry)
 
     def test_transports_and_injection(self):
         p = private_policy()
@@ -254,9 +276,29 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(issuer["email"], "operator@example.invalid")
         self.assertEqual(issuer["ca"], "https://acme-v02.api.letsencrypt.org/directory")
         self.assertEqual(issuer["challenges"]["dns"]["provider"]["name"], "acmedns")
-        self.assertEqual(issuer["challenges"]["http"], {"disabled": True})
-        self.assertEqual(issuer["challenges"]["tls-alpn"], {"disabled": True})
+        self.assertNotIn("http", issuer["challenges"])
+        self.assertNotIn("tls-alpn", issuer["challenges"])
         self.assertNotIn("subjects", policies[-1])
+
+    def test_empty_site_policy_cannot_suppress_dns01_default(self):
+        site = {"apps": {"tls": {"automation": {"policies": [
+            {"subjects": ["omni.example.invalid"]},
+        ]}}}}
+        merged = engine.merge(dns_global(), site)
+        policies = merged["apps"]["tls"]["automation"]["policies"]
+        inherited = [p for p in policies if p.get("subjects") == ["omni.example.invalid"]]
+        self.assertEqual(len(inherited), 1)
+        self.assertTrue(inherited[0].get("issuers"))
+        self.assertEqual(inherited[0]["issuers"][0]["challenges"]["http"], {"disabled": True})
+        self.assertEqual(inherited[0]["issuers"][0]["challenges"]["tls-alpn"], {"disabled": True})
+        for policy in policies:
+            self.assertTrue(policy.get("issuers"))
+            engine.enforce_dns01_policies([policy], "effective TLS policy")
+        legacy = engine.merge(dns_global(), site, require_dns_default=False)
+        legacy_site = [p for p in legacy["apps"]["tls"]["automation"]["policies"]
+                       if p.get("subjects") == ["omni.example.invalid"]]
+        self.assertFalse(legacy_site[0].get("issuers"))
+        self.assertNotEqual(legacy, merged)
 
     def test_merge_rejects_missing_default_and_non_dns_acme(self):
         with self.assertRaisesRegex(ValueError, "subject-less acme-dns DNS-01 default"):
@@ -1049,6 +1091,24 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(self.boundary.live, legacy)
         self.assertFalse(self.registry.provision_journal())
 
+    def test_admin_load_fails_on_http_error_instead_of_committing_legacy_tls(self):
+        boundary = engine.DockerBoundary()
+        calls = []
+
+        def command(args, data=b""):
+            calls.append(args)
+            if args[:2] == ["curl", "-fsS"]:
+                raise engine.RouteError("The requested URL returned error: 400")
+            if args[0] == "curl":
+                return b"{}"
+            raise AssertionError(args)
+
+        with patch.object(boundary, "command", side_effect=command):
+            with self.assertRaisesRegex(engine.RouteError, "400"):
+                boundary.load(dns_global())
+        self.assertEqual(calls[0][1], "-fsS")
+        self.assertEqual(calls[0][-1], "http://localhost/load")
+
     def test_legacy_prior_provisions_and_rolls_back_before_dns01_candidate(self):
         self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
         (self.root / "Caddyfile").write_text("legacy-global\n")
@@ -1077,14 +1137,51 @@ class ProvisionTests(unittest.TestCase):
         self.assertFalse(self.registry.provision_journal())
         self.assertEqual(self.registry.state(), self.prior)
 
-    def test_provisioning_still_rejects_live_drift(self):
+    def test_upgrade_admits_legacy_empty_site_policy_then_finishes_strict(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        (self.root / "routes.d/app.caddy").write_text(
+            "app.example.invalid { respond 200 }\n")
+        adapted = config()
+        adapted["apps"]["tls"] = {"automation": {"policies": [
+            {"subjects": ["app.example.invalid"]},
+        ]}}
+        self.boundary.adapt = lambda text: dns_global() if text == "dns-global\n" else adapted
+        self.boundary.live = engine.merge(
+            dns_global(), adapted, require_dns_default=False)
+        with self.inherited():
+            self.registry.begin_provision()
+            self.assertEqual(
+                self.registry.provision_journal()["config"], self.boundary.live)
+            self.registry.finish_provision()
+        self.assertEqual(
+            self.boundary.live, engine.merge(dns_global(), adapted))
+        self.assertFalse(self.registry.provision_journal())
+
+    def test_strict_reconcile_refusal_does_not_block_legacy_provision_upgrade(self):
+        self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
+        (self.root / "Caddyfile").write_text("legacy-global\n")
+        self.boundary.adapt = lambda text: {}
+        self.boundary.live = {}
+        prior = self.registry.state()
+        with self.assertRaisesRegex(ValueError, "DNS-01 default"):
+            self.registry.transact(prior, copy.deepcopy(prior))
+        with self.inherited():
+            self.registry.begin_provision()
+            self.assertEqual(self.registry.provision_journal()["config"], {})
+            self.boundary.adapt = lambda text: dns_global()
+            self.registry.finish_provision()
+        self.assertEqual(self.boundary.live, dns_global())
+        self.assertFalse(self.registry.provision_journal())
+
+    def test_provision_admission_journals_drifted_legacy_config_for_exact_rollback(self):
         self.registry.compile = engine.Registry.compile.__get__(self.registry, engine.Registry)
         self.boundary.adapt = lambda text: dns_global()
         self.boundary.live = {}
         with self.inherited():
-            with self.assertRaisesRegex(ValueError, "requires converged prior config"):
-                self.registry.begin_provision()
-        self.assertEqual(self.boundary.loads, [])
+            self.registry.begin_provision()
+            self.assertEqual(self.registry.provision_journal()["config"], {})
+            self.registry.recover_provision()
+        self.assertEqual(self.boundary.loads, [{}])
         self.assertFalse(self.registry.provision_journal())
 
     def test_begin_requires_inherited_lock(self):

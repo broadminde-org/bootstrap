@@ -25,6 +25,14 @@ including both families. INPUT and FORWARD filter base chains have priority
 -10, ahead of supplied iptables-nft filter-priority Docker/UFW/CrowdSec accepts.
 NetBird native nft tables and all other tables remain untouched. Allowed host
 traffic returns from this chain; unauthorized port traffic drops terminally.
+NetBird inserts three known `wt0` compatibility ACCEPTs into these external
+chains: INPUT `iifname wt0`, FORWARD `iifname wt0`, and FORWARD `oifname wt0`
+plus established/related state. Under the recorded operator trust decision,
+exact copies of those rules (with variable traffic counters) are compatible
+rather than drift; their broad wt0 INPUT accept precedes and bypasses app
+denials, with peer authorization delegated to NetBird ACLs. This is an accepted
+trust-model exception, not independently verified isolation. Other foreign
+rules, hooks, chains and table changes still refuse convergence.
 An allowed return still encounters later managers and is not a broad ACCEPT
 bypass. There is no established-connection exemption, so policy revocation
 drops subsequent inbound backend packets, including existing TCP sessions;

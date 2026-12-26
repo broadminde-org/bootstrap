@@ -67,8 +67,8 @@ Integrated mode uses only a native TCP backend on Docker's numeric **default-bri
 IPv4 gateway**. `caddy-route topology --json` freshly proves that gateway and bridge
 interface, Caddy's edge-only static IPv4 address and the exact matching
 `host.docker.internal` mapping. It never uses edge's gateway or loopback translation.
-The private Caddy route allows exactly `100.64.0.0/10`; NetBird ACLs select peers.
-Public/open-LAN modes and per-peer Caddy CIDRs are outside this step.
+The private Caddy route has no source-IP restriction; NetBird ACLs select peers.
+Source restrictions, when required, are separate operator-applied policy.
 
 ## Standalone Activation
 
@@ -127,6 +127,21 @@ Do not invent a target, register another account solely for this hostname, or pu
 credentials in bootstrap config. Existing registration output and protected local
 state are authoritative; this document intentionally contains no live target.
 
+Step 63 reads only the existing account's public `fulldomain` and prints the exact
+required record before registration and again after activation. It queries the
+public Cloudflare DNS-over-HTTPS resolver and reports one of:
+
+- `public CNAME verified`: the exact target is publicly visible and Caddy can
+  acquire the certificate automatically.
+- `public CNAME is ABSENT or not yet visible`: the private service still starts,
+  but HTTPS cannot work until the public authoritative zone is corrected.
+- `public CNAME could not be verified`: the lookup failed, so certificate
+  acquisition is explicitly unconfirmed.
+
+These checks do not print the acme-dns username/password or other credentials,
+and they do not replace live HTTPS verification. Central Caddy, not Omnigent,
+acquires and renews the certificate and retries automatically after propagation.
+
 The separate overlay DNS record for `omni.broadminde.org` supplies client
 resolution to the NetBird service address. It does **not** replace the public
 `_acme-challenge` CNAME that Let's Encrypt follows for DNS-01 validation. The
@@ -136,10 +151,12 @@ applying central Caddy's changed default or expecting Omnigent HTTPS, ensure the
 central acme-dns credentials and this public delegation exist. Missing
 prerequisites cause failed/pending issuance, never another challenge mechanism.
 
-Certificate issuance is independent of private authorization: retain the exact
-`100.64.0.0/10` Caddy ingress gate, NetBird peer ACLs, and the native backend's
-Caddy-only `/32` firewall policy. A publicly delegated challenge name does not
-make the Omnigent site publicly reachable.
+Certificate issuance is independent of network authorization: NetBird peer ACLs
+and the native backend's Caddy-only `/32` policy remain separate controls. The
+step does not install a Caddy source-IP gate. The operator separately accepts
+NetBird's exact broad `wt0` external-chain INPUT bypass under NetBird ACLs, so
+native isolation is not claimed to be exclusively Caddy-only or independently
+verified. A publicly delegated challenge name does not itself establish access.
 
 ### Route And Service Activation
 
@@ -171,14 +188,23 @@ make the Omnigent site publicly reachable.
    topology and compare-before-writes non-secret 0600 policies under root-owned
    `/var/lib/bootstrap-omnigent/`. The firewall policy has owner `bootstrap`,
    purpose `caddy_host_backend`, the selected TCP port and Caddy interface, and
-   exactly `<caddy_address>/32`; the route has exactly `100.64.0.0/10` and a
-   `host_tcp` upstream to the selected gateway/port.
+   exactly `<caddy_address>/32`; the route has an empty `allowed_sources` list
+   (no Caddy source-IP gate) and a `host_tcp` upstream to the selected gateway/port.
+   Root also requires active UFW and exactly one narrow allowance from the Caddy
+   address to the selected gateway/port on Caddy's edge interface, marked
+   `bootstrap Omnigent Caddy backend <firewall_app>`. Missing rules are added; duplicates and
+   changed managed rules refuse. This is necessary because an allowed return from
+   the app firewall continues into UFW's default-deny INPUT policy.
 
 3. Integrated execution runs `firewall-rule validate` and `preview`, then
    `caddy-route validate-private`. Existing matching registrations converge;
    pending recovery, tombstones, denied routes and identity/source/interface drift
-   refuse before mutation. Registration order is `firewall-rule add`, then
-   `caddy-route register-private`, then a fresh strict gate. A partial failure
+   refuse before mutation. The sole source-policy migration accepts the legacy
+   exactly `100.64.0.0/10` gate at the same live private hostname and upstream and
+   replaces it with the ungated form; other existing source changes still refuse.
+   Registration order is `firewall-rule add`, the narrow UFW allowance, then
+   `caddy-route register-private`, then a fresh strict root gate including UFW.
+   A partial failure
    retains already registered protection and never installs/activates Omnigent or
    automatically denies/deregisters anything. Correct the reported cause and rerun
    the same command only while the selected identities remain eligible. A failed
@@ -189,7 +215,10 @@ make the Omnigent site publicly reachable.
 4. Only after that gate does the deploy-user phase install/upgrade Omnigent,
    render providers and manage the unit. It repeats the complete gate before
    tool/provider/unit mutation and immediately before start/restart; integrated
-   `ExecStartPre` retains it for systemd recovery, login and boot. Cached snapshots
+   `ExecStartPre` retains the non-privileged app-firewall/route portion for systemd
+   recovery, login and boot. Root-only UFW inspection is intentionally not delegated
+   to the deploy user; a missing UFW allowance fails closed at the packet path.
+   Cached snapshots
    and CLI installation do not authorize activation. The listener must exactly
    match the selected numeric address before and after activation; wildcard, IPv6
    and additional sockets are refused.
@@ -204,7 +233,9 @@ make the Omnigent site publicly reachable.
    ```
 
    Expected: exact caller-only `/32` protection on Caddy's edge bridge and the
-   default-bridge gateway listener, plus one `100.64.0.0/10`-gated route to that endpoint.
+   default-bridge gateway listener, plus one ungated route to that endpoint.
+   Root-side `ufw status numbered` must also show exactly one marked Caddy-address
+   allowance to the gateway/port on that same edge interface.
 
 ## Endpoint Migration And Rollback
 

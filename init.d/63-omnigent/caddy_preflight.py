@@ -193,9 +193,34 @@ def validate_routes(value, app, hostname, bind, port):
     if (type(route.get("version")) is not int or route.get("version") != 1
             or route.get("intent") != "private"
             or route.get("hostname") != hostname
-            or route.get("allowed_sources") != ["100.64.0.0/10"]
+            or route.get("allowed_sources") != []
             or route.get("upstream") != {"transport": "host_tcp", "host": bind, "port": port}):
-        fail("effective Omnigent route hostname, source gate or upstream is drifted")
+        fail("effective Omnigent route hostname, source policy or upstream is drifted")
+
+
+def ufw_allowance_status(text, bind, port, topo, app="omnigent"):
+    expected_firewall_policy(app, port, topo)
+    marker = "# bootstrap Omnigent Caddy backend " + app
+    expected = re.compile(
+        r"^\[\s*\d+\]\s+" + re.escape(bind) + r"\s+" + str(port)
+        + r"/tcp\s+on\s+" + re.escape(topo["caddy_interface"])
+        + r"\s+ALLOW IN\s+" + re.escape(topo["caddy_address"])
+        + r"\s+" + re.escape(marker) + r"\s*$")
+    lines = text.decode("utf-8").splitlines()
+    if "Status: active" not in lines:
+        fail("UFW must be active")
+    matches = [line for line in lines if line.rstrip().endswith(marker)]
+    if not matches:
+        return "absent"
+    if len(matches) != 1 or not expected.fullmatch(matches[0]):
+        fail("managed UFW Caddy-to-Omnigent backend allowance is duplicated or drifted")
+    return "present"
+
+
+def validate_ufw(text, bind, port, topo, app="omnigent"):
+    """Require exactly one effective, narrow Caddy-to-host UFW allowance."""
+    if ufw_allowance_status(text, bind, port, topo, app) != "present":
+        fail("exact effective UFW Caddy-to-Omnigent backend allowance is absent")
 
 
 def expected_firewall_policy(app, port, topo):
@@ -236,9 +261,13 @@ def validate_registration(firewall, routes, route_app, firewall_app, hostname,
         fail("duplicate private route identity")
     if matches:
         route = matches[0]
+        # The managed overlay-to-ungated migration may replace only the legacy
+        # full-overlay gate at an otherwise identical, live private identity.
+        # Other source changes and every deny/tombstone still require review.
+        sources = route.get("allowed_sources")
         if (route.get("intent") != "private" or type(route.get("version")) is not int
                 or route.get("version") != 1 or route.get("hostname") != hostname
-                or route.get("allowed_sources") != ["100.64.0.0/10"]
+                or sources not in ([], ["100.64.0.0/10"])
                 or route.get("upstream") != {"transport": "host_tcp", "host": bind,
                                              "port": port}):
             fail("existing route identity, deny state or policy is drifted")
@@ -265,6 +294,9 @@ def activation_gate(args):
                                     now, int(time.time()), topo)
     routes_json = command(args.caddy_route, "list", "--json")
     validate_routes(decode(routes_json), args.route_app, args.hostname, args.bind, args.port)
+    if args.ufw is not None:
+        validate_ufw(command(args.ufw, "status", "numbered"), args.bind, args.port,
+                     topo, args.firewall_app)
     if int(time.time()) - observed_at > 5:
         fail("firewall inspection expired during Caddy route inspection")
 
@@ -276,7 +308,7 @@ def main():
     discover.add_argument("path", type=Path)
     hostname_parser = sub.add_parser("hostname")
     hostname_parser.add_argument("--hostname", required=True)
-    for name in ("topology", "firewall", "routes", "firewall-policy"):
+    for name in ("topology", "firewall", "routes", "firewall-policy", "ufw"):
         command = sub.add_parser(name)
         command.add_argument("--app")
         command.add_argument("--hostname")
@@ -302,6 +334,7 @@ def main():
     gate_parser.add_argument("--firewall-app", required=True)
     gate_parser.add_argument("--caddy-route", required=True)
     gate_parser.add_argument("--firewall-rule", required=True)
+    gate_parser.add_argument("--ufw")
     policy_parser = sub.add_parser("policy")
     policy_parser.add_argument("--hostname", required=True)
     policy_parser.add_argument("--bind", required=True)
@@ -319,7 +352,7 @@ def main():
             return
         if args.command == "policy":
             value = {"version": 1, "hostname": validate_hostname(args.hostname),
-                     "allowed_sources": ["100.64.0.0/10"],
+                     "allowed_sources": [],
                      "upstream": {"transport": "host_tcp", "host": ipv4(args.bind, "bind"),
                                   "port": args.port}}
             print(json.dumps(value, indent=2, sort_keys=True))
@@ -341,6 +374,9 @@ def main():
         data = sys.stdin.buffer.read(LIMIT + 1)
         if len(data) > LIMIT:
             fail("inspection response too large")
+        if args.command == "ufw":
+            print(ufw_allowance_status(data, args.bind, args.port, topo, args.app))
+            return
         value = decode(data)
         if args.command == "firewall":
             observed_at = validate_firewall(value, args.app, args.port, args.requested_at, args.now, topo)

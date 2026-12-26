@@ -96,6 +96,11 @@ central_json() { return 0; }
         self.assertEqual(unchanged.returncode, 0, unchanged.stderr)
         self.assertEqual((self.home / "calls").read_text().count("compose up"), 2)
 
+    def test_provision_admission_has_no_strict_reconcile_prerequisite(self) -> None:
+        admission = section('provision_active=0', 'ACME_EMAIL=')
+        self.assertIn('"$STACK_DIR/bin/caddy-route" begin-provision', admission)
+        self.assertNotIn('"$STACK_DIR/bin/caddy-route" reconcile', admission)
+
     def test_compose_write_failure_then_identical_retry_and_noop(self) -> None:
         self.assert_retry(
             'sync_file "$STACK_DIR/source.yaml" "$STACK_DIR/compose.yaml" '

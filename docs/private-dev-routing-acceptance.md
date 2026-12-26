@@ -84,9 +84,11 @@ unmanaged accepts had returned, including wt0 INPUT acceptance before app denial
 Official NetBird upstream contains matching external-chain insertion behavior;
 the installed version and precise recurrence trigger were not independently
 established. There is no claim of continuous Caddy-only enforcement or measured
-ACL isolation. Existing CLI still refuses on drift, and no startup/inspection bypass
-has been added. Private Caddy gating and other remote/lifecycle acceptance remain
-separate; the operator decision is not a passing test result.
+ACL isolation. Current source tolerates only the three exact observed NetBird
+rules, ignoring traffic counters, and does not reapply the table merely because
+they recur; every other foreign object still causes drift and refusal. The broad
+wt0 INPUT bypass is operator-accepted under NetBird ACLs, not a passing isolation
+test. Private Caddy gating and other remote/lifecycle acceptance remain separate.
 
 This follow-up supersedes earlier statements that the host is unchanged; those
 describe the bounded source pass, not subsequent manual operator work. The agent

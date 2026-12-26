@@ -19,7 +19,12 @@ historical firewall snapshot over other managers.
 
 Protection uses one dedicated inet nftables table with app INPUT/FORWARD hooks
 ahead of observed iptables-nft filters, with atomic both-family rule replacement.
-Allowed traffic still encounters Docker/UFW/NetBird/CrowdSec policy. Native host
+Allowed traffic still encounters Docker/UFW/NetBird/CrowdSec policy. Exact known
+NetBird `wt0` external-chain INPUT/FORWARD ACCEPTs are tolerated with variable
+counters under the operator-accepted NetBird-ACL trust model. The broad wt0
+INPUT accept bypasses app denies; this is accepted trust, not verified exclusive
+Caddy-caller isolation. Other foreign table objects still cause drift/refusal.
+Native host
 listeners and post-DNAT Docker forwarding are different paths. Unsupported
 publication/direct-routing combinations reject, not approximate protection.
 

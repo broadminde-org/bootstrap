@@ -154,8 +154,12 @@ ufw:
 # Integrated mode binds the freshly probed Docker default-bridge IPv4 gateway,
 # requires an explicit FQDN, and registers exact Caddy-only firewall protection
 # before one private route. See omnigent/linux-deployment.md for prerequisites,
-# activation and staged migration. Route access is the whole private overlay
-# 100.64.0.0/10; NetBird ACLs select peers. App identities default to omnigent
+# activation and staged migration. Integrated runs print and publicly verify the
+# required DNS-01 CNAME using the existing acme-dns target (credentials are not
+# printed). Missing/unverifiable delegation warns without stopping the private
+# service; Caddy owns certificate acquisition and retries after DNS propagation.
+# The route has no Caddy source-IP gate; NetBird ACLs select peers.
+# App identities default to omnigent
 # and are immutable once registered. Partial registrations are never rolled back.
 #
 # providers (optional) declaratively provisions ~/.omnigent/config.yaml via

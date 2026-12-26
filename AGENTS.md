@@ -221,10 +221,14 @@ wildcard/LAN binds. `omnigent.caddy.mode` is `auto|disabled|required`.
 Integrated mode requires an explicit FQDN, fresh sanitized `caddy-route topology`
 verification of the Docker default-bridge gateway/interface and static Caddy
 caller on its separately derived edge-bridge interface. Root validates and
-registers exact Caddy-only firewall protection before one `100.64.0.0/10`
-private route, then requires a fresh gate before tool/provider/unit mutation,
+registers exact Caddy-only app-firewall protection and a narrow marked UFW
+Caddy-to-backend allowance before one private route with no
+Caddy source-IP gate, then requires a fresh gate before tool/provider/unit mutation,
 immediately before every start/restart and in the integrated unit's
-`ExecStartPre`. Existing listeners and activated sockets must match the selected
+`ExecStartPre`. Integrated runs print the exact public DNS-01 CNAME and existing
+acme-dns target, verify it through a public resolver, and warn on missing or
+unverifiable delegation without exposing credentials or blocking the private
+service; Caddy owns certificate acquisition. Existing listeners and activated sockets must match the selected
 numeric address and port exactly. Partial registrations are preserved without
 automatic deny/deregister/rollback. Tombstones and active bind/port changes are
 refused; staged migration uses new identities. A marked unit from retired user
@@ -375,7 +379,11 @@ imports or an `uv run` command that could create a project environment.
   Do not trust forwarded headers without explicit approval and observed evidence.
   Unsupported private transports must fail before backend startup.
 - App firewall tooling lives in root-tier `62-firewall-rule`; it owns only its
-  dedicated nftables app table, never Docker/UFW/NetBird tables. With running
+  dedicated nftables app table, never Docker/UFW/NetBird tables. Exact known
+  NetBird `wt0` INPUT/FORWARD compatibility ACCEPTs are tolerated with variable
+  counters under the operator-accepted NetBird-ACL trust model; the broad wt0
+  INPUT accept bypasses app denies and is not independently verified isolation.
+  Other foreign table drift refuses. With running
   central Caddy or an existing registry, the step derives/preserves the Caddy
   caller identity, initializes only a fresh complete-absent registry, reconciles
   owned state, enables the reconciliation timer/status socket and verifies

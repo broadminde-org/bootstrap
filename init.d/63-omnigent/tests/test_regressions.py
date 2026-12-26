@@ -26,6 +26,7 @@ def load_module(name):
 
 renderer = load_module("render_config")
 preflight = load_module("caddy_preflight")
+acme_dns = load_module("acme_dns")
 
 
 class RegressionTests(unittest.TestCase):
@@ -61,6 +62,53 @@ class RegressionTests(unittest.TestCase):
                 "--firewall-report-file", str(firewall), "--route-report-file", str(routes)]
         with patch("sys.argv", argv):
             self.assertIsNone(preflight.main())
+
+    def test_registration_migrates_only_identical_legacy_overlay_route(self):
+        topo = {"gateway": "172.17.0.1", "interface": "docker0",
+                "caddy_interface": "br-edge", "caddy_address": "172.24.0.2"}
+        firewall = {"status": "converged", "authoritative": True, "pending_journal": False,
+                    "desired": {"apps": {}}}
+        route = {"app": "omnigent", "version": 1, "intent": "private",
+                 "hostname": "omni.example.invalid", "allowed_sources": ["100.64.0.0/10"],
+                 "upstream": {"transport": "host_tcp", "host": "172.17.0.1", "port": 6767}}
+        for sources in ([], ["100.64.0.0/10"]):
+            with self.subTest(sources=sources):
+                route["allowed_sources"] = sources
+                routes = {"status": "effective", "pending_recovery": False,
+                          "pending_provision": False, "routes": [route]}
+                self.assertIsNone(preflight.validate_registration(
+                    firewall, routes, "omnigent", "omnigent", "omni.example.invalid",
+                    "172.17.0.1", 6767, topo))
+        route["allowed_sources"] = ["192.0.2.0/24"]
+        routes["routes"] = [route]
+        with self.assertRaisesRegex(preflight.PreflightError, "policy is drifted"):
+            preflight.validate_registration(
+                firewall, routes, "omnigent", "omnigent", "omni.example.invalid",
+                "172.17.0.1", 6767, topo)
+
+    def test_ufw_allowance_requires_exact_effective_caddy_path(self):
+        topo = {"caddy_address": "172.24.0.2", "caddy_interface": "br-edge"}
+        valid = (b"Status: active\n[ 1] 172.17.0.1 6767/tcp on br-edge    ALLOW IN    172.24.0.2"
+                 b"                   # bootstrap Omnigent Caddy backend omnigent\n")
+        self.assertEqual(preflight.ufw_allowance_status(
+            b"Status: active\n", "172.17.0.1", 6767, topo), "absent")
+        self.assertEqual(preflight.ufw_allowance_status(
+            valid, "172.17.0.1", 6767, topo), "present")
+        preflight.validate_ufw(valid, "172.17.0.1", 6767, topo)
+        staged = valid.replace(b"6767", b"7777").replace(
+            b"backend omnigent", b"backend omnigent-next")
+        preflight.validate_ufw(valid + staged, "172.17.0.1", 7777, topo,
+                               "omnigent-next")
+        with self.assertRaisesRegex(preflight.PreflightError, "active"):
+            preflight.ufw_allowance_status(b"Status: inactive\n", "172.17.0.1",
+                                           6767, topo)
+        for invalid in (valid + valid,
+                        valid.replace(b"172.24.0.2", b"172.24.0.3"),
+                        valid.replace(b"br-edge", b"docker0")):
+            with self.subTest(invalid=invalid), self.assertRaises(preflight.PreflightError):
+                preflight.validate_ufw(invalid, "172.17.0.1", 6767, topo)
+        with self.assertRaisesRegex(preflight.PreflightError, "absent"):
+            preflight.validate_ufw(b"Status: active\n", "172.17.0.1", 6767, topo)
 
     def test_missing_discovery_parents_are_absent(self):
         output = io.StringIO()
@@ -152,6 +200,40 @@ class RegressionTests(unittest.TestCase):
                 renderer.main()
         self.assertIn("multiple providers", error.getvalue())
         self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+    def test_dns01_reports_public_cname_and_verifies_it(self):
+        credentials = self.root / "acmedns.json"
+        credentials.write_text(json.dumps({
+            "fulldomain": "acme-account.example.invalid", "password": "never-print-this",
+        }))
+        output = io.StringIO()
+        with patch.object(acme_dns, "doh_answers", return_value={"acme-account.example.invalid"}), \
+                contextlib.redirect_stdout(output):
+            acme_dns.report("omni.example.invalid", credentials)
+        self.assertIn("_acme-challenge.omni.example.invalid CNAME acme-account.example.invalid",
+                      output.getvalue())
+        self.assertIn("public CNAME verified", output.getvalue())
+        self.assertNotIn("never-print-this", output.getvalue())
+
+    def test_dns01_missing_public_cname_warns_without_blocking_service(self):
+        credentials = self.root / "acmedns.json"
+        credentials.write_text('{"fulldomain":"acme-account.example.invalid"}')
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(acme_dns, "doh_answers", return_value=set()), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            acme_dns.report("omni.example.invalid", credentials)
+        self.assertIn("public CNAME is ABSENT", errors.getvalue())
+        self.assertIn("private service remains active", errors.getvalue())
+
+    def test_dns01_lookup_failure_is_explicit_and_nonfatal(self):
+        credentials = self.root / "acmedns.json"
+        credentials.write_text('{"fulldomain":"acme-account.example.invalid"}')
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(acme_dns, "doh_answers", side_effect=OSError("offline")), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            acme_dns.report("omni.example.invalid", credentials)
+        self.assertIn("could not be verified", errors.getvalue())
+        self.assertIn("certificate acquisition is not confirmed", errors.getvalue())
 
     def test_native_validation_preserves_unmanaged_schema(self):
         # Subscription is valid upstream but deliberately not provisioned here.

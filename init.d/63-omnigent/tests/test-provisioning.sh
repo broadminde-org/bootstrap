@@ -16,7 +16,7 @@ cp "$ROOT/user/init.d/lib/common.sh" "$repo/user/init.d/lib/"
 cp "$ROOT/init.d/lib/conf.sh" "$ROOT/init.d/lib/common.sh" "$ROOT/init.d/lib/user.sh" "$ROOT/init.d/lib/env.sh" "$repo/init.d/lib/"
 cp "$ROOT/example.bootstrap.conf.yml" "$repo/"
 export TEST_BIN="$scratch/bin" PATH="$scratch/bin:/usr/bin:/bin"
-for cmd in uv python systemctl ss systemd-analyze loginctl tmux bwrap caddy-route firewall-rule timeout date id runuser apt-get; do
+for cmd in uv python systemctl ss systemd-analyze loginctl tmux bwrap caddy-route firewall-rule ufw timeout date id runuser apt-get; do
   cp "$ROOT/init.d/63-omnigent/tests/mock" "$TEST_BIN/$cmd"
   chmod +x "$TEST_BIN/$cmd"
 done
@@ -31,10 +31,15 @@ reset() {
   : > "$TEST_LOG"
   unset MISSING_PYTHON OLD_PYTHON BUS_FAIL INSTALL_FAIL VERIFY_FAIL PACKAGE_CHANGE FRAGMENT DROPINS LISTENER POST_LISTENER ACTIVE START_FAIL RENDER_FAIL CONF_PROVIDERS OMNIGENT_CENTRAL_JSON OMNIGENT_CADDY_ROUTE OMNIGENT_FIREWALL_RULE
   unset TOPOLOGY_JSON TOPOLOGY_FAIL FIREWALL_JSON FIREWALL_FAIL FIREWALL_NOW FIREWALL_FAIL_CALL ROUTES_JSON ROUTES_FAIL ROUTES_FAIL_CALL ROUTES_DELAY DATE_TICK PREREQUISITE_FAIL FIREWALL_REGISTRY_JSON FIREWALL_REGISTER_FAIL ROUTE_REGISTER_FAIL ROUTE_REGISTRY_JSON
+  unset OMNIGENT_TEST_DNS_STATUS UFW_ALLOW_FAIL
+  : > "$HOME/.mock-ufw-registered"
+  printf '{"fulldomain":"acme-account.example.invalid"}\n' > "$scratch/acmedns.json"
+  export OMNIGENT_ACME_CONFIG="$scratch/acmedns.json"
   mkdir -p "$scratch/central"
   : > "$scratch/central/placeholder"
   export OMNIGENT_CENTRAL_JSON="$scratch/central/central.json"
   export OMNIGENT_CADDY_ROUTE="$TEST_BIN/caddy-route" OMNIGENT_FIREWALL_RULE="$TEST_BIN/firewall-rule"
+  export OMNIGENT_UFW="$TEST_BIN/ufw"
   if [[ -e "$OMNIGENT_CENTRAL_JSON" || -L "$OMNIGENT_CENTRAL_JSON" ]]; then
     mv "$OMNIGENT_CENTRAL_JSON" "$scratch/central/previous-$checks.json"
   fi
@@ -44,7 +49,7 @@ reset() {
   export FIREWALL_JSON FIREWALL_NOW=1
   FIREWALL_REGISTRY_JSON="$(/usr/bin/python3 -c 'import json,sys; value=json.loads(sys.argv[1]); print(json.dumps({"version":1,"status":"converged","authoritative":True,"pending_journal":False,"desired":{"apps":{value["app"]:{"policy":value["policy"],"tombstone":False}}}}))' "$FIREWALL_JSON")"
   export FIREWALL_REGISTRY_JSON
-  export ROUTES_JSON='{"status":"effective","pending_recovery":false,"pending_provision":false,"routes":[{"app":"omnigent","version":1,"intent":"private","hostname":"omni.example.invalid","allowed_sources":["100.64.0.0/10"],"upstream":{"transport":"host_tcp","host":"172.17.0.1","port":6767}}]}'
+  export ROUTES_JSON='{"status":"effective","pending_recovery":false,"pending_provision":false,"routes":[{"app":"omnigent","version":1,"intent":"private","hostname":"omni.example.invalid","allowed_sources":[],"upstream":{"transport":"host_tcp","host":"172.17.0.1","port":6767}}]}'
   export ACTIVE=0
 }
 fail() { echo "FAIL: $* ($scratch/output)" >&2; exit 1; }
@@ -386,21 +391,25 @@ for prerequisite in 20 35; do
   reset; export PREREQUISITE_FAIL="$prerequisite"; run_root bad
   absent "$TEST_LOG" 'tool install'; absent "$TEST_LOG" 'caddy-route topology'; absent "$TEST_LOG" 'firewall-rule add'
 done
-reset; central_present; integrated_conf; run_root ok
+reset; central_present; integrated_conf; rm "$HOME/.mock-ufw-registered"; run_root ok
+has "$scratch/output" '_acme-challenge.omni.example.invalid CNAME acme-account.example.invalid'
+has "$scratch/output" 'public CNAME verified'
 has "$TEST_LOG" 'firewall-rule validate omnigent'; has "$TEST_LOG" 'firewall-rule preview omnigent'
-has "$TEST_LOG" 'validate-private omnigent'; has "$TEST_LOG" 'firewall-rule add omnigent'; has "$TEST_LOG" 'register-private omnigent'
+has "$TEST_LOG" 'validate-private omnigent'; has "$TEST_LOG" 'firewall-rule add omnigent'; has "$TEST_LOG" 'ufw allow in on br-edge from 172.24.0.2 to 172.17.0.1 port 6767'; has "$TEST_LOG" 'register-private omnigent'
 /usr/bin/python3 - "$TEST_LOG" <<'EOF' || fail 'firewall/route/activation ordering'
 import sys
 text = open(sys.argv[1]).read()
-positions = [text.index(value) for value in ("firewall-rule validate", "validate-private", "firewall-rule add", "register-private", "user-run.sh install")]
+positions = [text.index(value) for value in ("firewall-rule validate", "validate-private", "firewall-rule add", "ufw allow", "register-private", "user-run.sh install")]
 assert positions == sorted(positions)
 assert "user-run.sh install" in text[text.index("register-private"):]
 EOF
 state="$scratch/state-${HOME##*/}"
-has "$state/omnigent.private-route.json" '"100.64.0.0/10"'; has "$state/omnigent.firewall.json" '"caddy_host_backend"'
+has "$state/omnigent.private-route.json" '"allowed_sources": []'; has "$state/omnigent.firewall.json" '"caddy_host_backend"'
 [[ "$(stat -c %a "$state/omnigent.private-route.json")" == 600 && "$(stat -c %a "$state/omnigent.firewall.json")" == 600 ]] || fail 'policy artifact modes'
 export ACTIVE=1 LISTENER='LISTEN 0 128 172.17.0.1:6767 0.0.0.0:* users:(("omni",pid=123,fd=3))'
-: > "$TEST_LOG"; run_root ok; absent "$TEST_LOG" daemon-reload; absent "$TEST_LOG" 'restart omnigent.service'
+: > "$TEST_LOG"; run_root ok; absent "$TEST_LOG" daemon-reload; absent "$TEST_LOG" 'restart omnigent.service'; absent "$TEST_LOG" 'ufw allow'
+reset; central_present; integrated_conf; rm "$HOME/.mock-ufw-registered"; export UFW_ALLOW_FAIL=1; run_root bad
+has "$TEST_LOG" 'firewall-rule add omnigent'; absent "$TEST_LOG" 'register-private'; absent "$TEST_LOG" 'tool install'
 for failure in firewall route; do
   reset; central_present; integrated_conf
   if [[ "$failure" == firewall ]]; then export FIREWALL_REGISTER_FAIL=1; else export ROUTE_REGISTER_FAIL=1; fi
@@ -411,6 +420,13 @@ reset; central_present; integrated_conf; export ROUTE_REGISTER_FAIL=1; run_root 
 has "$TEST_LOG" 'firewall-rule add omnigent'; absent "$TEST_LOG" 'tool install'
 reset; central_present; integrated_conf; export FIREWALL_FAIL_CALL=1; run_root bad
 absent "$TEST_LOG" 'tool install'; absent "$TEST_LOG" 'start omnigent.service'
+# Public DNS-01 guidance never exposes credentials or blocks the private service.
+reset; central_present; integrated_conf; export OMNIGENT_TEST_DNS_STATUS=missing; run_root ok
+has "$scratch/output" 'public CNAME is ABSENT'
+has "$scratch/output" 'private service remains active'
+has "$scratch/output" 'Caddy acquires and renews the certificate; Omnigent does not.'
+reset; central_present; integrated_conf; printf '{}\n' > "$OMNIGENT_ACME_CONFIG"; run_root bad
+absent "$TEST_LOG" 'firewall-rule add'; absent "$TEST_LOG" 'register-private'; absent "$TEST_LOG" 'tool install'
 # Existing tombstones/denied routes and pending recovery refuse before add.
 reset; central_present; integrated_conf
 json_change FIREWALL_REGISTRY_JSON 'value["desired"]["apps"]["omnigent"]["tombstone"]=True'
@@ -423,6 +439,10 @@ json_change ROUTE_REGISTRY_JSON 'value["pending_recovery"]=True'
 run_root bad; absent "$TEST_LOG" 'firewall-rule add'; absent "$TEST_LOG" 'tool install'
 # A fresh route may complete after an already matching firewall registration.
 reset; central_present; integrated_conf; export ROUTE_REGISTRY_JSON='{"status":"effective","pending_recovery":false,"pending_provision":false,"routes":[]}'
+run_root ok; has "$TEST_LOG" 'register-private omnigent'; has "$TEST_LOG" 'tool install'
+# The exact legacy full-overlay route migrates without changing its identity.
+reset; central_present; integrated_conf; export ROUTE_REGISTRY_JSON="$ROUTES_JSON"
+json_change ROUTE_REGISTRY_JSON 'value["routes"][0]["allowed_sources"]=["100.64.0.0/10"]'
 run_root ok; has "$TEST_LOG" 'register-private omnigent'; has "$TEST_LOG" 'tool install'
 
 echo "PASS: $checks isolated scenarios; scratch retained at $scratch"

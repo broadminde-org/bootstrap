@@ -138,8 +138,8 @@ def policy(value: dict) -> dict:
         fail("unsupported private version")
     host = hostname(value["hostname"])
     sources = value["allowed_sources"]
-    if not isinstance(sources, list) or not sources or len(sources) > 256:
-        fail("explicit nonempty bounded allowed_sources required")
+    if not isinstance(sources, list) or len(sources) > 256:
+        fail("allowed_sources must be a bounded list; empty disables source gating")
     normalized = []
     for source in sources:
         if not isinstance(source, str):
@@ -181,8 +181,10 @@ def private_snippet(entry: dict) -> str:
     target = p["upstream"]["host"]
     if ":" in target:
         target = f"[{target}]"
-    sources = " ".join(p["allowed_sources"])
     port = p["upstream"]["port"]
+    if not p["allowed_sources"]:
+        return f"{host} {{\n reverse_proxy {target}:{port}\n}}\n"
+    sources = " ".join(p["allowed_sources"])
     return (f"{host} {{\n @authorized remote_ip {sources}\n"
             f" handle @authorized {{\n reverse_proxy {target}:{port}\n }}\n"
             ' handle {\n respond "Forbidden" 403\n }\n}\n')
@@ -332,9 +334,9 @@ def enforce_dns01_policies(policies: list, description: str) -> None:
                 if challenge is not None and (
                         not isinstance(challenge, dict) or challenge.get("disabled") is not True):
                     fail(f"{description}: explicit {challenge_name} challenge conflicts with DNS-01-only policy; remove it")
-                if not isinstance(challenge, dict):
-                    challenges[challenge_name] = {}
-                challenges[challenge_name]["disabled"] = True
+                # Caddy already omits non-DNS challenges when only DNS is
+                # configured. Do not synthesize disabled objects the adapter
+                # would omit again, or effective comparison can never converge.
 
 
 def normalize_dns01_policies(policies: list) -> None:
@@ -402,7 +404,20 @@ def merge(global_config: dict, app_config: dict, require_dns_default: bool = Tru
                     for issuer in p.get("issuers", []):
                         if issuer.get("module") in {"acme", "zerossl"}:
                             identity.update({k: issuer[k] for k in ("email", "ca") if k in issuer})
+                default_issuers = [issuer for p in gp if not p.get("subjects")
+                                   for issuer in p.get("issuers", [])
+                                   if issuer.get("module") in {"acme", "zerossl"}]
                 for p in ap:
+                    if require_dns_default and p.get("subjects") and not p.get("issuers"):
+                        # Caddy's private auto-HTTPS adapter creates an empty
+                        # subject policy. Left empty it suppresses the central
+                        # default and permits HTTP/TLS-ALPN fallback. Explicitly
+                        # inherit DNS-01 only in the strict candidate; legacy
+                        # admission/rollback must retain the prior live shape.
+                        if not default_issuers:
+                            fail("site TLS policy cannot inherit a DNS-01 default")
+                        p["issuers"] = copy.deepcopy(default_issuers)
+                        enforce_dns01_policies([p], "inherited site TLS policy")
                     for issuer in p.get("issuers", []):
                         if issuer.get("module") in {"acme", "zerossl"}:
                             issuer.update(identity)
@@ -448,17 +463,23 @@ def assert_gate(config: dict, entry: dict) -> None:
                 if key != "match":
                     visit(child, authorized)
 
-    visit(config.get("apps", {}).get("http", {}).get("servers", {}))
-    if len(denials) != 1 or len(proxies) != (entry["intent"] == "private"):
-        fail("generated gate must have one terminal denial and optional authorized proxy")
+    visit(config.get("apps", {}).get("http", {}).get("servers", {}),
+          authorized=not ranges and entry["intent"] != "deny")
+    expected_denials = int(entry["intent"] == "deny" or bool(ranges))
+    if len(denials) != expected_denials or len(proxies) != (entry["intent"] == "private"):
+        fail("generated gate must have the expected terminal denial and optional authorized proxy")
     if entry["intent"] == "private":
-        if len(branches) != 1 or len(branches[0]) != 2:
+        if not ranges:
+            if branches:
+                fail("ungated route must not contain a source matcher")
+        elif len(branches) != 1 or len(branches[0]) != 2:
             fail("unsupported adapted gate branch ordering")
-        allowed, denied = branches[0]
-        if (allowed.get("match") != [{"remote_ip": {"ranges": ranges}}]
-                or denied.get("match") or not allowed.get("group")
-                or allowed.get("group") != denied.get("group")):
-            fail("authorization and terminal denial must be exclusive ordered handles")
+        if ranges:
+            allowed, denied = branches[0]
+            if (allowed.get("match") != [{"remote_ip": {"ranges": ranges}}]
+                    or denied.get("match") or not allowed.get("group")
+                    or allowed.get("group") != denied.get("group")):
+                fail("authorization and terminal denial must be exclusive ordered handles")
         target = entry["policy"]["upstream"]["host"]
         target = f"[{target}]" if ":" in target else target
         expected = f"{target}:{entry['policy']['upstream']['port']}"
@@ -852,12 +873,13 @@ class Registry:
         self.recover_provision()
         self.recover()
         prior = self.state()
-        # Admission compares the prior legacy/normalized effective config. The
-        # final candidate is strictly DNS-01-validated after root 60 renders the
-        # new template; requiring it here would deadlock every legacy upgrade.
-        config, _ = self.compile(prior, require_dns_default=False)
-        if self.boundary.effective() != config:
-            fail("provision begin requires converged prior config; reconcile before begin")
+        # Strict reconciliation cannot admit a legacy upgrade: its new DNS-01
+        # requirement rejects the old config before provisioning can replace it.
+        # Validate legacy ownership/gates against the exact effective config and
+        # journal those bytes for rollback; finish applies the strict candidate.
+        config = self.boundary.effective()
+        self.validate_recovery_config(prior, config)
+        self.compile(prior, require_dns_default=False)
         files = {"Caddyfile": self.file_record(self.root / "Caddyfile")}
         for path in sorted((self.root / "routes.d").glob("*-wildcard.caddy")):
             app_name(path.stem, managed=True)
@@ -883,10 +905,11 @@ class Registry:
                 snapshot(path)
                 path.unlink()
                 self.sync_directory(path.parent)
+        # The admission journal is the immutable effective snapshot. Do not
+        # regenerate it through the upgraded compiler: legacy normalization or
+        # empty site policies would make the exact rollback impossible.
         restored = self.state(seed=journal["state"])
-        config, _ = self.compile(restored, require_dns_default=False)
-        if config != journal["config"]:
-            fail("restored provision config differs; journal retained, operator recovery required")
+        self.compile(restored, require_dns_default=False)
         self.boundary.load(journal["config"])
         self.write(".route-state.json", journal["state"])
         self.write(".provision-journal.json", {})
