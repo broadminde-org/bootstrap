@@ -193,6 +193,94 @@ tactical coding will take everything down
 
 # Ontology
 
+A written definition of the things your business talks about, and how they relate to each other
+In a form that software can reason over
+
+Explicit specification of a conceptualization
+
 Read again about Ontology and start doing it for documentation of systems and organizations
 
 Start with your personal finances
+
+
+
+
+
+# Bad AI habits
+
+1. outsourcing your communcation
+2. Producing work you can't defend
+3. Reaching for AI before thinking
+
+
+
+
+# SOFTWARE FACTORY = DUMB
+https://www.youtube.com/watch?v=4Oq_gdhjYUw
+
+
+CI/CD good
+its 1/2 of the software factory
+
+
+an assembly line is meant to eliminate variations
+Design engineering evolves a specification as we learn more about the problem
+it benefits from variations
+
+
+we are applying a 19th century mental model to a 21st century cognitive shift
+
+
+
+
+
+# Forward-Deployed Engineer
+
+A good forward deployed engineer doesn't know every tool.
+They can walk into a business, identify the problem, create a solution, and make sure it actually gets used
+
+
+1. Understand the customer
+    The customer doesn't always ask for what they need
+    - Ask the right questions
+    - Write 1 page scope
+    - Decide on a success metric or metrics (goal haha)
+
+2. Connecting your AI to the systems the customer has
+    - API integration
+    - Oauth
+    - Webhooks
+    - Idempotency
+    - Data Pipelines
+
+3. Building the solution
+    - Rapid prototyping - show to staff, iterate
+    - Rag
+    - Tool calling
+    - MCP
+    - Guard Rails
+    - Eval
+
+4. Deploy it
+
+    - Custommers cloud
+    - Cloud, Permissions
+    - Privat
+
+5. Keep it running
+    - Logs
+    - Traces
+    - Accuracy / other model metrics monitoring
+    - Optimizing Cost
+
+6. Hand it over
+    - Demos
+    - Runbooks
+    - Training
+    - Product Feedback
+
+
+
+# Skills
+
+https://github.com/mvanhorn/last30days-skill
