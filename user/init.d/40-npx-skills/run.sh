@@ -45,22 +45,46 @@ if (( ${#SKILLS_AGENTS[@]} == 0 )); then
   exit 1
 fi
 
+# Global skills store shared with Omnigent. `-g` makes npx skills write the
+# canonical copy here; the CLI has no path override, so verify it afterwards.
+SKILLS_HOME="$HOME/.agents/skills"
+
+# Fail loudly if a skill did not land in the global store.
+verify_global_skills() {
+  local skill
+  for skill in "$@"; do
+    if [[ ! -f "$SKILLS_HOME/$skill/SKILL.md" ]]; then
+      echo "ERROR: skill '$skill' missing from $SKILLS_HOME after install." >&2
+      exit 1
+    fi
+  done
+}
+
 # General
 
+GENERAL_SKILLS=(
+  handoff
+  codebase-design
+  wayfinder
+  improve-codebase-architecture
+  grill-with-docs
+  domain-modeling
+  research
+)
+
 npx --yes skills add https://github.com/mattpocock/skills \
-  --skill \
-    handoff \
-    codebase-design \
-    improve-codebase-architecture \
-    grill-with-docs \
-    domain-modeling \
-    research \
+  --skill "${GENERAL_SKILLS[@]}" \
   -g -a "${SKILLS_AGENTS[@]}" -y
+verify_global_skills "${GENERAL_SKILLS[@]}"
+
+ADDY_SKILLS=(
+  frontend-ui-engineering
+)
 
 npx --yes skills add https://github.com/addyosmani/agent-skills \
-  --skill \
-    frontend-ui-engineering \
+  --skill "${ADDY_SKILLS[@]}" \
   -g -a "${SKILLS_AGENTS[@]}" -y
+verify_global_skills "${ADDY_SKILLS[@]}"
 
 # Python
 # npx --yes skills add https://github.com/github/awesome-copilot --skill python-mcp-server-generator -g -y
