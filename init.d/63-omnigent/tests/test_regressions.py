@@ -36,6 +36,83 @@ optional_runtime = load_module("provision_optional")
 
 
 class RegressionTests(unittest.TestCase):
+    def render_bindings(self, section):
+        conf = self.root / "bootstrap.yaml"
+        conf.write_text(yaml.safe_dump({"omnigent": section}))
+        argv = ["render_config.py", "--bootstrap-conf", str(conf),
+                "--config", str(self.root / "config.yaml"),
+                "--env-file", str(self.root / "env"),
+                "--state", str(self.root / "state"),
+                "--dotenv", str(self.root / "absent.env")]
+        with patch("sys.argv", argv), patch.dict(os.environ, {
+                "TEST_OMNIGENT_KEY": "synthetic-key"}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            renderer.main()
+        return output.getvalue()
+
+    def test_binding_render_converges_removes_owned_and_preserves_unmanaged(self):
+        config = self.root / "config.yaml"
+        unmanaged = {"provider": "managed", "default_model": "user-model"}
+        config.write_text(yaml.safe_dump({"inference": {"harnesses": {
+            "codex-native": unmanaged}}, "unrelated": "preserve"}))
+        binding = {"provider": "managed", "default_model": "kimi-model",
+                   "model_allowlist": ["kimi-model", "other-model"]}
+        section = {"providers": {"managed": self.entry},
+                   "inference": {"harnesses": {"pi-native": binding}}}
+        self.render_bindings(section)
+        rendered = yaml.safe_load(config.read_text())
+        self.assertEqual(rendered["inference"]["harnesses"], {
+            "pi-native": binding, "codex-native": unmanaged})
+        paths = [self.root / name for name in
+                 ("config.yaml", "env", "state", "state.inference")]
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
+        self.assertIn("RESULT: unchanged", self.render_bindings(section))
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths})
+        section.pop("inference")
+        self.render_bindings(section)
+        self.assertEqual(yaml.safe_load(config.read_text())["inference"]["harnesses"],
+                         {"codex-native": unmanaged})
+        self.assertFalse((self.root / "state.inference").exists())
+
+    def test_binding_only_and_remove_all_owned(self):
+        config = self.root / "config.yaml"
+        config.write_text(yaml.safe_dump({"providers": {"user": self.entry}}))
+        self.render_bindings({"inference": {"harnesses": {
+            "pi-native": {"provider": "user", "model_allowlist": []}}}})
+        self.assertIn("inference", yaml.safe_load(config.read_text()))
+        self.render_bindings({})
+        self.assertNotIn("inference", yaml.safe_load(config.read_text()))
+        self.assertIn("user", yaml.safe_load(config.read_text())["providers"])
+
+    def test_invalid_native_bindings_and_optional_skip_write_nothing(self):
+        good = {"provider": "managed", "default_model": "model",
+                "model_allowlist": ["model"]}
+        section = {"providers": {"managed": self.entry},
+                   "inference": {"harnesses": {"pi-native": good}}}
+        self.render_bindings(section)
+        paths = [self.root / n for n in ("config.yaml", "env", "state", "state.inference")]
+        before = {p: p.read_bytes() for p in paths}
+        cases = [
+            {"harnesses": {"pi-native": {**good, "provider": "absent"}}},
+            {"harnesses": {"pi-native": {**good, "default_model": "outside"}}},
+            {"harnesses": {"pi-native": {**good, "model_allowlist": "model"}}},
+            {"harnesses": {"pi-native": {**good, "unknown": True}}},
+            {"harnesses": {"unsupported": good}},
+            {"harnesses": {"pi-native": good, "native-pi": good}},
+            {"harnesses": []}, {"unknown": {}},
+        ]
+        for inference in cases:
+            with self.subTest(inference=inference), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.render_bindings({**section, "inference": inference})
+            self.assertEqual(before, {p: p.read_bytes() for p in paths})
+        optional = copy.deepcopy(self.entry)
+        optional["optional"] = True
+        optional["openai"]["api_key_ref"] = "env:MISSING_SYNTHETIC_KEY"
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.render_bindings({**section, "providers": {"managed": optional}})
+        self.assertEqual(before, {p: p.read_bytes() for p in paths})
+
     def test_optional_readiness_and_invalid_settings(self):
         entry = copy.deepcopy(self.entry)
         entry["optional"] = True
@@ -107,6 +184,10 @@ class RegressionTests(unittest.TestCase):
         node = self.root / ".nvm/versions/node/v22.1.0/bin"
         node.mkdir(parents=True)
         link = node / "claude"
+        lower = self.root / ".local/bin/claude"
+        lower.parent.mkdir(parents=True)
+        lower.write_text("retained unrelated CLI")
+        lower.chmod(0o700)
         with patch.object(Path, "home", return_value=self.root), \
                 patch.dict(os.environ, {"PATH": str(node)}), \
                 patch.object(optional_runtime.sys, "prefix", str(root)), \
@@ -119,6 +200,19 @@ class RegressionTests(unittest.TestCase):
             self.assertTrue(optional_runtime.provision("claude-native", node))
             self.assertEqual(link.readlink(), target)
             self.assertFalse(optional_runtime.provision("claude-native", node))
+            with patch.dict(os.environ, {"PATH": os.pathsep.join((str(node), str(lower.parent)))}):
+                self.assertFalse(optional_runtime.provision("claude-native", node))
+                self.assertEqual(lower.read_text(), "retained unrelated CLI")
+                self.assertEqual(lower.stat().st_mode & 0o777, 0o700)
+            with patch.dict(os.environ, {"PATH": os.pathsep.join((str(lower.parent), str(node)))}), \
+                    self.assertRaisesRegex(RuntimeError, "selected node PATH"):
+                optional_runtime.provision("claude-native", node)
+            with patch.object(api, "harness_cli_binary", return_value=str(lower)), \
+                    self.assertRaisesRegex(RuntimeError, "foreign"):
+                optional_runtime.provision("claude-native", node)
+            with patch.object(optional_runtime.shutil, "which", return_value=str(lower)), \
+                    self.assertRaisesRegex(RuntimeError, "foreign"):
+                optional_runtime.provision("claude-native", node)
             install.assert_not_called()
             native.assert_called_with("anthropic")
             version.return_value = False
@@ -130,8 +224,7 @@ class RegressionTests(unittest.TestCase):
             bundle.return_value = str(target)
             system.return_value = "/foreign/claude"
             version.return_value = True
-            with self.assertRaisesRegex(RuntimeError, "foreign"):
-                optional_runtime.provision("claude-native", node)
+            self.assertFalse(optional_runtime.provision("claude-native", node))
             self.assertEqual(link.readlink(), target)
             system.return_value = None
             native.return_value = False

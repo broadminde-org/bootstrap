@@ -267,8 +267,9 @@ configuration fails. Skipped owned providers/env refs are removed, CLIs retained
 The renderer's readiness decision drives owned selected-nvm Pi provisioning for
 Azure_Kimi and emits `claude-native` for ready Azure_Claude. The helper validates
 the owned tool-bundled Claude SDK executable by explicit-path version probe, then
-exposes a symlink at the owned selected-nvm `bin/claude`. Foreign existing CLIs or
-links refuse; absent/incompatible bundles fail. No vendor/global install runs.
+exposes a symlink at the owned selected-nvm `bin/claude`. Foreign managed-slot
+occupants or selected-executable shadowing refuse; unrelated lower-priority CLIs
+are retained. Absent/incompatible bundles fail. No vendor/global install runs.
 Server and worker use the same selected-nvm PATH. Native generic anthropic
 providers set `base_url` and `apiKeyHelper` in protected invocation settings,
 never global credential config. The credential-ready configured path needs no

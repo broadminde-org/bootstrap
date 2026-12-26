@@ -5,7 +5,8 @@ Part of init.d/63-omnigent's deploy-user phase. Runs with the omnigent uv
 tool's own interpreter (PyYAML and the omnigent package are guaranteed present
 there).
 
-Reads the nested `omnigent.providers` map from the resolved bootstrap conf
+Reads `omnigent.providers` and optional `omnigent.inference.harnesses` from the
+resolved bootstrap conf
 (which lib/conf.sh's flat awk reader cannot represent), deep-merges the owned
 provider entries into ~/.omnigent/config.yaml (preserving all unrelated
 content), renders the referenced secret environment into a 0600 env file for
@@ -16,6 +17,8 @@ Ownership: the set of provider names managed here is recorded in the state
 file. A provider dropped from the bootstrap conf is removed from config.yaml
 on the next run; providers never managed by bootstrap are preserved. The env
 file is wholly owned and fully re-rendered each run.
+Harness binding ownership uses a sibling state file with the `.inference` suffix;
+unmanaged bindings are preserved and dropped owned bindings are removed.
 
 Secrets: values come from the process environment or the repo-root .env
 (parsed, never shell-sourced). Values are never printed, logged, or copied
@@ -352,9 +355,11 @@ def validate_with_omnigent(config_home: str, merged: dict) -> None:
             yaml.safe_dump(merged, handle)
         os.environ["OMNIGENT_CONFIG_HOME"] = scratch
         try:
+            from omnigent.inference_config import parse_inference_config
             from omnigent.onboarding import provider_config
             loaded = provider_config.load_config()
             provider_config.load_providers(loaded)
+            parse_inference_config(loaded)
             for family in sorted(VALID_FAMILIES):
                 provider_config.get_default_provider(loaded, family)
         except Exception as exc:  # parser failure: destination must stay unchanged
@@ -381,7 +386,8 @@ def main() -> None:
     parser.add_argument("--state", required=True, help="owned provider names state file")
     args = parser.parse_args()
 
-    for path in (args.config, args.env_file, args.state):
+    binding_state = args.state + ".inference"
+    for path in (args.config, args.env_file, args.state, binding_state):
         check_target(path)
 
     bootstrap = load_yaml_file(args.bootstrap_conf, "bootstrap conf")
@@ -392,6 +398,16 @@ def main() -> None:
     dotenv = parse_dotenv(args.dotenv)
     admin_env = resolve_admin_env(dotenv)
     providers, resolved = ready_providers(providers, dotenv)
+    inference = omnigent_section.get("inference", {})
+    if not isinstance(inference, dict) or set(inference) - {"harnesses"}:
+        die("omnigent.inference must contain only a harnesses mapping")
+    bindings = inference.get("harnesses", {})
+    if not isinstance(bindings, dict):
+        die("omnigent.inference.harnesses must be a mapping")
+    previously_owned_bindings = set()
+    if os.path.isfile(binding_state):
+        with open(binding_state, encoding="utf-8") as handle:
+            previously_owned_bindings = {line.strip() for line in handle if line.strip()}
     harnesses = []
     if "Azure_Kimi" in providers:
         harnesses.append("pi")
@@ -410,37 +426,6 @@ def main() -> None:
         existing = load_yaml_file(args.config, "omnigent config")
 
     changed: list = []
-
-    if not providers:
-        # No managed providers: converge by removing anything we owned before.
-        if previously_owned:
-            current = existing.get("providers") or {}
-            for name in sorted(previously_owned):
-                current.pop(name, None)
-                print(f"removed unmanaged provider: {name}")
-            if current:
-                existing["providers"] = current
-            else:
-                existing.pop("providers", None)
-            validate_with_omnigent(config_home, existing)
-            write_if_changed(
-                args.config, yaml.safe_dump(existing, sort_keys=False), 0o600, changed
-            )
-            if os.path.isfile(args.state):
-                os.unlink(args.state)
-                changed.append(os.path.basename(args.state))
-        if admin_env:
-            rendered_env = "".join(
-                systemd_env_line(name, admin_env[name]) + "\n" for name in sorted(admin_env)
-            )
-            write_if_changed(args.env_file, rendered_env, 0o600, changed)
-        elif os.path.isfile(args.env_file):
-            os.unlink(args.env_file)
-            changed.append(os.path.basename(args.env_file))
-        print("no omnigent.providers configured; provider rendering is a no-op")
-        print("RESULT:" + (" changed " + " ".join(changed) if changed else " unchanged"))
-        print("HARNESS_READY:")
-        return
 
     resolved.update(admin_env)
 
@@ -465,7 +450,34 @@ def main() -> None:
     for name, entry in providers.items():
         if current_providers.get(name) != entry:
             current_providers[name] = entry
-    merged["providers"] = current_providers
+    if current_providers:
+        merged["providers"] = current_providers
+    else:
+        merged.pop("providers", None)
+
+    current_inference = copy.deepcopy(existing.get("inference", {}))
+    if not isinstance(current_inference, dict):
+        die("existing inference must be a mapping")
+    current_bindings = current_inference.get("harnesses", {})
+    if not isinstance(current_bindings, dict):
+        die("existing inference.harnesses must be a mapping")
+    for name in previously_owned_bindings - set(bindings):
+        current_bindings.pop(name, None)
+    current_bindings.update(copy.deepcopy(bindings))
+    # Even an unmanaged/stale provider cannot satisfy a skipped optional binding.
+    skipped = set(omnigent_section.get("providers") or {}) - set(providers)
+    for entry in current_bindings.values():
+        if (isinstance(entry, dict) and isinstance(entry.get("provider"), str)
+                and entry["provider"] in skipped):
+            die("inference binding references a skipped optional provider")
+    if current_bindings:
+        current_inference["harnesses"] = current_bindings
+    else:
+        current_inference.pop("harnesses", None)
+    if current_inference:
+        merged["inference"] = current_inference
+    else:
+        merged.pop("inference", None)
 
     validate_with_omnigent(config_home, merged)
 
@@ -475,9 +487,17 @@ def main() -> None:
     )
     rendered_state = "".join(f"{name}\n" for name in sorted(providers))
 
-    write_if_changed(args.config, rendered_config, 0o600, changed)
-    write_if_changed(args.env_file, rendered_env, 0o600, changed)
-    write_if_changed(args.state, rendered_state, 0o600, changed)
+    if providers or previously_owned or bindings or previously_owned_bindings:
+        write_if_changed(args.config, rendered_config, 0o600, changed)
+    for path, content in (
+        (args.env_file, rendered_env), (args.state, rendered_state),
+        (binding_state, "".join(f"{name}\n" for name in sorted(bindings))),
+    ):
+        if content:
+            write_if_changed(path, content, 0o600, changed)
+        elif os.path.isfile(path):
+            os.unlink(path)
+            changed.append(os.path.basename(path))
 
     print(f"providers: {', '.join(sorted(providers))}")
     print(f"environment variables: {', '.join(sorted(resolved))}")

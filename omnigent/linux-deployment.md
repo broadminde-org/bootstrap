@@ -51,7 +51,8 @@ readiness decision selects owned selected-nvm Pi installation for Kimi and
 emits `claude-native` for ready Claude. The helper validates the owned
 tool-bundled Claude SDK executable with an explicit-path version probe, then
 exposes a symlink at owned selected-nvm `bin/claude`. Missing/incompatible bundles
-and foreign existing CLIs/links refuse; no vendor/global install runs. Server and
+and foreign managed-slot occupants or selected-executable shadowing refuse;
+unrelated lower-priority CLIs are retained. No vendor/global install runs. Server and
 worker share the selected-nvm PATH. Native generic anthropic providers set
 `base_url` and `apiKeyHelper` in protected invocation settings, never global
 credential config. No first-party login is needed on the credential-ready

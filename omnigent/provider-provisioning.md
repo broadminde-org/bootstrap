@@ -1,8 +1,8 @@
 # Omnigent Declarative Provider Provisioning
 
 Disposition: implemented design record. Research verified against the installed
-0.26.0 package on this host (file:line citations held in session evidence;
-re-verify after any `omnigent` upgrade). Step 45 and `render_config.py` implement
+0.26.0 provider research, extended against the installed 0.27.0 inference parser
+(re-verify after any `omnigent` upgrade). Step 63 and `render_config.py` implement
 the declarative provisioning described below.
 
 Goal: render provider configuration for the running Omnigent server from the
@@ -115,7 +115,50 @@ Provider entries use omnigent's native family-block schema (`openai:`,
 `cli-config`, and `bedrock` require interactive setup and are rejected.
 `api_key_ref` must be `env:VAR` (keychain refs are interactive-only).
 
-### Optional Azure Kimi and Claude
+### Authoritative Harness Bindings
+
+Optional `omnigent.inference.harnesses` is rendered to top-level
+`inference.harnesses` in `~/.omnigent/config.yaml`, beside `providers`:
+
+```yaml
+omnigent:
+  inference:
+    harnesses:
+      pi-native:
+        provider: Azure_Kimi
+        default_model: REPLACE_WITH_AZURE_KIMI_DEPLOYMENT_ID
+        model_allowlist:
+          - REPLACE_WITH_AZURE_KIMI_DEPLOYMENT_ID
+```
+
+Provider `models` tiers are advisory aliases, not an enforced shortlist.
+Bindings select an authoritative provider and optionally a literal default model
+and ordered allowlist, overriding legacy provider defaults. The default must
+belong to the allowlist when both are set. An absent allowlist is unrestricted;
+an empty list permits no models. Native Omnigent 0.27.0
+`inference_config.parse_inference_config` validates supported harness identities,
+aliases, duplicate normalized identities, fields, models and provider references.
+This parser is explicitly called in addition to provider validation, even when
+no providers are managed by bootstrap. No credentials or live calls are resolved
+by inference parsing.
+
+Binding names are tracked separately in
+`~/.omnigent/.bootstrap-providers.inference` (0600, compare-before-write).
+Dropping an owned binding removes it; never-owned bindings are preserved.
+The existing provider state format remains unchanged. Omit the entire inference
+section to remove all previously owned bindings. Bindings may select unmanaged
+providers, but every retained binding referencing a skipped optional provider
+fails before config, env or ownership-state writes, even if a stale unmanaged
+provider of that name exists. Remove the binding or supply the provider's inputs;
+bindings are not silently skipped with optional providers.
+
+Local host configuration is not migrated automatically. Add this optional map
+to the supported host config only when its referenced providers are ready, and
+replace placeholder IDs with actual deployment IDs. Existing native bindings
+remain unmanaged until explicitly listed. Offline parser tests do not prove
+native picker behavior, Azure authentication or a successful model call.
+
+### Optional Provider Readiness
 
 The user chose to add placeholders first and supply API keys later. The tracked
 example keeps these entries commented out with synthetic endpoints; the YAML
@@ -156,8 +199,9 @@ fresh uncached compatibility is checked after any install. Ready `Azure_Claude`
 emits `claude-native`. The helper reuses the deploy-user-owned `claude-agent-sdk`
 bundled executable under the Omnigent tool environment, validates its supported
 Claude version range with an explicit-path probe, then exposes a symlink at the
-owned selected-nvm `bin/claude`. Foreign existing CLIs/links refuse, rather than
-being adopted or overwritten. No vendor curl installer or global Claude install
+owned selected-nvm `bin/claude`. Foreign managed-slot occupants or
+selected-executable shadowing refuse, rather than being adopted or overwritten.
+Unrelated lower-priority CLIs are retained. No vendor curl installer or global Claude install
 runs. Missing/incompatible SDK bundles fail clearly and require operator tool
 provisioning. Server and worker use the same selected-nvm PATH.
 
@@ -173,6 +217,18 @@ bundled executable supplies the native CLI, not SDK-agent session selection.
 Create new sessions explicitly selecting `Azure_Claude` and the configured
 deployment model; for Pi, explicitly choose from the Kimi shortlist, with no
 fallback to Claude. Existing sessions do not establish these new selections.
+Step 63 also applies `provision_picker.py` after installation: an audited
+Omnigent 0.27.0 correction replaces `sonnet`, `sonnet_5`, and `haiku` native
+catalog IDs with their resolved model IDs (including cached rows), preserving
+Default, and displaying full Claude model IDs instead of ambiguous short labels.
+Unresolved alias rows and the shared web alias fallback
+are removed; valid resolved Claude models must not be discarded.
+Exact deployment IDs and Default remain available. The helper validates all
+vendor fingerprints before writing, accepts its own patched state idempotently,
+and refuses unknown versions or source drift. Upgrades therefore require a new
+source audit rather than silently restoring the aliases. A browser hard reload
+is required for previously cached UI assets. This does not rewrite old session
+overrides or relax the model allowlist.
 Operator acceptance from the repository root runs `sudo ./init.sh 63-omnigent`
 and reruns the same command. Verify `claude-native` readiness, the compatible
 owned bundle/link, shared server/worker PATH, unchanged worker identity and
@@ -223,7 +279,7 @@ it as the deploy user through a scrubbed environment because it touches `$HOME`)
     optional entries with missing names skip provider and harness provisioning.
 4. Deep-merges owned entries into `~/.omnigent/config.yaml` preserving all
    unrelated content; validates the merged result with omnigent's own
-   parser (`onboarding.provider_config`) in a scratch config home before
+    parsers (`onboarding.provider_config` and `inference_config`) in a scratch config home before
    writing anything. Note: the first managed write reformats the file via
    PyYAML (comments are dropped, extras preserved).
 5. Writes `config.yaml` (0600), `~/.omnigent/env` (0600), and the state
@@ -241,8 +297,6 @@ when present).
 ## Deferred
 
 - Kilo-as-harness integration (own session; harness behavior unverified).
-- `inference.harnesses` per-harness bindings and `model_allowlist` — add when
-  the codex-team bundle needs per-role models.
 - Server-wide policies/`policy_modules`; admin-seed env rendering is implemented
   above, while interactive account management remains application-owned.
 - Ollama model pull/inventory automation (endpoint config only here).

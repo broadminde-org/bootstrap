@@ -43,12 +43,7 @@ def provision(harness: str, node_bin: Path) -> bool:
         link = node_bin / "claude"
         candidates = {Path(p) for p in (
             api.harness_cli_binary("anthropic"), shutil.which("claude"),
-            executor._find_system_claude(),
         ) if p}
-        for directory in os.environ["PATH"].split(os.pathsep):
-            candidate = Path(directory) / "claude"
-            if candidate.exists() or candidate.is_symlink():
-                candidates.add(candidate)
         if link.exists() or link.is_symlink():
             candidates.add(link)
         for candidate in candidates:

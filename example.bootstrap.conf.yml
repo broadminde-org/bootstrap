@@ -211,6 +211,19 @@ ufw:
 #         models:
 #           default: llama3.3
 # These commented placeholders do not activate providers. Approved scoped defaults:
+# Optional authoritative per-harness bindings (under omnigent, beside providers):
+#   inference:
+#     harnesses:
+#       pi-native:
+#         provider: Azure_Kimi
+#         default_model: REPLACE_WITH_AZURE_KIMI_DEPLOYMENT_ID
+#         model_allowlist:
+#           - REPLACE_WITH_AZURE_KIMI_DEPLOYMENT_ID
+# Provider models tiers are advisory aliases, not an enforced model shortlist.
+# Bindings override provider defaults; model_allowlist restricts literal model IDs.
+# Enable a binding only when its provider is ready: a skipped optional provider
+# referenced by any retained binding fails rendering before managed-file writes.
+# Dropped owned bindings are removed; unmanaged bindings are preserved.
 # Azure_AI stays true; Azure_Claude selects anthropic; Azure_Kimi selects pi.
 # Pi must use its Kimi shortlist, not fall back to Claude.
 # Replace synthetic endpoints and deployment IDs before opting in; endpoint

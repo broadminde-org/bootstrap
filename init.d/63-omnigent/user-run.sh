@@ -242,6 +242,10 @@ else
   echo 'No bootstrap conf resolved; skipping provider rendering.'
 fi
 
+picker_out="$("$tool_python" "$step_dir/provision_picker.py")" || die 'Native picker correction refused; audit the installed version and source before activation.'
+printf '%s\n' "$picker_out"
+[[ "$picker_out" == *"RESULT: changed"* ]] && providers_changed=true
+
 rendered="$(< "$step_dir/omnigent.service")"
 rendered="${rendered//@NODE_BIN@/$node_bin}"
 rendered="${rendered//@TOOL_BIN@/$tool_bin}"

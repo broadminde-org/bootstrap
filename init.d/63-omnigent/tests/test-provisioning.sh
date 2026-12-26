@@ -35,6 +35,7 @@ reset() {
   unset TOPOLOGY_JSON TOPOLOGY_FAIL FIREWALL_JSON FIREWALL_FAIL FIREWALL_NOW FIREWALL_FAIL_CALL ROUTES_JSON ROUTES_FAIL ROUTES_FAIL_CALL ROUTES_DELAY DATE_TICK PREREQUISITE_FAIL FIREWALL_REGISTRY_JSON FIREWALL_REGISTER_FAIL ROUTE_REGISTER_FAIL ROUTE_REGISTRY_JSON
   unset OMNIGENT_TEST_DNS_STATUS UFW_ALLOW_FAIL ENROLL_FAIL CODEX_FAIL CODEX_RESULT
   unset OPTIONAL_FAIL OPTIONAL_RESULT READY_HARNESSES
+  unset PICKER_FAIL PICKER_RESULT
   : > "$HOME/.mock-ufw-registered"
   printf '{"fulldomain":"acme-account.example.invalid"}\n' > "$scratch/acmedns.json"
   export OMNIGENT_ACME_CONFIG="$scratch/acmedns.json"
@@ -89,6 +90,11 @@ json_change() {
 }
 reset; run ok
 has "$TEST_LOG" 'enroll_host.py --server http://127.0.0.1:6767'
+has "$TEST_LOG" provision_picker.py
+reset; export PICKER_FAIL=1; run bad
+has "$scratch/output" 'Native picker correction refused'
+absent "$TEST_LOG" 'start omnigent.service'
+reset; run ok
 has "$TEST_LOG" "provision_codex.py --node-bin $HOME/.nvm/versions/node/v22.1.0/bin"
 has "$TEST_LOG" '--worker-path'
 reset; export CODEX_FAIL=1; run bad
@@ -119,6 +125,7 @@ has "$scratch/output" 'Persistent worker enrollment failed'
 reset; run ok
 unit="$HOME/.config/systemd/user/omnigent.service"
 has "$unit" 'server --host 127.0.0.1 --port 6767'
+has "$unit" 'Environment="OMNIGENT_FEATURES=usage_page"'
 absent "$unit" 'ExecStartPre='
 has "$unit" "$HOME/.nvm/versions/node/v22.1.0/bin:$HOME/.local/bin"
 has "$TEST_LOG" '--upgrade --link-mode copy'
@@ -126,6 +133,10 @@ absent "$TEST_LOG" '--force'; absent "$TEST_LOG" '--reinstall'
 export ACTIVE=1 LISTENER='LISTEN 0 128 127.0.0.1:6767 0.0.0.0:* users:(("omni",pid=123,fd=3))'
 : > "$TEST_LOG"; run ok
 absent "$TEST_LOG" daemon-reload; absent "$TEST_LOG" restart; absent "$TEST_LOG" ' start '
+export PICKER_RESULT=changed
+: > "$TEST_LOG"; run ok; has "$TEST_LOG" 'restart omnigent.service'
+export PICKER_RESULT=unchanged
+: > "$TEST_LOG"; run ok; absent "$TEST_LOG" 'restart omnigent.service'
 export READY_HARNESSES=claude-native OPTIONAL_RESULT=changed
 : > "$TEST_LOG"; run ok; has "$TEST_LOG" 'restart omnigent.service'
 export OPTIONAL_RESULT=unchanged
@@ -215,6 +226,7 @@ for mode in auto required; do
   has "$TEST_LOG" 'enroll_host.py --server https://omni.example.invalid'
   unit="$HOME/.config/systemd/user/omnigent.service"
   has "$unit" 'server --host 172.17.0.1 --port 6767'
+  has "$unit" 'Environment="OMNIGENT_FEATURES=usage_page"'
   has "$unit" 'ExecStartPre=/usr/bin/python3'
   has "$unit" 'gate --hostname omni.example.invalid --bind 172.17.0.1 --port 6767'
   has "$unit" '--route-app omnigent --firewall-app omnigent'

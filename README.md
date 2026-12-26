@@ -98,7 +98,8 @@ fails. Skipped owned entries/env references are removed, installed CLIs retained
 Ready Kimi provisions owned selected-nvm Pi; ready Claude emits `claude-native`.
 The helper validates the owned Omnigent tool's Claude SDK bundle by explicit-path
 version probe, then exposes its executable by symlink at owned selected-nvm
-`bin/claude`. Foreign existing CLIs/links and missing/incompatible bundles refuse;
+`bin/claude`. Foreign managed-slot occupants, selected-executable shadowing and
+missing/incompatible bundles refuse; unrelated lower-priority CLIs are retained;
 no vendor/global Claude installer runs. Server and worker use the same PATH.
 Native generic anthropic providers use `base_url` and `apiKeyHelper` in protected
 invocation settings, not global credential config. No first-party login is needed

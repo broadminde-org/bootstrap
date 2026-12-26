@@ -21,6 +21,9 @@ case "$cmd" in
     esac ;;
   python)
     case "$*" in
+      *provision_picker.py*)
+        [[ "${PICKER_FAIL:-0}" == 0 ]] || exit 1
+        printf 'RESULT: %s\n' "${PICKER_RESULT:-unchanged}" ;;
       *provision_codex.py*)
         [[ "${CODEX_FAIL:-0}" == 0 ]] || exit 1
         printf 'RESULT: %s\n' "${CODEX_RESULT:-unchanged}" ;;
