@@ -67,13 +67,13 @@ rollback() {
         echo 'Error: rollback failed; original bytes/mode remain in private migration staging. Stop and recover manually.' >&2
         exit 1
       fi
-      echo 'Restored the original kilo.jsonc bytes and mode after unsuccessful validation.' >&2
+      echo 'Restored the original kilo.jsonc bytes and mode after interrupted installation.' >&2
     else
       if ! rm -f "$live_config" 2>/dev/null; then
         echo 'Error: rollback could not restore original absence. Stop and recover manually.' >&2
         exit 1
       fi
-      echo 'Restored original kilo.jsonc absence after unsuccessful validation.' >&2
+      echo 'Restored original kilo.jsonc absence after interrupted installation.' >&2
     fi
   fi
   rm -f "$candidate" "$backup" 2>/dev/null || status=1
@@ -94,9 +94,9 @@ fi
 input_config="$source_config"
 [[ "$had_live" != true ]] || input_config="$live_config"
 # Preflight shares admission, including the final splice syntax check, but has
-# no output file, staging directory, config write, or client initialization.
-# The parser edits only selected member spans, not serialized live values.
-# JSON::PP is core Perl; parsing requires no installation or client startup.
+# no output file, staging directory, or config write. The migrator never invokes
+# a client. The parser edits only selected member spans, not serialized live
+# values. JSON::PP is core Perl; parsing requires no installation.
 if ! perl - "$input_config" "$candidate" "$command_file" "$patterns_file" "$source_config" "$preflight" >/dev/null 2>&1 <<'PERL'
 use strict;
 use warnings;
@@ -336,18 +336,16 @@ then
   manual_merge 'unsupported, ambiguous, duplicate, or conflicting configuration structure'
 fi
 if [[ "$preflight" == true ]]; then
-  echo '  kilo.jsonc structural preflight passed; no files written or client initialized.'
+  echo '  kilo.jsonc structural preflight passed; no files written and no client invoked.'
   exit 0
 fi
 
-# Client diagnostics may contain arbitrary live values. Never relay or retain
-# them. This validation runs only when the operator executes this migrator.
+# No client is ever invoked: this migrator performs offline structural
+# admission and installation only. Effective-configuration validation is a
+# separate operator action against an identified official client release.
 if [[ "$had_live" == true ]] && cmp -s "$candidate" "$live_config"; then
-  if ! kilo config check >/dev/null 2>&1; then
-    manual_merge 'client validation rejected the unchanged effective configuration'
-  fi
   validated=true
-  echo '  kilo.jsonc unchanged; client configuration validation passed (not enforcement qualification).'
+  echo '  kilo.jsonc unchanged; structural migration checks passed (not effective-client validation).'
   exit 0
 fi
 
@@ -359,8 +357,5 @@ fi
 # statement cannot discard the original backup.
 installed=true
 mv -f "$candidate" "$live_config" 2>/dev/null || manual_merge 'cannot install the staged configuration'
-if ! kilo config check >/dev/null 2>&1; then
-  manual_merge 'client validation rejected the migrated effective configuration'
-fi
 validated=true
-echo '  kilo.jsonc managed policy migrated; client configuration validation passed (not enforcement qualification).'
+echo '  kilo.jsonc managed policy migrated; structural checks passed (not effective-client validation).'

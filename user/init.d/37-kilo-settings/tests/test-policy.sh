@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local regression checks use disposable non-root state and a stub validator.
-# They do not invoke an installed client or prove tool permission enforcement.
+# Local regression checks use disposable non-root state and a rejecting client
+# stub. The step must never invoke a client; no effective-client or tool
+# permission enforcement is proven.
 [[ $EUID -ne 0 ]] || { echo 'Run as a non-root user.' >&2; exit 1; }
 
 STEP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,23 +48,20 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home"
 mkdir -p "$HOME/.config/kilo" "$tmp/bin"
+# Any client invocation is a failure: record it and reject every command.
 cat > "$tmp/bin/kilo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "${1:-}" == config && "${2:-}" == check ]] || exit 2
-if [[ "${KILO_TEST_NO_CLIENT:-0}" == 1 ]]; then
-  : > "$KILO_TEST_CLIENT_MARKER"
-  exit 99
-fi
-if [[ "${KILO_TEST_FAIL:-0}" == 1 ]]; then
-  printf 'ghp_%036d\n' 0
-  printf 'ghp_%036d\n' 0 >&2
-  exit 1
-fi
-[[ -f "$HOME/.config/kilo/kilo.jsonc" ]]
+: > "$KILO_TEST_CLIENT_MARKER"
+exit 99
 EOF
 chmod +x "$tmp/bin/kilo"
 export PATH="$tmp/bin:$PATH"
+export KILO_TEST_CLIENT_MARKER="$tmp/client-called"
+
+assert_no_client() {
+  [[ ! -e "$KILO_TEST_CLIENT_MARKER" ]] || fail "$1"
+}
 
 run_success_case() {
   local fixture="$1" live="$HOME/.config/kilo/kilo.jsonc" before_second
@@ -73,17 +71,17 @@ run_success_case() {
   before_second="$(sha256sum "$live")"
   "$MIGRATOR" "$CONFIG" "$live" >/dev/null
   [[ "$(sha256sum "$live")" == "$before_second" ]] || fail "$fixture changed on its second migration"
+  assert_no_client "migration of $fixture invoked a client"
 }
 
 run_conflict_case() {
   local fixture="$1" live="$HOME/.config/kilo/kilo.jsonc" before
   cp "$FIXTURES/$fixture" "$live"
   before="$(sha256sum "$live")"
-  if KILO_TEST_NO_CLIENT=1 KILO_TEST_CLIENT_MARKER="$tmp/conflict-client-called" \
-      "$MIGRATOR" --preflight "$CONFIG" "$live" >"$tmp/conflict-preflight.out" 2>&1; then
+  if "$MIGRATOR" --preflight "$CONFIG" "$live" >"$tmp/conflict-preflight.out" 2>&1; then
     fail "$fixture unexpectedly passed structural preflight"
   fi
-  [[ ! -e "$tmp/conflict-client-called" ]] || fail 'conflict preflight invoked a client'
+  assert_no_client 'conflict preflight invoked a client'
   [[ "$(sha256sum "$live")" == "$before" ]] || fail "$fixture changed during preflight rejection"
   require_literal "$tmp/conflict-preflight.out" 'Manual merge required:'
   if "$MIGRATOR" "$CONFIG" "$live" >"$tmp/conflict.out" 2>&1; then
@@ -91,6 +89,7 @@ run_conflict_case() {
   fi
   [[ "$(sha256sum "$live")" == "$before" ]] || fail "$fixture changed after rejection"
   require_literal "$tmp/conflict.out" 'Manual merge required:'
+  assert_no_client "conflict migration of $fixture invoked a client"
 }
 
 assert_policy "$CONFIG"
@@ -146,8 +145,9 @@ perl -0e '
   }
 ' "$FIXTURES/inherited-ordered-read.jsonc" "$HOME/.config/kilo/kilo.jsonc" || fail 'complete inherited ordered read policy changed'
 
-# These are ordering/splice regressions, not a permission evaluator. The stub
-# validator above proves no client/tool enforcement, visibility or connection.
+# These are ordering/splice regressions, not a permission evaluator. The
+# rejecting stub above proves no client/tool enforcement, visibility or
+# connection; the step never invokes a client.
 run_success_case later-overlapping-allows.jsonc
 require_literal "$HOME/.config/kilo/kilo.jsonc" '"*.env": "ask"'
 require_literal "$HOME/.config/kilo/kilo.jsonc" '"git status": "allow"'
@@ -185,7 +185,7 @@ require_literal "$HOME/.config/kilo/kilo.jsonc" '// "sudo": "deny",'
 run_success_case comment-anchor.jsonc
 require_literal "$HOME/.config/kilo/kilo.jsonc" '// "*": "allow",'
 
-# First installation uses the source and validates it in the isolated HOME.
+# First installation uses the source in the isolated HOME.
 rm -f "$HOME/.config/kilo/kilo.jsonc"
 "$MIGRATOR" "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" >/dev/null
 cmp -s "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" || fail "first installation did not copy the source"
@@ -212,17 +212,15 @@ if "$MIGRATOR" "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" > "$tmp/encoding.out" 2
 fi
 [[ "$(sha256sum "$HOME/.config/kilo/kilo.jsonc")" == "$encoding_before" ]] || fail 'invalid UTF-8 config mutated'
 
-# Structural preflight must neither initialize a client nor prepare a missing
+# Structural preflight must neither invoke a client nor prepare a missing
 # parent/config. Preflight shares the normal migrator's admission checks.
-export KILO_TEST_NO_CLIENT=1 KILO_TEST_CLIENT_MARKER="$tmp/preflight-client-called"
 "$MIGRATOR" --preflight "$CONFIG" "$tmp/absent/kilo.jsonc" >/dev/null
 [[ ! -e "$tmp/absent" ]] || fail 'preflight created a parent directory'
 cp "$FIXTURES/later-overlapping-allows.jsonc" "$HOME/.config/kilo/kilo.jsonc"
 preflight_before="$(sha256sum "$HOME/.config/kilo/kilo.jsonc")"
 "$MIGRATOR" --preflight "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" >/dev/null
 [[ "$(sha256sum "$HOME/.config/kilo/kilo.jsonc")" == "$preflight_before" ]] || fail 'preflight wrote config'
-[[ ! -e "$KILO_TEST_CLIENT_MARKER" ]] || fail 'preflight invoked a client'
-unset KILO_TEST_NO_CLIENT KILO_TEST_CLIENT_MARKER
+assert_no_client 'preflight invoked a client'
 
 # A symlink is rejected without changing its target.
 cp "$FIXTURES/no-instructions.jsonc" "$tmp/symlink-target.jsonc"
@@ -234,40 +232,25 @@ if "$MIGRATOR" "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" >"$tmp/symlink.out" 2>&
 fi
 [[ "$(sha256sum "$tmp/symlink-target.jsonc")" == "$target_before" ]] || fail "symlink target changed"
 
-# Failed validation rolls the exact original content and mode back.
+# Successful replacement preserves the destination mode.
 rm -f "$HOME/.config/kilo/kilo.jsonc"
 cp "$FIXTURES/no-instructions.jsonc" "$HOME/.config/kilo/kilo.jsonc"
 chmod 0640 "$HOME/.config/kilo/kilo.jsonc"
-rollback_before="$(sha256sum "$HOME/.config/kilo/kilo.jsonc")"
-if KILO_TEST_FAIL=1 "$MIGRATOR" "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" >"$tmp/rollback.out" 2>&1; then
-  fail "validation failure unexpectedly succeeded"
-fi
-[[ "$(sha256sum "$HOME/.config/kilo/kilo.jsonc")" == "$rollback_before" ]] || fail "validation failure did not restore content"
-[[ "$(stat -c %a "$HOME/.config/kilo/kilo.jsonc")" == 640 ]] || fail "validation failure did not restore mode"
-require_literal "$tmp/rollback.out" 'Restored the original'
-if grep -Eq 'ghp_[0-9]{36}' "$tmp/rollback.out"; then
-  fail 'stub diagnostic sensitive content was emitted or retained'
-fi
-
-# Failed first installation must restore absence, not retain a rejected config.
-rm -f "$HOME/.config/kilo/kilo.jsonc"
-if KILO_TEST_FAIL=1 "$MIGRATOR" "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" >"$tmp/absence-rollback.out" 2>&1; then
-  fail 'failed first installation unexpectedly succeeded'
-fi
-[[ ! -e "$HOME/.config/kilo/kilo.jsonc" ]] || fail 'failed first installation retained config'
-if compgen -G "$HOME/.config/kilo/.kilo-migration.*" >/dev/null; then
-  fail 'failed first installation retained staging'
-fi
-require_literal "$tmp/absence-rollback.out" 'Restored original kilo.jsonc absence'
-if grep -Eq 'ghp_[0-9]{36}' "$tmp/absence-rollback.out"; then
-  fail 'first-install stub sensitive diagnostic was emitted or retained'
-fi
-cp "$FIXTURES/no-instructions.jsonc" "$HOME/.config/kilo/kilo.jsonc"
-chmod 0640 "$HOME/.config/kilo/kilo.jsonc"
-
-# Successful replacement also preserves the destination mode.
 "$MIGRATOR" "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" >/dev/null
 [[ "$(stat -c %a "$HOME/.config/kilo/kilo.jsonc")" == 640 ]] || fail "migration did not preserve mode"
+assert_no_client 'changed-path migration invoked a client'
+
+# An already migrated (unchanged) file is left byte-identical without a client.
+unchanged_before="$(sha256sum "$HOME/.config/kilo/kilo.jsonc")"
+"$MIGRATOR" "$CONFIG" "$HOME/.config/kilo/kilo.jsonc" >"$tmp/unchanged.out" 2>&1
+[[ "$(sha256sum "$HOME/.config/kilo/kilo.jsonc")" == "$unchanged_before" ]] || fail 'unchanged path changed bytes'
+[[ "$(stat -c %a "$HOME/.config/kilo/kilo.jsonc")" == 640 ]] || fail 'unchanged path changed mode'
+require_literal "$tmp/unchanged.out" 'kilo.jsonc unchanged'
+require_literal "$tmp/unchanged.out" 'not effective-client validation'
+if grep -Eq 'Manual merge required:|client startup|kilo debug' "$tmp/unchanged.out"; then
+  fail 'unchanged path reported a refusal or client interaction'
+fi
+assert_no_client 'unchanged path invoked a client'
 
 # The following assertions intentionally match literal Markdown/code text.
 # Nested prefix-named Python tests need a separate worktree-relative pattern.
@@ -392,4 +375,5 @@ require_literal "$RUNNER" '"$STEP_DIR/migrate-kilo-jsonc.sh" "$cfg_src" "$cfg_ds
 require_literal "$REPO_ROOT/AGENTS.md" 'Chat LLM sessions must never execute privilege escalation'
 require_literal "$REPO_ROOT/README.md" 'Chat LLM sessions never execute privilege escalation'
 
-echo 'PASS: canonical denial strings, decision-flow source contracts, and isolated migration file invariants (not effective enforcement or behavioral qualification)'
+assert_no_client 'a client was invoked during the policy suite'
+echo 'PASS: canonical denial strings, decision-flow source contracts, and isolated migration file invariants with no client invocation (not effective enforcement or behavioral qualification)'

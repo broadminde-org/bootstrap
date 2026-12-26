@@ -19,25 +19,14 @@ command -v python3 >/dev/null 2>&1 || {
   exit 1
 }
 # Validate inventory, selection, redirected paths, state and destination types
-# before any deployment writes or client validation.
+# before any deployment writes.
 python3 "$STEP_DIR/context-files.py" preflight
 "$STEP_DIR/migrate-kilo-jsonc.sh" --preflight "$SRC_CONFIG/kilo.jsonc" "$KILO_CONFIG/kilo.jsonc"
 
-NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
-  echo 'ERROR: nvm is not installed; run 35-node and 36-kilo first.' >&2
-  exit 1
-fi
-# shellcheck disable=SC1091
-source "$NVM_DIR/nvm.sh" --no-use
-nvm use --delete-prefix default >/dev/null
-if ! command -v kilo >/dev/null 2>&1; then
-  echo 'ERROR: kilo CLI is not available; run 36-kilo first.' >&2
-  exit 1
-fi
-
-# Use the official client already supplied by step 36. No private capability
-# protocol or implicit client installation; normal JSONC validation stays below.
+# This step performs offline file/structural synchronization only. It never
+# invokes the Kilo client: effective-configuration validation and any client
+# startup/database migration are separate operator actions on the client
+# supplied by step 36.
 
 mkdir -p "$KILO_CONFIG" "$KILO_HOME"
 python3 "$STEP_DIR/context-files.py" config
@@ -77,6 +66,7 @@ fi
 python3 "$STEP_DIR/context-files.py" skills
 echo '37-kilo-settings: canonical context deployed; extras and deselected optionals retained.'
 echo 'Private per-file deployment receipts: ~/.local/state/bootstrap/kilo-context/'
-echo 'JSONC validation/rollback does not restore the whole step.'
+echo 'JSONC structural checks/rollback do not restore the whole step.'
 echo 'Seeded server definitions are retained; permissions do not prove tool visibility or connection state.'
+echo 'Effective client configuration validation is a separate operator action (kilo debug config); this step never invokes the client.'
 echo 'Reload/restart only at the separately approved operator time.'

@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # LOCAL REGRESSION: exercises copies of the user runner and reverse wrapper in
-# disposable non-root state, with stubbed nvm/client and no installation/network.
-# This is not live deployment or official-client permission qualification.
+# disposable non-root state, with a rejecting client stub and no
+# installation/network. This is not live deployment or official-client
+# permission qualification.
 # Usage from any CWD: bash /path/to/37-kilo-settings/tests/test-deployment.sh
 [[ $EUID -ne 0 ]] || { echo 'Run as a non-root user.' >&2; exit 1; }
 STEP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,7 +12,7 @@ REPO="$(cd "$STEP/../../.." && pwd)"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 work="$scratch/repo"
-mkdir -p "$work/user/init.d/lib" "$work/init.d/lib" "$scratch/home/.nvm" "$scratch/bin"
+mkdir -p "$work/user/init.d/lib" "$work/init.d/lib" "$scratch/bin"
 cp "$REPO/user/init.sh" "$work/user/init.sh"
 cp "$REPO/user/sync-kilo-context.sh" "$work/user/sync-kilo-context.sh"
 cp "$REPO/user/init.d/lib/common.sh" "$work/user/init.d/lib/common.sh"
@@ -22,29 +23,18 @@ cat > "$work/bootstrap.conf.yml" <<'CONF'
 capabilities:
   dev: false
 CONF
-cat > "$scratch/home/.nvm/nvm.sh" <<'NVM'
-nvm() { return 0; }
-NVM
+# No nvm stub: the step must not require or invoke nvm or the client.
 cat > "$scratch/bin/kilo" <<'KILO'
 #!/usr/bin/env bash
 set -euo pipefail
-# Only the existing JSONC validation path is accepted; any extra client command
-# is recorded and rejected, so a prerequisite probe cannot silently return.
-if [[ $# -ne 2 || "${1:-}" != config || "${2:-}" != check ]]; then
-  : > "$KILO_TEST_UNEXPECTED_MARKER"
-  exit 2
-fi
-[[ -z "${KILO_TEST_CONFIG_MARKER:-}" ]] || : > "$KILO_TEST_CONFIG_MARKER"
-if [[ "${KILO_TEST_FAIL:-0}" == 1 ]]; then
-  printf 'ghp_%036d\n' 0
-  printf 'ghp_%036d\n' 0 >&2
-  exit 1
-fi
+# Any client invocation is unexpected: record it and reject, so no client
+# command can silently return.
+: > "$KILO_TEST_UNEXPECTED_MARKER"
+exit 2
 KILO
 chmod 0755 "$scratch/bin/kilo" "$work/user/init.sh" "$work/user/sync-kilo-context.sh"
-export HOME="$scratch/home" NVM_DIR="$scratch/home/.nvm" PATH="$scratch/bin:$PATH"
-unset BOOTSTRAP_CONFIG_FILE KILO_OPTIONAL_SKILLS KILO_TEST_FAIL
-export KILO_TEST_CONFIG_MARKER="$scratch/config-called"
+export HOME="$scratch/home" PATH="$scratch/bin:$PATH"
+unset BOOTSTRAP_CONFIG_FILE KILO_OPTIONAL_SKILLS
 export KILO_TEST_UNEXPECTED_MARKER="$scratch/unexpected-client-command"
 # Prevent Python module loading from writing bytecode into the source tree.
 export PYTHONDONTWRITEBYTECODE=1
@@ -62,18 +52,16 @@ deploy() {
   "$work/user/init.sh" 37-kilo-settings > "$scratch/deploy.out" 2>&1
 }
 
-# Existing structural/selection preflight must still reject before writes or
-# client validation. nvm is supplied through the isolated NVM_DIR.
+# Existing structural/selection preflight must still reject before any writes.
 if HOME="$scratch/fresh-home" KILO_OPTIONAL_SKILLS=unknown-skill deploy; then
   fail 'invalid selection passed preflight'
 fi
-[[ ! -e "$scratch/fresh-home" && ! -e "$work/.kilocodeignore" && ! -e "$KILO_TEST_CONFIG_MARKER" ]] || fail 'preflight rejection created state or reached validation'
-[[ ! -e "$KILO_TEST_UNEXPECTED_MARKER" ]] || fail 'preflight invoked an unexpected client command'
+[[ ! -e "$scratch/fresh-home" && ! -e "$work/.kilocodeignore" ]] || fail 'preflight rejection created state'
+[[ ! -e "$KILO_TEST_UNEXPECTED_MARKER" ]] || fail 'preflight invoked a client'
 
-# Fresh normal deployment needs only the validator stub, not a capability API.
+# Fresh normal deployment performs offline synchronization only; no client runs.
 KILO_OPTIONAL_SKILLS=skill-creator deploy
-[[ -f "$KILO_TEST_CONFIG_MARKER" ]] || fail 'normal deployment did not validate JSONC'
-[[ ! -e "$KILO_TEST_UNEXPECTED_MARKER" ]] || fail 'normal deployment invoked an unexpected client command'
+[[ ! -e "$KILO_TEST_UNEXPECTED_MARKER" ]] || fail 'normal deployment invoked a client'
 for agent in architect code-reviewer mapper; do
   cmp -s "$managed/_config/kilo/agents/$agent.md" "$live/agents/$agent.md" || fail 'corrected agent not deployed'
 done
@@ -131,32 +119,22 @@ if "$work/user/sync-kilo-context.sh" --apply "$key" > "$scratch/stale.out" 2>&1;
   fail 'stale baseline imported another change'
 fi
 
-# A client-validation failure after earlier file deployment must restore only
-# JSONC while retaining the successfully deployed file and its receipt.
+# A changed JSONC migrates offline with no client invocation; earlier file
+# deployment and receipts are retained, and repeated runs are idempotent.
 printf '%s\n' 'Next canonical baseline.' >> "$source"
 cp "$managed/tests/fixtures/no-instructions.jsonc" "$live/kilo.jsonc"
 chmod 0640 "$live/kilo.jsonc"
 json_before="$(sha256sum "$live/kilo.jsonc")"
-for trace in plain traced; do
-  rm -f "$KILO_TEST_CONFIG_MARKER"
-  status=0
-  if [[ "$trace" == traced ]]; then
-    env "SHELLOPTS=$SHELLOPTS:xtrace" KILO_TEST_FAIL=1 "$work/user/init.sh" 37-kilo-settings > "$scratch/deploy.out" 2>&1 || status=$?
-  else
-    KILO_TEST_FAIL=1 deploy || status=$?
-  fi
-  [[ "$status" == 1 ]] || fail 'validation rejection status not exact runner failure'
-  [[ -f "$KILO_TEST_CONFIG_MARKER" ]] || fail 'failure did not reach JSONC validation'
-  [[ "$(sha256sum "$live/kilo.jsonc")" == "$json_before" ]] || fail 'JSONC rollback bytes changed'
-  [[ "$(stat -c %a "$live/kilo.jsonc")" == 640 ]] || fail 'JSONC rollback mode changed'
-  if grep -Eq 'ghp_[0-9]{36}' "$scratch/deploy.out"; then fail 'validator diagnostic leaked'; fi
-done
-[[ "$(sha256sum "$live/kilo.jsonc")" == "$json_before" ]] || fail 'JSONC rollback bytes changed'
-[[ "$(stat -c %a "$live/kilo.jsonc")" == 640 ]] || fail 'JSONC rollback mode changed'
-cmp -s "$source" "$target" || fail 'earlier successful file write unexpectedly rolled back'
+deploy
+[[ ! -e "$KILO_TEST_UNEXPECTED_MARKER" ]] || fail 'changed deployment invoked a client'
+[[ "$(stat -c %a "$live/kilo.jsonc")" == 640 ]] || fail 'JSONC migration did not preserve mode'
+[[ "$(sha256sum "$live/kilo.jsonc")" != "$json_before" ]] || fail 'changed JSONC was not migrated'
+cmp -s "$source" "$target" || fail 'managed config file not refreshed'
+grep -Fq 'structural checks passed (not effective-client validation)' "$scratch/deploy.out" || fail 'structural-only migration diagnostic missing'
+if grep -Eq 'client startup|effective configuration' "$scratch/deploy.out"; then fail 'effective-client validation language returned'; fi
+deploy
 [[ "$(sha256sum "$state/$receipt_id.json")" != "$receipt_before" ]] || fail 'earlier successful receipt not advanced'
 deploy
-deploy
 [[ -f "$live/rules/user-extra.md" ]] || fail 'user rule extra removed'
-[[ ! -e "$KILO_TEST_UNEXPECTED_MARKER" ]] || fail 'deployment invoked an unexpected client command'
-echo 'PASS: isolated deployment/import convergence and JSONC-only rollback (stub client, not enforcement)'
+[[ ! -e "$KILO_TEST_UNEXPECTED_MARKER" ]] || fail 'deployment invoked a client'
+echo 'PASS: isolated deployment/import convergence and offline JSONC migration with no client invocation (not enforcement)'
