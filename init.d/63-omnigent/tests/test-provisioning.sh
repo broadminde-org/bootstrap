@@ -34,6 +34,7 @@ reset() {
   unset MISSING_PYTHON OLD_PYTHON BUS_FAIL INSTALL_FAIL VERIFY_FAIL PACKAGE_CHANGE FRAGMENT DROPINS LISTENER POST_LISTENER ACTIVE START_FAIL RENDER_FAIL CONF_PROVIDERS OMNIGENT_CENTRAL_JSON OMNIGENT_CADDY_ROUTE OMNIGENT_FIREWALL_RULE
   unset TOPOLOGY_JSON TOPOLOGY_FAIL FIREWALL_JSON FIREWALL_FAIL FIREWALL_NOW FIREWALL_FAIL_CALL ROUTES_JSON ROUTES_FAIL ROUTES_FAIL_CALL ROUTES_DELAY DATE_TICK PREREQUISITE_FAIL FIREWALL_REGISTRY_JSON FIREWALL_REGISTER_FAIL ROUTE_REGISTER_FAIL ROUTE_REGISTRY_JSON
   unset OMNIGENT_TEST_DNS_STATUS UFW_ALLOW_FAIL ENROLL_FAIL CODEX_FAIL CODEX_RESULT
+  unset OPTIONAL_FAIL OPTIONAL_RESULT READY_HARNESSES
   : > "$HOME/.mock-ufw-registered"
   printf '{"fulldomain":"acme-account.example.invalid"}\n' > "$scratch/acmedns.json"
   export OMNIGENT_ACME_CONFIG="$scratch/acmedns.json"
@@ -95,6 +96,16 @@ has "$scratch/output" 'Native Codex provisioning failed'
 absent "$TEST_LOG" render_config.py; absent "$TEST_LOG" 'start omnigent.service'
 reset; export CODEX_RESULT=changed; run ok
 has "$TEST_LOG" 'enroll_host.py --server'
+reset; run ok
+absent "$TEST_LOG" provision_optional.py
+for harness in pi claude-native; do
+  reset; export READY_HARNESSES="$harness"; run ok
+  has "$TEST_LOG" "--harness $harness"
+  has "$TEST_LOG" provision_codex.py
+  reset; export READY_HARNESSES="$harness" OPTIONAL_FAIL=1; run bad
+  absent "$TEST_LOG" 'start omnigent.service'
+  absent "$TEST_LOG" enroll_host.py
+done
 reset
 mv "$HOME/.local/bin/systemctl" "$HOME/.local/bin/systemctl-disabled"
 if (run ok) > "$scratch/fixture-output" 2>&1; then fail 'missing worker fixture accepted'; fi
@@ -115,6 +126,11 @@ absent "$TEST_LOG" '--force'; absent "$TEST_LOG" '--reinstall'
 export ACTIVE=1 LISTENER='LISTEN 0 128 127.0.0.1:6767 0.0.0.0:* users:(("omni",pid=123,fd=3))'
 : > "$TEST_LOG"; run ok
 absent "$TEST_LOG" daemon-reload; absent "$TEST_LOG" restart; absent "$TEST_LOG" ' start '
+export READY_HARNESSES=claude-native OPTIONAL_RESULT=changed
+: > "$TEST_LOG"; run ok; has "$TEST_LOG" 'restart omnigent.service'
+export OPTIONAL_RESULT=unchanged
+: > "$TEST_LOG"; run ok; absent "$TEST_LOG" 'restart omnigent.service'
+unset READY_HARNESSES OPTIONAL_RESULT
 export PACKAGE_CHANGE=1; : > "$TEST_LOG"; run ok
 has "$TEST_LOG" restart; absent "$TEST_LOG" daemon-reload
 unset PACKAGE_CHANGE

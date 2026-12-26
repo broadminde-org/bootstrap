@@ -183,6 +183,25 @@ ufw:
 #         wire_api: responses
 #         models:
 #           default: gpt-6.1-sol
+#     Azure_Kimi:
+#       optional: true
+#       kind: gateway
+#       default: pi
+#       openai:
+#         base_url: https://azure-kimi.example.invalid/openai/v1/
+#         api_key_ref: env:AZURE_KIMI_API_KEY
+#         wire_api: chat
+#         models:
+#           default: REPLACE_WITH_AZURE_KIMI_DEPLOYMENT_ID
+#     Azure_Claude:
+#       optional: true
+#       kind: gateway
+#       default: anthropic
+#       anthropic:
+#         base_url: https://azure-claude.example.invalid/anthropic
+#         api_key_ref: env:AZURE_CLAUDE_API_KEY
+#         models:
+#           default: REPLACE_WITH_AZURE_CLAUDE_DEPLOYMENT_ID
 #     ollama:
 #       kind: local
 #       openai:
@@ -191,6 +210,22 @@ ufw:
 #         wire_api: chat
 #         models:
 #           default: llama3.3
+# These commented placeholders do not activate providers. Approved scoped defaults:
+# Azure_AI stays true; Azure_Claude selects anthropic; Azure_Kimi selects pi.
+# Pi must use its Kimi shortlist, not fall back to Claude.
+# Replace synthetic endpoints and deployment IDs before opting in; endpoint
+# variables $AZURE_KIMI_BASE_URL / $AZURE_CLAUDE_BASE_URL are also supported.
+# Kimi requires Chat-compatible Pi or OpenAI Agents SDK, NOT Codex.
+# Claude uses the native main picker, distinct from the claude-sdk agent, with
+# a base URL ending /anthropic (no wire_api). New sessions explicitly select
+# Azure_Claude/model; Pi sessions explicitly select from the Kimi shortlist.
+# optional:true skips missing/empty references; present invalid settings fail.
+# Ready Claude emits claude-native: validate the owned SDK bundle's explicit-path
+# version, then expose its executable at owned selected-nvm bin/claude by symlink.
+# Foreign CLIs/links refuse; no vendor/global install. Server/worker share PATH.
+# Native anthropic invocation settings protect base_url + apiKeyHelper; no global
+# credential config or first-party login on the credential-ready configured path.
+# Live Azure auth headers/model compatibility and step63 rerun remain unproven.
 omnigent:
   host: ""
   port: "6767"

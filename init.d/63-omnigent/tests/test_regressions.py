@@ -32,9 +32,238 @@ preflight = load_module("caddy_preflight")
 acme_dns = load_module("acme_dns")
 enrollment = load_module("enroll_host")
 codex = load_module("provision_codex")
+optional_runtime = load_module("provision_optional")
 
 
 class RegressionTests(unittest.TestCase):
+    def test_optional_readiness_and_invalid_settings(self):
+        entry = copy.deepcopy(self.entry)
+        entry["optional"] = True
+        entry["openai"]["base_url"] = "$TEST_ENDPOINT"
+        for missing in ("TEST_ENDPOINT", "TEST_OMNIGENT_KEY"):
+            for value in (None, "", "   "):
+                values = {"TEST_ENDPOINT": "https://example.invalid/v1",
+                          "TEST_OMNIGENT_KEY": "synthetic-key"}
+                values.pop(missing)
+                if value is not None:
+                    values[missing] = value
+                with self.subTest(missing=missing, value=value), \
+                        patch.dict(os.environ, values, clear=True), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(renderer.ready_providers({"Azure_Kimi": entry}, {}),
+                                     ({}, {}))
+        values = {"TEST_ENDPOINT": "https://example.invalid/v1",
+                  "TEST_OMNIGENT_KEY": "synthetic-key"}
+        with patch.dict(os.environ, values, clear=True):
+            ready, resolved = renderer.ready_providers({"Azure_Kimi": entry}, {})
+            self.assertNotIn("optional", ready["Azure_Kimi"])
+            self.assertEqual(set(resolved), set(values))
+            for invalid in ("not-a-url", "$NESTED", "https://host.invalid:bad"):
+                with patch.dict(os.environ, {"TEST_ENDPOINT": invalid}), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    renderer.ready_providers({"Azure_Kimi": entry}, {})
+        entry["openai"]["wire_api"] = "invalid"
+        with patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            renderer.ready_providers({"Azure_Kimi": entry}, {})
+        entry["openai"]["wire_api"] = "chat"
+        with patch.dict(os.environ, {"TEST_ENDPOINT": "not-a-url"}, clear=True), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            renderer.ready_providers({"Azure_Kimi": entry}, {})
+        entry.pop("optional")
+        with patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            renderer.ready_providers({"Azure_AI": entry}, {})
+
+    def test_optional_skip_removes_previous_provider_and_env(self):
+        entry = copy.deepcopy(self.entry)
+        entry["optional"] = True
+        config, env, state, conf = (self.root / n for n in
+                                    ("config.yaml", "env", "state", "bootstrap.yaml"))
+        conf.write_text(yaml.safe_dump({"omnigent": {"providers": {"Azure_Kimi": entry}}}))
+        config.write_text(yaml.safe_dump({"providers": {"Azure_Kimi": self.entry},
+                                         "unrelated": "preserve"}))
+        env.write_text("TEST_OMNIGENT_KEY=synthetic-old\n")
+        state.write_text("Azure_Kimi\n")
+        argv = ["render_config.py", "--bootstrap-conf", str(conf), "--config", str(config),
+                "--env-file", str(env), "--state", str(state), "--dotenv", str(self.root / ".env")]
+        with patch("sys.argv", argv), patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            renderer.main()
+        self.assertNotIn("Azure_Kimi", config.read_text())
+        self.assertIn("preserve", config.read_text())
+        self.assertFalse(env.exists())
+        self.assertIn("HARNESS_READY:\n", output.getvalue())
+
+    def test_native_claude_exposes_owned_bundle_without_install(self):
+        from omnigent.inner import claude_sdk_executor as executor
+        from omnigent.onboarding import harness_install as api
+
+        root = self.root / "tool"
+        target = root / "sdk/_bundled/claude"
+        target.parent.mkdir(parents=True)
+        target.write_text("synthetic CLI")
+        target.chmod(0o700)
+        node = self.root / ".nvm/versions/node/v22.1.0/bin"
+        node.mkdir(parents=True)
+        link = node / "claude"
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.dict(os.environ, {"PATH": str(node)}), \
+                patch.object(optional_runtime.sys, "prefix", str(root)), \
+                patch.object(executor, "_find_bundled_claude", return_value=str(target)) as bundle, \
+                patch.object(executor, "_find_system_claude", return_value=None) as system, \
+                patch.object(api, "harness_cli_binary", side_effect=lambda key: str(link) if link.exists() else None), \
+                patch.object(api, "harness_cli_installed", return_value=True) as native, \
+                patch.object(api, "_harness_cli_version_satisfies", return_value=True) as version, \
+                patch.object(api, "try_install_harness_cli") as install:
+            self.assertTrue(optional_runtime.provision("claude-native", node))
+            self.assertEqual(link.readlink(), target)
+            self.assertFalse(optional_runtime.provision("claude-native", node))
+            install.assert_not_called()
+            native.assert_called_with("anthropic")
+            version.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "incompatible"):
+                optional_runtime.provision("claude-native", node)
+            bundle.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "missing SDK"):
+                optional_runtime.provision("claude-native", node)
+            bundle.return_value = str(target)
+            system.return_value = "/foreign/claude"
+            version.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "foreign"):
+                optional_runtime.provision("claude-native", node)
+            self.assertEqual(link.readlink(), target)
+            system.return_value = None
+            native.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "readiness"):
+                optional_runtime.provision("claude-native", node)
+            install.assert_not_called()
+
+    def test_native_claude_refuses_foreign_destinations_before_mutation(self):
+        from omnigent.inner import claude_sdk_executor as executor
+        from omnigent.onboarding import harness_install as api
+
+        root = self.root / "tool"
+        bundle = root / "sdk/claude"
+        bundle.parent.mkdir(parents=True)
+        bundle.write_text("synthetic CLI")
+        bundle.chmod(0o700)
+        for kind in ("regular", "wrong-link", "dangling-link", "linked-parent"):
+            home = self.root / kind
+            node = home / ".nvm/versions/node/v22.1.0/bin"
+            node.mkdir(parents=True)
+            target = node / "claude"
+            if kind == "regular":
+                target.write_text("foreign CLI")
+            elif kind in ("wrong-link", "dangling-link"):
+                foreign = home / "foreign"
+                if kind == "wrong-link":
+                    foreign.write_text("foreign CLI")
+                target.symlink_to(foreign)
+            else:
+                outside = home / "outside"
+                outside.mkdir()
+                target = outside / "claude"
+                node = node / "linked"
+                node.symlink_to(outside, target_is_directory=True)
+            before = target.readlink() if target.is_symlink() else (
+                target.read_bytes() if target.exists() else None)
+            with patch.object(Path, "home", return_value=home), \
+                    patch.object(optional_runtime.sys, "prefix", str(root)), \
+                    patch.object(optional_runtime, "owned_tree", side_effect=lambda p, r:
+                                 False if p == node and kind == "linked-parent" else True), \
+                    patch.dict(os.environ, {"PATH": str(node)}), \
+                    patch.object(executor, "_find_bundled_claude", return_value=str(bundle)), \
+                    patch.object(executor, "_find_system_claude", return_value=None), \
+                    patch.object(api, "harness_cli_binary", return_value=None), \
+                    patch.object(api, "_harness_cli_version_satisfies", return_value=True), \
+                    patch.object(api, "try_install_harness_cli") as install, \
+                    self.assertRaises(RuntimeError):
+                optional_runtime.provision("claude-native", node)
+            install.assert_not_called()
+            after = target.readlink() if target.is_symlink() else (
+                target.read_bytes() if target.exists() else None)
+            self.assertEqual(before, after)
+
+    def test_native_claude_gateway_selection_and_scoped_defaults(self):
+        from omnigent.onboarding import provider_config
+        from omnigent.harnesses.claude_native.main import _provider_config_for_native_claude
+        from omnigent.onboarding import harness_readiness
+
+        config = {"providers": {
+            "Azure_AI": self.entry,
+            "Azure_Kimi": {"kind": "gateway", "default": "pi", "openai": {
+                "base_url": "https://kimi.example.invalid/openai/v1",
+                "api_key_ref": "env:TEST_KIMI_KEY", "wire_api": "chat",
+                "models": {"default": "synthetic-kimi"}}},
+            "Azure_Claude": {"kind": "gateway", "default": "anthropic", "anthropic": {
+                "base_url": "https://claude.example.invalid/anthropic",
+                "api_key_ref": "env:TEST_CLAUDE_KEY",
+                "models": {"default": "claude-haiku-5-5"}}},
+        }}
+        with patch.dict(os.environ, {"TEST_CLAUDE_KEY": "synthetic-claude-key",
+                                     "TEST_KIMI_KEY": "synthetic-kimi-key",
+                                     "TEST_OMNIGENT_KEY": "synthetic-gpt-key"}):
+            for harness, name in (("claude-native", "Azure_Claude"),
+                                  ("pi", "Azure_Kimi"), ("codex", "Azure_AI")):
+                self.assertEqual(provider_config.default_provider_for_harness(
+                    config, harness).name, name)
+            entry = provider_config.load_providers(config)["Azure_Claude"]
+            native = _provider_config_for_native_claude(entry)
+            self.assertEqual(native.env["ANTHROPIC_BASE_URL"],
+                             "https://claude.example.invalid/anthropic")
+            self.assertEqual(native.model, "claude-haiku-5-5")
+            self.assertIn("claude-haiku-5-5", native.routable_models)
+            self.assertEqual(native.api_key_helper, "printf %s synthetic-claude-key")
+            with patch.object(harness_readiness, "load_config", return_value=config):
+                self.assertTrue(harness_readiness._family_provider_configured("claude-native"))
+                with patch.object(harness_readiness, "_binary_availability_reason", return_value=True), \
+                        patch("omnigent.onboarding.harness_install.harness_cli_logged_in") as login:
+                    self.assertIs(harness_readiness._cli_family_availability(
+                        "claude-native", "anthropic"), True)
+                    login.assert_not_called()
+
+    def test_pi_install_and_failure_contract(self):
+        from omnigent.onboarding import harness_install as api
+
+        node = self.root / ".nvm/versions/node/v22.1.0/bin"
+        node.mkdir(parents=True)
+        npm = node / "npm"
+        npm.write_text("synthetic npm")
+        npm.chmod(0o700)
+        package = node.parent / "lib/node_modules/@earendil-works/pi-coding-agent"
+        package.mkdir(parents=True)
+        binary = package / "pi.js"
+        binary.write_text("synthetic CLI")
+        target = node / "pi"
+        target.symlink_to(binary)
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.dict(os.environ, {"PATH": str(node)}), \
+                patch.object(optional_runtime.subprocess, "run", return_value=SimpleNamespace(stdout=str(node.parent))), \
+                patch.object(api, "harness_cli_binary", return_value=str(target)), \
+                patch.object(api, "harness_cli_installed", side_effect=[False, True]) as ready, \
+                patch.object(api, "try_install_harness_cli", return_value=SimpleNamespace(installed=True)) as install:
+            self.assertTrue(optional_runtime.provision("pi", node))
+            install.assert_called_once_with("pi")
+            ready.side_effect = [True, True]
+            install.reset_mock()
+            self.assertFalse(optional_runtime.provision("pi", node))
+            install.assert_not_called()
+            ready.side_effect = [False]
+            install.return_value.installed = False
+            with self.assertRaisesRegex(RuntimeError, "installation"):
+                optional_runtime.provision("pi", node)
+            ready.side_effect = [False, False]
+            install.return_value.installed = True
+            with self.assertRaisesRegex(RuntimeError, "readiness"):
+                optional_runtime.provision("pi", node)
+            with patch.object(api, "harness_cli_binary", return_value="/foreign/pi"), \
+                    self.assertRaisesRegex(RuntimeError, "foreign"):
+                optional_runtime.provision("pi", node)
+            ready.side_effect = [False]
+            with patch.object(api, "harness_install_command", return_value=["bash", "-c", "foreign"]), \
+                    self.assertRaisesRegex(RuntimeError, "installer contract"):
+                optional_runtime.provision("pi", node)
     def test_codex_missing_package_rejects_foreign_destination_ancestors(self):
         from omnigent.onboarding import harness_install as api
 
@@ -480,6 +709,55 @@ class RegressionTests(unittest.TestCase):
                     else:
                         needed = renderer.validate_providers({"managed": entry})
                         self.assertEqual(needed, {"TEST_KEY"} if "$" in value else set())
+
+    def test_azure_placeholder_providers_coexist_without_changing_gpt_default(self):
+        example = (STEP.parents[1] / "example.bootstrap.conf.yml").read_text()
+        block = example.split("#   providers:\n", 1)[1].split("# These commented", 1)[0]
+        providers = yaml.safe_load(
+            "providers:\n" + "\n".join(line[4:] for line in block.splitlines())
+        )["providers"]
+        providers.pop("ollama")
+        config, env, state, conf = (
+            self.root / name for name in ("config.yaml", "env", "state", "bootstrap.yaml")
+        )
+        conf.write_text(yaml.safe_dump({"omnigent": {"providers": providers}}))
+        values = {
+            "AZURE_OPENAI_BASE_URL": "https://azure-gpt.example.invalid/openai/v1/",
+            "AZURE_OPENAI_API_KEY": "synthetic-gpt-key",
+            "AZURE_KIMI_API_KEY": "synthetic-kimi-key",
+            "AZURE_CLAUDE_API_KEY": "synthetic-claude-key",
+        }
+        argv = ["render_config.py", "--bootstrap-conf", str(conf),
+                "--config", str(config), "--env-file", str(env),
+                "--state", str(state), "--dotenv", str(self.root / ".env")]
+        output = io.StringIO()
+        with patch("sys.argv", argv), patch.dict(os.environ, values, clear=True), \
+                contextlib.redirect_stdout(output):
+            renderer.main()
+        rendered = yaml.safe_load(config.read_text())["providers"]
+        self.assertIn("HARNESS_READY: pi claude-native", output.getvalue())
+        self.assertNotIn("optional", rendered["Azure_Kimi"])
+        self.assertNotIn("optional", rendered["Azure_Claude"])
+        self.assertEqual(set(rendered), {"Azure_AI", "Azure_Kimi", "Azure_Claude"})
+        self.assertTrue(rendered["Azure_AI"]["default"])
+        self.assertEqual(rendered["Azure_AI"]["openai"]["models"]["default"], "gpt-6.1-sol")
+        self.assertEqual(rendered["Azure_AI"]["openai"]["wire_api"], "responses")
+        self.assertEqual(rendered["Azure_Kimi"]["openai"]["wire_api"], "chat")
+        self.assertTrue(rendered["Azure_Claude"]["anthropic"]["base_url"].endswith("/anthropic"))
+        self.assertNotIn("wire_api", rendered["Azure_Claude"]["anthropic"])
+        for name, family, key in (
+            ("Azure_AI", "openai", "AZURE_OPENAI_API_KEY"),
+            ("Azure_Kimi", "openai", "AZURE_KIMI_API_KEY"),
+            ("Azure_Claude", "anthropic", "AZURE_CLAUDE_API_KEY"),
+        ):
+            self.assertEqual(rendered[name][family]["api_key_ref"], f"env:{key}")
+            self.assertIn(f"{key}={values[key]}", env.read_text())
+            self.assertNotIn(values[key], config.read_text() + output.getvalue())
+            if name != "Azure_AI":
+                self.assertEqual(rendered[name]["default"],
+                                 "pi" if name == "Azure_Kimi" else "anthropic")
+                self.assertTrue(rendered[name][family]["models"]["default"].startswith(
+                    "REPLACE_WITH_AZURE_"))
 
     def test_endpoint_rendering_converges_and_preserves_unmanaged_providers(self):
         config, env, state, conf = (

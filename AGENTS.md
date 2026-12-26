@@ -261,6 +261,22 @@ renderer-owned protected env file, never inline credentials or global Codex
 config, and reloads/restarts on each successful enrollment to repair stale state
 after failed attempts while preserving endpoint, tokens and host ID. Fresh Codex compatibility
 is distinct from server/worker connectivity and does not prove a model call.
+Optional provider `optional: true` metadata is stripped before native parsing.
+Missing/empty referenced inputs skip the provider and harness; invalid present
+configuration fails. Skipped owned providers/env refs are removed, CLIs retained.
+The renderer's readiness decision drives owned selected-nvm Pi provisioning for
+Azure_Kimi and emits `claude-native` for ready Azure_Claude. The helper validates
+the owned tool-bundled Claude SDK executable by explicit-path version probe, then
+exposes a symlink at the owned selected-nvm `bin/claude`. Foreign existing CLIs or
+links refuse; absent/incompatible bundles fail. No vendor/global install runs.
+Server and worker use the same selected-nvm PATH. Native generic anthropic
+providers set `base_url` and `apiKeyHelper` in protected invocation settings,
+never global credential config. The credential-ready configured path needs no
+first-party login; live Azure auth headers and model compatibility are unproven.
+Approved scoped defaults: Azure_AI remains `true`, Azure_Claude is `anthropic`,
+Azure_Kimi is `pi`; Pi must not fall back to Claude. The main native Claude picker
+is distinct from the `claude-sdk` agent. New sessions explicitly select
+Azure_Claude/model or the Pi Kimi shortlist. Codex is unchanged.
 Agents run only offline tests; live service, native harness, cloud firewall,
 linger and reboot acceptance remain operator work. See
 `omnigent/linux-deployment.md` and `omnigent/provider-provisioning.md`.

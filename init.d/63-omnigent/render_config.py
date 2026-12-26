@@ -206,7 +206,7 @@ def validate_providers(providers: object) -> dict:
     return needed_env
 
 
-def resolve_env(names: set, dotenv: dict) -> dict:
+def resolve_env(names: set, dotenv: dict, *, allow_missing: bool = False) -> dict:
     resolved = {}
     missing = []
     for name in sorted(names):
@@ -214,16 +214,62 @@ def resolve_env(names: set, dotenv: dict) -> dict:
             value = os.environ.get(candidate)
             if value is None:
                 value = dotenv.get(candidate)
-            if value:
+            if value and value.strip():
                 resolved[name] = value
                 break
         else:
             missing.append(name)
-    if missing:
+    if missing and not allow_missing:
         die("missing secret environment values: "
             + ", ".join(missing)
             + " (set them in the process environment or the pinned config's adjacent .env)")
     return resolved
+
+
+def ready_providers(providers: object, dotenv: dict) -> tuple[dict, dict]:
+    """Strip bootstrap metadata and decide readiness once for rendering/install."""
+    if not isinstance(providers, dict):
+        die("omnigent.providers must be a mapping")
+    ready, resolved = {}, {}
+    for name, original in providers.items():
+        entry = copy.deepcopy(original)
+        if not isinstance(entry, dict):
+            die("provider definition must be a mapping")
+        optional = entry.pop("optional", False)
+        if not isinstance(optional, bool):
+            die("provider optional must be true/false")
+        needed = validate_providers({name: entry})
+        values = resolve_env(needed, dotenv, allow_missing=optional)
+        missing = needed - values.keys()
+        # Present malformed values must not become a missing-input skip.
+        for key, value in values.items():
+            systemd_env_line(key, value)
+        for family in VALID_FAMILIES.intersection(entry):
+            base = entry[family]["base_url"]
+            expanded = VAR_RE.sub(
+                lambda m: values.get(m.group(1) or m.group(2), ""), base
+            )
+            if "$" in expanded:
+                die(f"provider {name}.{family}: unsupported endpoint reference")
+            endpoint_refs = {v for refs in VAR_RE.findall(base) for v in refs if v}
+            if not (endpoint_refs & missing):
+                from urllib.parse import urlsplit
+                try:
+                    url = urlsplit(expanded)
+                    valid = url.scheme in {"http", "https"} and url.hostname
+                    url.port
+                except ValueError:
+                    valid = False
+                if not valid or any(c.isspace() for c in expanded):
+                    die(f"provider {name}.{family}: invalid endpoint")
+        if missing:
+            print(f"skipped optional provider: {name}; missing values: "
+                  + ", ".join(sorted(missing)))
+            continue
+        ready[name] = entry
+        resolved.update(values)
+    validate_providers(ready)
+    return ready, resolved
 
 
 def resolve_admin_env(dotenv: dict) -> dict:
@@ -345,6 +391,12 @@ def main() -> None:
     providers = omnigent_section.get("providers") or {}
     dotenv = parse_dotenv(args.dotenv)
     admin_env = resolve_admin_env(dotenv)
+    providers, resolved = ready_providers(providers, dotenv)
+    harnesses = []
+    if "Azure_Kimi" in providers:
+        harnesses.append("pi")
+    if "Azure_Claude" in providers:
+        harnesses.append("claude-native")
 
     previously_owned: set = set()
     if os.path.isfile(args.state):
@@ -387,10 +439,9 @@ def main() -> None:
             changed.append(os.path.basename(args.env_file))
         print("no omnigent.providers configured; provider rendering is a no-op")
         print("RESULT:" + (" changed " + " ".join(changed) if changed else " unchanged"))
+        print("HARNESS_READY:")
         return
 
-    needed_env = validate_providers(providers)
-    resolved = resolve_env(needed_env, dotenv)
     resolved.update(admin_env)
 
     providers = copy.deepcopy(providers)
@@ -431,6 +482,7 @@ def main() -> None:
     print(f"providers: {', '.join(sorted(providers))}")
     print(f"environment variables: {', '.join(sorted(resolved))}")
     print("RESULT:" + (" changed " + " ".join(changed) if changed else " unchanged"))
+    print("HARNESS_READY:" + "".join(" " + h for h in harnesses))
 
 
 if __name__ == "__main__":

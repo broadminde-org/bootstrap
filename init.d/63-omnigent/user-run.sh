@@ -227,6 +227,17 @@ if [[ -n "$conf_file" ]]; then
     --state "$HOME/.omnigent/.bootstrap-providers")" || die 'Provider rendering failed.'
   printf '%s\n' "$render_out"
   [[ "$render_out" == *"RESULT: changed"* ]] && providers_changed=true
+  while IFS= read -r line; do
+    [[ "$line" == HARNESS_READY:* ]] || continue
+    read -r -a ready_harnesses <<< "${line#HARNESS_READY:}"
+    for harness in "${ready_harnesses[@]}"; do
+      [[ "$harness" == pi || "$harness" == claude-native ]] || die 'Invalid renderer harness decision.'
+      harness_out="$("$tool_python" "$step_dir/provision_optional.py" --node-bin "$node_bin" \
+        --harness "$harness")" || die 'Optional ready harness provisioning failed; existing services retained.'
+      printf '%s\n' "$harness_out"
+      [[ "$harness_out" == *"RESULT: changed"* ]] && providers_changed=true
+    done
+  done <<< "$render_out"
 else
   echo 'No bootstrap conf resolved; skipping provider rendering.'
 fi

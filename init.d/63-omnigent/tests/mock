@@ -24,6 +24,9 @@ case "$cmd" in
       *provision_codex.py*)
         [[ "${CODEX_FAIL:-0}" == 0 ]] || exit 1
         printf 'RESULT: %s\n' "${CODEX_RESULT:-unchanged}" ;;
+      *provision_optional.py*)
+        [[ "${OPTIONAL_FAIL:-0}" == 0 ]] || exit 1
+        printf 'RESULT: %s\n' "${OPTIONAL_RESULT:-unchanged}" ;;
       *enroll_host.py*) [[ "${ENROLL_FAIL:-0}" == 0 ]] || exit 1 ;;
       *render_config.py*)
         [[ "${RENDER_FAIL:-0}" == 0 ]] || exit 1
@@ -35,7 +38,8 @@ case "$cmd" in
           printf 'RESULT: changed env\n'
         else
           printf 'RESULT: unchanged\n'
-        fi ;;
+        fi
+        printf 'HARNESS_READY: %s\n' "${READY_HARNESSES:-}" ;;
       *) [[ "${OLD_PYTHON:-0}" == 0 ]] ;;
     esac ;;
   systemctl)
