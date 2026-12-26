@@ -481,6 +481,65 @@ class RegressionTests(unittest.TestCase):
                         needed = renderer.validate_providers({"managed": entry})
                         self.assertEqual(needed, {"TEST_KEY"} if "$" in value else set())
 
+    def test_endpoint_rendering_converges_and_preserves_unmanaged_providers(self):
+        config, env, state, conf = (
+            self.root / name for name in ("config.yaml", "env", "state", "bootstrap.yaml")
+        )
+        unmanaged = copy.deepcopy(self.entry)
+        unmanaged["default"] = False
+        unmanaged["openai"]["base_url"] = "$USER_ENDPOINT"
+        config.write_text(yaml.safe_dump({
+            "providers": {"user_owned": unmanaged}, "unrelated": "preserve",
+        }))
+        entry = copy.deepcopy(self.entry)
+        entry["openai"]["base_url"] = "${TEST_ENDPOINT}/$TEST_API_PATH"
+        conf.write_text(yaml.safe_dump({"omnigent": {"providers": {"managed": entry}}}))
+        argv = ["render_config.py", "--bootstrap-conf", str(conf),
+                "--config", str(config), "--env-file", str(env),
+                "--state", str(state), "--dotenv", str(self.root / ".env")]
+        values = {"TEST_OMNIGENT_KEY": "synthetic-placeholder",
+                  "TEST_ENDPOINT": "https://example.invalid", "TEST_API_PATH": "v1"}
+        with patch("sys.argv", argv), patch.dict(os.environ, values, clear=True), \
+                patch.object(renderer, "validate_with_omnigent") as validate:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                renderer.main()
+            rendered = yaml.safe_load(config.read_text())
+            self.assertEqual(rendered["providers"]["managed"]["openai"]["base_url"],
+                             "https://example.invalid/v1")
+            self.assertEqual(rendered["providers"]["managed"]["openai"]["api_key_ref"],
+                             "env:TEST_OMNIGENT_KEY")
+            self.assertEqual(rendered["providers"]["user_owned"], unmanaged)
+            self.assertEqual(rendered["unrelated"], "preserve")
+            validate.assert_called_with(str(self.root), rendered)
+            self.assertNotIn("synthetic-placeholder", config.read_text())
+            self.assertNotIn("synthetic-placeholder", output.getvalue())
+            before = {path: path.read_bytes() for path in (config, env, state)}
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                renderer.main()
+            self.assertIn("RESULT: unchanged", output.getvalue())
+            self.assertEqual(before, {path: path.read_bytes() for path in before})
+            os.environ["TEST_ENDPOINT"] = "https://changed.example.invalid"
+            with contextlib.redirect_stdout(io.StringIO()):
+                renderer.main()
+            self.assertEqual(
+                yaml.safe_load(config.read_text())["providers"]["managed"]["openai"]["base_url"],
+                "https://changed.example.invalid/v1",
+            )
+            before = {path: path.read_bytes() for path in (config, env, state)}
+            for value in (None, "$NESTED_ENDPOINT", "${TEST_ENDPOINT:-fallback}"):
+                with self.subTest(value=value):
+                    if value is None:
+                        os.environ.pop("TEST_ENDPOINT", None)
+                    else:
+                        os.environ["TEST_ENDPOINT"] = value
+                    with contextlib.redirect_stdout(io.StringIO()), \
+                            contextlib.redirect_stderr(io.StringIO()), \
+                            self.assertRaises(SystemExit):
+                        renderer.main()
+                    self.assertEqual(before, {path: path.read_bytes() for path in before})
+
     def test_merged_default_conflict_leaves_all_files_unchanged(self):
         config = self.root / "config.yaml"
         config.write_text(yaml.safe_dump({

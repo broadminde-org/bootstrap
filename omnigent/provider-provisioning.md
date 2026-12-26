@@ -107,6 +107,11 @@ the deferred requirement in `linux-deployment.md` that credential
 configuration explicitly account for the service environment. Missing env
 values fail loudly, listing the needed `.env` keys before any provider or
 environment-file mutation; no unresolved provider entries are rendered.
+For bootstrap-owned providers, `base_url` references are expanded into literal
+non-secret endpoints in the generated config, so native terminals need not inherit
+endpoint variables. Credential references remain unchanged. Unmanaged providers
+are preserved. Endpoint changes require rerunning step 63, not just restarting
+the services; do not put credentials or secret query parameters in endpoint URLs.
 `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
 `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` are optional, must be supplied together,
 and are rendered into the same 0600 env file even without providers. They are

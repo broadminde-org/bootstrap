@@ -30,6 +30,7 @@ Exit 0 on success, 1 on any validation/resolution failure (nothing written).
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import re
 import stat
@@ -391,6 +392,19 @@ def main() -> None:
     needed_env = validate_providers(providers)
     resolved = resolve_env(needed_env, dotenv)
     resolved.update(admin_env)
+
+    providers = copy.deepcopy(providers)
+    for name, entry in providers.items():
+        for family in VALID_FAMILIES.intersection(entry):
+            block = entry[family]
+            # Native terminals may filter endpoint variables from their environment.
+            block["base_url"] = VAR_RE.sub(
+                lambda match: resolved[match.group(1) or match.group(2)],
+                block["base_url"],
+            )
+            if "$" in block["base_url"]:
+                die(f"provider {name}.{family}: base_url contains an unresolved "
+                    "or unsupported environment reference")
 
     merged = dict(existing)
     current_providers = dict(existing.get("providers") or {})
