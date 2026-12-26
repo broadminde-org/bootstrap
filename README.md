@@ -42,6 +42,26 @@ enables linger, and verifies the real per-user systemd manager. Omnigent, uv,
 providers, home-directory files, the marked user unit and server process always
 run as the deploy user, never as root.
 
+After server readiness, the same deploy-user boundary automatically authenticates
+the local worker using the existing `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
+`OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` in the pinned config's adjacent `.env`.
+These seed credentials must match the live Omnigent admin account; provisioning
+does not reset its password. It preserves existing tokens and host ID, enables
+the native `omnigent-host` user service against the validated integrated HTTPS
+endpoint or standalone endpoint, and verifies that the worker is connected.
+The worker belongs to the Omnigent admin identity but executes as the Linux
+deploy user. No new capability or configuration key is needed.
+
+The deploy-user phase also provisions the owned selected-nvm native Codex CLI
+through Omnigent's installation API, retaining compatible versions and refusing
+foreign executable replacement. A fresh uncached Codex compatibility check is
+separate from server health and worker connectivity. The native worker reuses
+the provider renderer's protected env file, with no credentials inline or global
+`~/.codex` edits, and restarts on each successful enrollment to repair stale
+state after failed attempts. Unchanged server provisioning avoids a server restart. See
+[`omnigent/linux-deployment.md`](omnigent/linux-deployment.md#native-codex-provisioning)
+for the contract and remaining operator acceptance.
+
 The step upgrades the unpinned PyPI tool with uv, copy link mode, managed
 CPython 3.12+, and no interpreter downloads or forced replacement. The unit uses
 the default nvm Node in its explicit PATH; changing that alias requires a rerun.
@@ -71,6 +91,10 @@ rollback ordering. Missing prerequisites, user bus, discovery, protection,
 foreign unit or conflicting listener fails before activation. Native harness
 readiness (tmux 3.3+, bubblewrap) is reported separately from service state.
 Offline tests: `bash init.d/63-omnigent/tests/test-provisioning.sh`.
+Syntax/lint and this existing regression suite are offline checks only. Agents
+never run privileged provisioning; the operator must run step 63 and rerun it,
+then confirm the same connected local worker in the admin UI. Live acceptance
+has not been established by these checks.
 
 ### Python tooling (20-python, 22-python-dev)
 

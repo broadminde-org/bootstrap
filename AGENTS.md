@@ -245,9 +245,28 @@ loaded via the unit's `EnvironmentFile=`. Root's scrubbed boundary does not
 forward inherited secret environment values, so root-entry provisioning uses the
 adjacent `.env`. Dropping a provider from the conf removes it on the next run;
 kinds are `key|gateway|local` and `api_key_ref` must be `env:VAR`.
+After server readiness, the same deploy-user boundary authenticates the local
+worker with existing `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
+`OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` from the pinned config's adjacent `.env`.
+Seed credentials must match the live account; do not reset credentials, tokens
+or host ID. Enable the native `omnigent-host` user service for the validated
+integrated HTTPS endpoint or standalone endpoint and verify a connected worker.
+The worker is owned by the Omnigent admin identity and runs as the Linux deploy
+user, not root. This adds no capability or configuration key.
+The deploy-user phase provisions only the owned selected-nvm Codex CLI through
+Omnigent's `harness_cli_installed('openai')` / `try_install_harness_cli('openai')`
+APIs, retaining compatible installs and freshly rechecking Omnigent's version
+constraints. Foreign binaries/npm prefixes refuse. The native worker reuses the
+renderer-owned protected env file, never inline credentials or global Codex
+config, and reloads/restarts on each successful enrollment to repair stale state
+after failed attempts while preserving endpoint, tokens and host ID. Fresh Codex compatibility
+is distinct from server/worker connectivity and does not prove a model call.
 Agents run only offline tests; live service, native harness, cloud firewall,
 linger and reboot acceptance remain operator work. See
 `omnigent/linux-deployment.md` and `omnigent/provider-provisioning.md`.
+Agents must never execute privileged provisioning. Worker validation uses the
+existing regression suite plus syntax/lint offline; live step 63, an idempotent
+rerun and admin UI confirmation are operator checks, not proven acceptance.
 
 Root step 51 owns `/etc/ssh/sshd_config.d/00-bootstrap-sshd.conf` from its
 single tracked template. SSH is key-only from the outset: password and

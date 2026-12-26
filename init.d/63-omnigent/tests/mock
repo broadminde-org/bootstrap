@@ -21,6 +21,10 @@ case "$cmd" in
     esac ;;
   python)
     case "$*" in
+      *provision_codex.py*)
+        [[ "${CODEX_FAIL:-0}" == 0 ]] || exit 1
+        printf 'RESULT: %s\n' "${CODEX_RESULT:-unchanged}" ;;
+      *enroll_host.py*) [[ "${ENROLL_FAIL:-0}" == 0 ]] || exit 1 ;;
       *render_config.py*)
         [[ "${RENDER_FAIL:-0}" == 0 ]] || exit 1
         env_file=''; prev=''

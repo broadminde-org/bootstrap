@@ -16,8 +16,16 @@ logged into separately.
 
 ## Host registration
 
-Nothing auto-registers; the bind address of the server is irrelevant.
-A machine becomes a host only when someone runs the host-side CLI on it:
+The server bind address alone does not register a worker. Root step 63 now
+provisions the local worker automatically through its existing deploy-user
+boundary after server readiness. It authenticates with the existing admin seed
+credentials in the pinned config's adjacent `.env`, which must match the live
+account, preserves tokens and host ID, enables the native `omnigent-host` user
+service for the validated integrated HTTPS endpoint or standalone endpoint, and
+verifies the worker is connected. This contract is not live acceptance evidence;
+see `linux-deployment.md` for operator step/rerun and UI confirmation.
+
+For other machines, registration still requires the host-side CLI:
 
 ```bash
 omnigent login <server-url>   # accounts mode: username+password prompt,
@@ -59,6 +67,9 @@ harness install/login, secret storage, workspace RPC, MCP config.
   account the CLI logged in as; other accounts cannot see it, and
   cross-owner re-registration is refused (HTTP 409) until an admin
   removes the registration or the host id is reset.
+- Step 63's local worker belongs to the **Omnigent admin account** used for
+  authentication, while its service and coding processes run as the **Linux
+  deploy user**, never root. These are separate application and OS identities.
 
 ## Multiple servers
 
@@ -66,7 +77,8 @@ harness install/login, secret storage, workspace RPC, MCP config.
 `auth_tokens.json` is keyed by server URL, so logins to many servers
 coexist; `omnigent login <url>` stores that server's token and makes it
 the default (last login wins). `--server <url>` overrides per invocation.
-In accounts mode the first login on each machine is interactive
+Outside step 63's automatic local worker provisioning, the first accounts-mode
+login on each machine is interactive
 (username+password); unattended fleet enrollment needs a scripted login
 or device-grant path — verify against the installed package before
 designing cluster-manager auto-enrollment around it.
@@ -82,6 +94,6 @@ designing cluster-manager auto-enrollment around it.
 - `server: http://localhost:6767` is set in `~/.omnigent/config.yaml`
   (2026-12-22). `render_config.py` owns only the `providers:` key and
   preserves other top-level keys, so this survives provisioning runs.
-- Local host registration (`omnigent login` + `omnigent host enable`)
-  not yet done in this snapshot; registration is rollout action 4 and
-  backporting validated configuration into root step 63 is action 9.
+- Local host registration was not done in this historical snapshot. Step 63's
+  current automatic local worker contract supersedes manual enrollment for that
+  entry point; current runtime connection has not been reverified.

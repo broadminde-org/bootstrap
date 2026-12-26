@@ -8,6 +8,8 @@ Entry point: operator command `sudo ./init.sh 63-omnigent` from the repository
 root. Root orchestrates the baseline Python and Node steps as the deploy user;
 `user-run.sh` is an internal non-root phase, not a second operator entry point.
 Provider provisioning is specified in `provider-provisioning.md`.
+Agents must never execute privileged provisioning. The automatic local worker
+contract below does not establish live acceptance.
 
 ## Scope And Installation Contract
 
@@ -28,7 +30,43 @@ Provider provisioning is specified in `provider-provisioning.md`.
   Native harness readiness (tmux 3.3+ and bubblewrap) is separate from web
   readiness; verify bubblewrap non-privileged with `bwrap --version`.
 - Existing application identity, databases, sessions, provider/user configuration
-  and user extras remain intact. No worker enrollment or credential generation.
+  and user extras remain intact, including existing tokens and host ID. No
+  credential generation or live-account password reset.
+- After server readiness, the existing deploy-user boundary authenticates the
+  local worker using `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
+  `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` from the pinned config's adjacent `.env`.
+  These existing seed credentials must match the live Omnigent admin account.
+  It enables the native `omnigent-host` systemd user service for the validated
+  integrated HTTPS endpoint or standalone endpoint, then verifies the worker is
+  connected. Worker ownership is the Omnigent admin identity; execution remains
+  the Linux deploy user. No new capabilities or configuration keys are added.
+
+### Native Codex Provisioning
+
+The deploy-user phase uses the installed Omnigent tool interpreter and its
+`harness_cli_installed("openai")` compatibility gate. Compatible selected-nvm
+Codex installations are retained; otherwise `try_install_harness_cli("openai")`
+installs or upgrades the owned npm package. Omnigent owns supported version
+constraints, not a bootstrap version pin. Foreign executables, packages or npm
+prefixes are refused without replacement. API and installer failures are fatal.
+A fresh uncached compatibility probe is reported separately from server health
+and connected-worker status; neither authentication nor a model call is tested.
+
+The native worker unit is reconciled only at the same endpoint after ownership
+and foreign-drop-in checks. Its explicit PATH selects the configured nvm Node;
+`EnvironmentFile=-%h/.omnigent/env` reuses the provider renderer's protected
+credentials, with no secrets inline and no duplicate credential store. Native
+Codex consumes Omnigent's provider transport at runtime; provisioning never edits
+global `~/.codex` configuration. Native worker enrollment reloads the user manager
+and restarts the worker on every successful authentication, without resetting
+its host ID, tokens or server. This deliberately repairs stale worker state when
+an earlier run committed tool/provider/unit changes but failed enrollment.
+Unchanged server provisioning still avoids a server restart.
+
+Operator acceptance must verify the printed fresh Codex readiness, the selected
+worker PATH and protected env-file reference, the same host ID/admin ownership
+in the UI, an idempotent rerun, and persistence across reboot. Live native model
+execution remains separate operator qualification, not an offline test claim.
 
 The verified foreground entry point is `omni server --host HOST --port PORT`.
 Do not use `omni server --background`: the inspected upstream background helper
@@ -74,6 +112,8 @@ Source restrictions, when required, are separate operator-applied policy.
 
 1. Add `omnigent: true` under `capabilities:` in the target gitignored host conf.
    Use `caddy.mode: disabled`, or `auto` with central Caddy absent.
+   Supply the existing admin seed credentials in that config's adjacent `.env`;
+   they must authenticate the live account, not merely seed a fresh database.
 2. **Operator root shell, from the repository root:** run:
 
    ```bash
@@ -82,12 +122,15 @@ Source restrictions, when required, are separate operator-applied policy.
 
    Expected: bubblewrap and version-pinned user prerequisites are present, linger
    is enabled, and the real deploy-user manager activates the marked unit.
+   After server readiness, automatic local worker enrollment enables the native
+   host user service and verifies its connection.
    Standalone never calls route or firewall registration CLIs.
 
 3. Expected result: an active marked unit listening on `127.0.0.1:6767`. Verify:
 
    ```bash
    systemctl --user is-active omnigent.service
+   systemctl --user is-active omnigent-host.service
    ss -ltnp 'sport = :6767'
    curl --fail http://127.0.0.1:6767/
    ```
@@ -275,6 +318,16 @@ Offline entry point (ordinary user, never sudo):
 ```bash
 bash init.d/63-omnigent/tests/test-provisioning.sh
 ```
+
+Use the existing regression suite and syntax/lint checks for the worker change;
+they do not qualify a live service. From the repository root, the operator runs
+`sudo ./init.sh 63-omnigent`, then reruns the same command. As the deploy user,
+check `systemctl --user is-active omnigent-host.service`. In the Omnigent admin
+UI, confirm the local worker is connected under that admin account and remains
+the same host after the rerun, rather than a duplicate registration. Integrated
+enrollment must use the validated HTTPS endpoint; standalone uses its selected
+loopback endpoint. A running unit alone is not proof of a connected worker.
+Live step/rerun and UI confirmation remain unperformed operator acceptance.
 
 Operator integrated acceptance must additionally prove Caddy reachability and
 reserved caller identity; direct-backend denial on relevant interfaces/families,

@@ -176,6 +176,8 @@ node_bin="$NVM_DIR/versions/node/$node_version/bin"
 tool_bin="$("$uv" tool dir --bin --no-config)"
 tool_root="$("$uv" tool dir --no-config)"
 for path in "$node_bin" "$tool_bin" "$tool_root"; do safe_path "$path"; done
+worker_path="$node_bin:$tool_bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$worker_path"
 
 echo 'Native harness readiness (separate from web-server readiness):'
 tmux_version="$(tmux -V 2>/dev/null || true)"
@@ -209,6 +211,8 @@ after="$(fingerprint)" || die 'Cannot fingerprint installed uv tools.'
 providers_changed=false
 tool_python="$tool_root/omnigent/bin/python"
 [[ -x "$tool_python" ]] || die 'omnigent tool interpreter missing after install.'
+codex_out="$("$tool_python" "$step_dir/provision_codex.py" --node-bin "$node_bin")" || die 'Native Codex provisioning failed; server and existing worker state were retained.'
+printf '%s\n' "$codex_out"
 if [[ -n "${BOOTSTRAP_CONFIG_FILE:-}" ]]; then
   conf_file="$BOOTSTRAP_CONFIG_FILE"
 elif ! conf_file="$(resolve_conf_file)"; then
@@ -275,6 +279,11 @@ check_listeners "$listeners"
 linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
 echo "Linger: ${linger:-unknown}"
 [[ "$linger" == yes ]] || die 'Deploy-user linger is not enabled; root 63-omnigent must enable it before activation.'
+[[ -n "$conf_file" ]] || die 'Pinned bootstrap config required for worker enrollment.'
+server="http://$host:$port"
+[[ "$integrated" != true ]] || server="https://$hostname"
+"$tool_python" "$step_dir/enroll_host.py" --server "$server" \
+  --dotenv "$(dirname "$conf_file")/.env" --omni "$tool_bin/omni" --worker-path "$worker_path" || die 'Persistent worker enrollment failed; server and existing worker state were retained.'
 if [[ "$integrated" == true ]]; then
   echo '63-omnigent: private Central Caddy backend provisioned; live HTTPS, packet-path and persistence acceptance remain operator milestones.'
 else

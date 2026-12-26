@@ -25,13 +25,15 @@ checks=0
 reset() {
   export HOME="$scratch/home-$checks"
   mkdir -p "$HOME/.nvm/versions/node/v22.1.0/bin" "$HOME/.tmpdir"
+  mkdir -p "$HOME/.local/bin"
+  cp "$TEST_BIN/"* "$HOME/.local/bin/"
   printf 'nvm() { printf "v22.1.0\\n"; }\n' > "$HOME/.nvm/nvm.sh"
   cp "$TEST_BIN/python" "$HOME/.nvm/versions/node/v22.1.0/bin/node"
   printf 'capabilities:\n  omnigent: true\nversions:\n  python: "3.13"\n' > "$BOOTSTRAP_CONFIG_FILE"
   : > "$TEST_LOG"
   unset MISSING_PYTHON OLD_PYTHON BUS_FAIL INSTALL_FAIL VERIFY_FAIL PACKAGE_CHANGE FRAGMENT DROPINS LISTENER POST_LISTENER ACTIVE START_FAIL RENDER_FAIL CONF_PROVIDERS OMNIGENT_CENTRAL_JSON OMNIGENT_CADDY_ROUTE OMNIGENT_FIREWALL_RULE
   unset TOPOLOGY_JSON TOPOLOGY_FAIL FIREWALL_JSON FIREWALL_FAIL FIREWALL_NOW FIREWALL_FAIL_CALL ROUTES_JSON ROUTES_FAIL ROUTES_FAIL_CALL ROUTES_DELAY DATE_TICK PREREQUISITE_FAIL FIREWALL_REGISTRY_JSON FIREWALL_REGISTER_FAIL ROUTE_REGISTER_FAIL ROUTE_REGISTRY_JSON
-  unset OMNIGENT_TEST_DNS_STATUS UFW_ALLOW_FAIL
+  unset OMNIGENT_TEST_DNS_STATUS UFW_ALLOW_FAIL ENROLL_FAIL CODEX_FAIL CODEX_RESULT
   : > "$HOME/.mock-ufw-registered"
   printf '{"fulldomain":"acme-account.example.invalid"}\n' > "$scratch/acmedns.json"
   export OMNIGENT_ACME_CONFIG="$scratch/acmedns.json"
@@ -53,8 +55,19 @@ reset() {
   export ACTIVE=0
 }
 fail() { echo "FAIL: $* ($scratch/output)" >&2; exit 1; }
+check_fixtures() {
+  local fixture
+  # Both the original PATH and selected worker PATH must remain mocked.
+  # Fail before invoking the runner rather than falling through to host services.
+  for fixture in systemctl ss systemd-analyze loginctl tmux bwrap timeout caddy-route firewall-rule ufw runuser apt-get id; do
+    /usr/bin/cmp -s "$TEST_BIN/$fixture" "$ROOT/init.d/63-omnigent/tests/mock" || fail "missing or changed fixture $fixture"
+    /usr/bin/cmp -s "$HOME/.local/bin/$fixture" "$ROOT/init.d/63-omnigent/tests/mock" || fail "missing or changed worker fixture $fixture"
+    [[ -x "$TEST_BIN/$fixture" && -x "$HOME/.local/bin/$fixture" ]] || fail "non-executable fixture $fixture"
+  done
+}
 run() {
   local expected="$1" status=0; shift
+  check_fixtures
   bash "$repo/init.d/63-omnigent/user-run.sh" > "$scratch/output" 2>&1 || status=$?
   if [[ "$expected" == ok ]]; then [[ "$status" == 0 ]] || fail 'unexpected failure'; else [[ "$status" != 0 ]] || fail 'unexpected success'; fi
   checks=$((checks + 1))
@@ -74,6 +87,25 @@ json_change() {
   export "${variable?}"
 }
 reset; run ok
+has "$TEST_LOG" 'enroll_host.py --server http://127.0.0.1:6767'
+has "$TEST_LOG" "provision_codex.py --node-bin $HOME/.nvm/versions/node/v22.1.0/bin"
+has "$TEST_LOG" '--worker-path'
+reset; export CODEX_FAIL=1; run bad
+has "$scratch/output" 'Native Codex provisioning failed'
+absent "$TEST_LOG" render_config.py; absent "$TEST_LOG" 'start omnigent.service'
+reset; export CODEX_RESULT=changed; run ok
+has "$TEST_LOG" 'enroll_host.py --server'
+reset
+mv "$HOME/.local/bin/systemctl" "$HOME/.local/bin/systemctl-disabled"
+if (run ok) > "$scratch/fixture-output" 2>&1; then fail 'missing worker fixture accepted'; fi
+has "$scratch/fixture-output" 'missing or changed worker fixture systemctl'
+[[ ! -s "$TEST_LOG" ]] || fail 'missing fixture reached runner'
+checks=$((checks + 1))
+reset; run ok
+has "$TEST_LOG" "--dotenv $repo/.env --omni $HOME/.local/bin/omni"
+reset; export ENROLL_FAIL=1; run bad
+has "$scratch/output" 'Persistent worker enrollment failed'
+reset; run ok
 unit="$HOME/.config/systemd/user/omnigent.service"
 has "$unit" 'server --host 127.0.0.1 --port 6767'
 absent "$unit" 'ExecStartPre='
@@ -89,7 +121,7 @@ unset PACKAGE_CHANGE
 printf 'omnigent:\n  port: 7777\n' >> "$BOOTSTRAP_CONFIG_FILE"
 : > "$TEST_LOG"; run bad; has "$scratch/output" 'differs from selected'; absent "$TEST_LOG" 'tool install'
 export ACTIVE=0; unset LISTENER; mv "$HOME/service-started" "$HOME/service-previous"; mv "$HOME/service-listener" "$HOME/service-listener-previous"
-: > "$TEST_LOG"; run ok; has "$unit" 'server --host 127.0.0.1 --port 7777'; has "$TEST_LOG" 'start omnigent.service'; absent "$TEST_LOG" restart
+: > "$TEST_LOG"; run ok; has "$unit" 'server --host 127.0.0.1 --port 7777'; has "$TEST_LOG" 'start omnigent.service'; absent "$TEST_LOG" 'restart omnigent.service'
 for var in MISSING_PYTHON OLD_PYTHON BUS_FAIL; do
   reset; export "$var=1"; run bad; absent "$TEST_LOG" 'tool install'
 done
@@ -97,6 +129,7 @@ reset
 mkdir -p "$scratch/no-uv"
 for cmd in bash basename dirname id awk sed hostname; do ln -s "$(command -v "$cmd")" "$scratch/no-uv/$cmd"; done
 for cmd in systemctl ss; do ln -s "$TEST_BIN/$cmd" "$scratch/no-uv/$cmd"; done
+mv "$HOME/.local/bin/uv" "$HOME/.local/bin/uv-disabled"
 saved_path="$PATH"; export PATH="$scratch/no-uv"
 run bad
 export PATH="$saved_path"
@@ -163,6 +196,7 @@ done
 # Integrated activation binds only the freshly probed default-bridge gateway.
 for mode in auto required; do
   reset; central_present; integrated_conf "$mode"; run ok
+  has "$TEST_LOG" 'enroll_host.py --server https://omni.example.invalid'
   unit="$HOME/.config/systemd/user/omnigent.service"
   has "$unit" 'server --host 172.17.0.1 --port 6767'
   has "$unit" 'ExecStartPre=/usr/bin/python3'
@@ -366,6 +400,7 @@ if [[ -f "$repo/$(hostname).conf.yml" ]]; then
 fi
 run_root() {
   local expected="$1" status=0
+  check_fixtures
   env OMNIGENT_TEST_ROOT_ID=1 OMNIGENT_TEST_MODE=1 \
     OMNIGENT_TEST_DEPLOY_HOME="$HOME" OMNIGENT_TEST_PATH="$PATH" \
     OMNIGENT_TEST_RUNTIME_DIR="$scratch/runtime" \
