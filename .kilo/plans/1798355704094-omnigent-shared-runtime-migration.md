@@ -1,6 +1,6 @@
 # Omnigent Shared Runtime Migration
 
-Disposition: completed (source, offline qualification and documentation only)
+Disposition: completed (source/offline qualified; installation success operator-reported)
 Executor: GPT-6.1 Sol in an implementation-capable Kilo session with bounded subagents. Inherit actual model/provider/tool permissions; do not change models or invent runtime controls.
 
 ## Objective And Current State
@@ -11,7 +11,7 @@ Baseline: commits `27596f1`/`239712b` and `.kilo/plans/1798341694286-omnigent-se
 
 Required contracts: repository `AGENTS.md`, loaded Plan Lifecycle, Config Hygiene, Execution Focus, Workspace Temp, and applicable Python/init-d skills. The user's explicit prohibition on step-to-step execution supersedes the earlier plan/AGENTS instructions to invoke steps 20/35. Update that instruction owner rather than adding a competing rule.
 
-Implementation is complete: root defaults removed; independent runtime installers
+Migration implementation: root defaults removed; independent runtime installers
 and import-safe validator implemented; step 63 consumes validated selections,
 private inputs and installed helpers. Read-only admission, inode-bound handoffs,
 atomic unit/picker publication, reload-intent markers, health-qualified activation
@@ -24,9 +24,90 @@ ambient download proxy inheritance.
 
 Documentation and instruction owners are reconciled against final source. The
 historical plan retains its original receipts and explicitly superseded scope.
-No remaining agent execution queue or unresolved user decision. Current-host
-accounts/data/services, live isolation, native/model calls, network paths and
-reboot remain unqualified operator work. Source inspection is not acceptance.
+The operator's step-15 run downloaded CPython 3.13.18 but refused uv's root-owned,
+empty, single-link `0666` `python/.lock`. Non-privileged metadata confirmed that
+lock and a canonical managed minor-version alias; uv 0.14.0 source confirms its
+deliberate lock mode overrides umask. Earlier mocks omitted both artifacts.
+Step 15 now prepares the exact validated lock as `0644` without replacing its
+inode, rejects foreign/linked/nonempty/unsupported lock state, and resolves
+managed aliases before tree inspection. Shared runtime validation is unchanged.
+The Python correction's 156-test qualification and independent review remain
+authentic prior evidence. The operator's step-25 failure at 2026-12-27T12:24:45Z
+exposed valid `v27.0.0-alpha.0.5.0` entries in the official Node index that the
+stable selector incorrectly rejected. Step 25 now validates and skips supported
+prerelease entries, never selects them, and still rejects malformed input.
+Focused 22-test Node suite and changed-file lint/format pass. Read-only selection
+against the current official index succeeds for x64/arm64 (`26.15.1` for `latest`);
+no runtime artifact was downloaded. Final combined qualification and doc/evidence
+reconciliation are complete: 158 tests passed with zero skips. No remaining agent
+execution queue or unresolved user decision.
+Operator output at 2026-12-27T12:18:28Z confirms corrected step 15 selected uv
+0.14.0 and CPython 3.13.18 successfully, with root-owned `0644`, single-link lock
+and selection record. At 2026-12-27T12:43:24Z the operator reported all installation
+steps finished successfully. Detailed step-25/63 output was not supplied; this is
+operator-reported installation completion, not independent service qualification.
+Current-host accounts/data/services, live isolation, native/model calls, network
+paths and reboot remain unqualified operator work. Source inspection is not acceptance.
+
+## Latest Node Correction Evidence (2026-12-27)
+
+- Source correction commit: `aff1df7` (`fix: skip prereleases in the official Node index`).
+- A mixed-index regression reproduced the exact pre-fix error before correction.
+  Valid alpha/RC entries are now skipped for all requests; stable-only/LTS selection
+  and malformed version/platform/LTS refusal remain. No fallback or new pin.
+- Final combined command `bash init.d/63-omnigent/tests/test-provisioning.sh`:
+  completed monitor `bgp_2b77745270018UqlrQzD7Bhvf0`, exit 0; **158 passed, zero
+  skips** (Python 34, Node 22, regressions 35, picker 8, inputs 24, native 18,
+  orchestration 17), including real unit verification. Changed Node source/tests
+  pass full Ruff and formatting; final critical lint and whitespace checks pass.
+- Read-only pure selection against https://nodejs.org/dist/index.json succeeded
+  for x64/arm64, returning stable LTS `26.15.1` for `latest` at check time. This is
+  live index compatibility, not runtime installation or a hardcoded deployment pin.
+- Runtime/deployment docs are reconciled; host config, shared validator and
+  deploy-user tooling are unchanged. No agent executed privileged provisioning.
+  The operator reported all installation steps successful at 2026-12-27T12:43:24Z;
+  detailed step-25/63 receipts and unchanged-rerun/service acceptance are absent.
+
+## Correction Evidence (2026-12-27)
+
+- Source correction commit: `bb59c86` (`fix: handle uv Python locks and managed aliases`).
+- Before the fix, a realistic uv lock/alias fixture reproduced the operator's
+  exact `.lock` rejection. The earlier 152-test result did not cover these artifacts.
+- Final combined command: `bash init.d/63-omnigent/tests/test-provisioning.sh`.
+  Receipt: completed monitor `bgp_2b768da5a001LjIPqPnBlqKx2e`, exit 0.
+  **156 tests passed, zero skips**: Python 34, Node 20, existing regressions 35,
+  picker 8, private inputs 24, native 18, orchestration 17, including real unit
+  verification. Fresh/partial recovery, inode preservation, no-install reruns,
+  unsafe lock refusal and managed-alias containment are exercised offline.
+- Full Ruff and formatting pass for changed installer/tests; shared validator and
+  shell wrappers are unchanged. Prior baseline lint qualifications below remain.
+- Independent review `ses_d4897415bffeEXKhvWLr40v087` reported no findings in the
+  correction against the unchanged runtime validator. It was source-only.
+- Exact live metadata observed non-privileged: `python/.lock` root:root, regular,
+  empty, mode `0666`, one link; minor alias points to canonical CPython 3.13.18.
+  Version-matched uv source:
+  https://github.com/astral-sh/uv/blob/0.14.0/crates/uv-fs/src/locked_file.rs#L298-L338
+  confirms deliberate `0666` creation and existing-file reuse. Initial broader
+  uv filesystem-module fetches included unrelated utilities; only lock creation
+  informed the fix. No agent modified `/opt` or ran privileged provisioning.
+- AGENTS/README/codemap/deployment docs describe the narrow lock preparation,
+  canonical aliases and operator retry. Final whitespace/status checks retain
+  host inputs and user tooling. The operator explicitly requested the remaining
+  correction/documentation commits at 2026-12-27T12:43:24Z; no push was requested.
+- Operator receipt, supplied in this session at 2026-12-27T12:18:28Z:
+  `/usr/bin/python3 -c 'import yaml'` succeeded; step 05 reported python3-yaml
+  already current and no package changes. After the earlier failed attempt,
+  corrected `sudo ./init.sh 15` succeeded with `uv 0.14.0, CPython 3.13.18 selected`.
+  The operator's `stat` reported root:root `644`, one link each for
+  `/opt/bootstrap/runtimes/python/.lock` and `python.json`. This qualifies step-15
+  recovery and published metadata only, not service activation or broad isolation.
+
+No executable agent queue remains. Operator step-15 recovery is verified and all
+installation steps are reported successful. Broader live acceptance below remains
+separate; installation success does not prove model calls, access isolation,
+unchanged reruns, packet paths or reboot persistence. The explicit commit request
+at 2026-12-27T12:43:24Z supplies authority for these corrections; push and further
+deployment require separate requests.
 
 ## Settled Decisions
 
@@ -50,7 +131,7 @@ Install immutable helper code compare-before-write beneath `/usr/local/lib/boots
 
 Root projects only `omnigent.providers`/`omnigent.inference` plus whitelisted credentials into transient private snapshots/JSON. Renderer dotenv/reference rules, server-only JSON input, provider-only runner validation and server-input invitation preserve optional providers, alias rejection and lossless escaping. Use immutable helper code and trusted system Python/PyYAML (`python3-yaml` is owned by step 05 and required by step-63 preflight), never service-writable Python/modules as root. No secret reverse-import into tracked files.
 
-## Completion Evidence (2026-12-27)
+## Prior Migration Evidence (2026-12-27)
 
 - Final combined command: `bash init.d/63-omnigent/tests/test-provisioning.sh`.
   Receipt: completed monitor process `bgp_2b7243591001iRMWS7w3Yx3Cus`, exit 0.
@@ -95,7 +176,7 @@ Root projects only `omnigent.providers`/`omnigent.inference` plus whitelisted cr
 No privileged provisioning, current-host account/service changes, runtime downloads,
 live model calls, firewall mutation or reboot acceptance occurred. Host confs and
 secrets were preserved. Commit, push, publication and deployment remain separate
-explicit authorization gates. This completed record is not an executable queue.
+explicit authorization gates. These prior receipts do not qualify the current correction.
 
 ## Delegation And Authority
 
@@ -143,5 +224,6 @@ reviewed fresh/partial host state, coherent backup receipts and privileged execu
 for the rollout gate above. Offline selected-uv capability tests are not proof of
 live official-artifact installation; incompatible installed CLI behavior or foreign
 production state must stop the dependent operator action without permission
-widening or fallback. Live step/rerun, service-user access denial, runner ownership/
+widening or fallback. Installation success is operator-reported; independent
+service qualification, unchanged rerun, service-user access denial, runner ownership/
 connectivity, model/native calls, HTTPS/firewall paths and reboot remain required.

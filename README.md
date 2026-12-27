@@ -43,6 +43,11 @@ control services. Step 63 requires an existing valid selection, independently
 enforces CPython 3.12+, and never installs runtimes or invokes another numbered step.
 Deploy-user steps 20/35, Ruff, nvm, developer npm tools, profiles, projects and
 lockfiles remain unchanged; there is no OS Python replacement or global PATH change.
+Step 15 prepares uv's validated empty root-owned Python lock as `0644` without
+replacing its inode, and resolves managed minor-version aliases to canonical trees.
+Foreign lock state and unsafe runtime contents still refuse.
+Step 25 skips valid prerelease entries in the official Node index, selecting only
+stable releases and requiring LTS for `latest`; malformed index entries still fail.
 
 After reviewing fresh or partial new-layout state and taking backups, the operator
 runs these commands **from the repository root**, never through an agent:

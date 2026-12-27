@@ -163,6 +163,11 @@ uses absolute executables. Unit PATH is private CLI bin, private tool bin, immut
 Node bin, immutable uv bin, then system bins; `npm_config_prefix` is private.
 No service depends on the repository or human homes. Deploy-user steps 20/35,
 Ruff, nvm, developer npm packages, profiles, projects and lockfiles stay unchanged.
+Step 15 prepares uv's exact empty root-owned, single-link Python lock as `0644`
+without replacing its inode and resolves managed minor-version aliases before
+tree validation. Foreign lock state and unsafe runtime contents still refuse.
+Step 25 skips valid prerelease index entries, never selects them, and requires
+stable LTS for `latest`. Malformed official-index entries still fail.
 
 Root config/input preflight requires trusted system Python/PyYAML and currently
 fails with guidance when `python3-yaml` is absent. Root projects only

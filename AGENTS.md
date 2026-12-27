@@ -219,8 +219,15 @@ config, then `latest`. Python accepts major/minor/exact requests, reuses matchin
 managed CPython without incidental patch upgrades, and resolves `latest` from the
 selected uv's stable catalog. Shared Node `latest` selects the newest stable
 release actually marked LTS in the official index; exact/partial pins remain
-supported. There is no guessed fallback, OS Python replacement, global PATH
-change, or shared writable application environment.
+supported. Valid prerelease index entries are skipped for every request; malformed
+entries still fail and prereleases are never selected. There is no guessed fallback,
+OS Python replacement, global PATH change, or shared writable application environment.
+
+Step 15 prepares only uv's empty, root-owned, single-link `python/.lock` as `0644`,
+preserving its inode; uv-created `0666`/older `0777` modes are normalized after
+no-follow metadata validation. Foreign/linked/nonempty/unsupported lock state
+refuses, never broad permission repair. Managed minor-version aliases resolve to
+validated canonical CPython trees; selection records never retain alias paths.
 
 These runtime steps never control services. Step 63 requires an existing validated
 selection, independently enforces CPython 3.12+, and never installs runtimes or

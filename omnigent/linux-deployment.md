@@ -125,6 +125,29 @@ CPython without incidental patch upgrades; `latest` resolves only from the selec
 uv's stable CPython catalog. Shared Node supports exact/partial requests; `latest`
 selects the newest stable release actually marked LTS in the official index. No
 guessed versions or silent fallback. User-tier nvm behavior is unchanged.
+Valid alpha/RC entries in the official Node index are skipped for all requests;
+malformed entries still fail. A mixed stable/prerelease index is supported without
+allowing prerelease installation or relaxing the `latest` LTS requirement.
+
+Step 15 prepares uv's empty root-owned, single-link `python/.lock` as `0644`
+without replacing its inode. uv creates that file as `0666` (older versions:
+`0777`), ignoring umask; only the exact validated coordination file is normalized.
+Foreign ownership, links, nonempty contents and unsupported modes refuse without
+repair. Managed minor-version aliases are resolved to validated canonical CPython
+trees; records contain canonical executable paths, never aliases.
+
+If a partial run installed CPython but failed on `python/.lock`, the operator can
+retry `sudo ./init.sh 15` from the repository root with the corrected source. The
+same version request reuses a matching managed interpreter and publishes the
+selection without deleting or redownloading it. Do not manually delete locks or
+recursively change permissions. Verify non-privileged metadata with:
+
+```bash
+stat -c '%U:%G %a %h %n' /opt/bootstrap/runtimes/python/.lock /opt/bootstrap/runtimes/python.json
+```
+
+Expected after successful retry: root-owned `0644` lock with one link and a
+root-owned `0644` selection record. A successful step 15 does not qualify services.
 
 A full `sudo ./init.sh` runs selected root steps in numeric order, including 15
 before 25 before 63. `sudo ./init.sh --from 25` skips 15 and may reach 63 with a
