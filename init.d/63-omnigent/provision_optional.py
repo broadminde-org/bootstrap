@@ -2,21 +2,147 @@
 """Provision ready Pi or expose the owned SDK bundle for native Claude."""
 
 import argparse
+import json
 import os
-from pathlib import Path
+import re
 import shutil
-import subprocess
+import stat
 import sys
+import tempfile
+import uuid
+from pathlib import Path
 
-from provision_codex import owned_tree, screened_output
+from provision_codex import (
+    owned_tree,
+    private_destination,
+    screened_output,
+    validate_native_paths,
+)
 
 
-def provision(harness: str, node_bin: Path) -> bool:
+def read_exposure(receipt: Path) -> dict | None:
+    try:
+        metadata = receipt.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
+        raise RuntimeError("unsafe Claude exposure receipt")
+    with os.fdopen(os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW)) as handle:
+        opened = os.fstat(handle.fileno())
+        if ((opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino)
+                or opened.st_uid != os.getuid() or opened.st_nlink != 1
+                or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_size > 16384):
+            raise RuntimeError("changed Claude exposure receipt")
+        try:
+            value = json.loads(handle.read(16385))
+        except (ValueError, UnicodeError) as exc:
+            raise RuntimeError("invalid Claude exposure receipt") from exc
+    if (not isinstance(value, dict) or set(value) != {"schema", "target", "pending"}
+            or type(value["schema"]) is not int or value["schema"] != 1
+            or not isinstance(value["target"], str)
+            or not value["target"] or not (value["pending"] is None or
+                isinstance(value["pending"], str) and value["pending"])):
+        raise RuntimeError("invalid Claude exposure receipt")
+    return value
+
+
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def write_exposure(receipt: Path, target: Path, pending: Path | None) -> None:
+    descriptor, name = tempfile.mkstemp(prefix=".claude-exposure-", dir=receipt.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "w") as handle:
+            json.dump({"schema": 1, "target": str(target),
+                       "pending": str(pending) if pending else None}, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staged, receipt)
+        sync_directory(receipt.parent)
+    finally:
+        if staged.exists():
+            staged.unlink()
+
+
+def previous_sdk(target: Path, home: Path) -> bool:
+    """A receipt never authorizes arbitrary executables elsewhere in the home."""
+    for root in target.parents:
+        if root.name == "omnigent" and root.parent.parent == home / "tools":
+            return bool(
+                re.fullmatch(r"python-[0-9]+\.[0-9]+\.[0-9]+", root.parent.name)
+                and target.parts[-3:] == ("claude_agent_sdk", "_bundled", "claude")
+                and owned_tree(root, home) and owned_tree(target, root)
+                and target.is_file() and os.access(target, os.X_OK)
+            )
+    return False
+
+
+def expose_claude(link: Path, target: Path) -> bool:
+    """Journal the exact old/new targets before atomically replacing the slot."""
+    receipt = link.parent.parent / ".claude-exposure.json"
+    exposure = read_exposure(receipt)
+    occupied = link.exists() or link.is_symlink()
+    if occupied and (not link.is_symlink() or link.lstat().st_uid != os.getuid()):
+        raise RuntimeError("foreign Claude executable")
+    current = link.readlink() if occupied else None
+    if exposure is None:
+        if current not in (None, target):
+            raise RuntimeError("missing Claude exposure receipt")
+        previous, pending = target, None
+    else:
+        previous = Path(exposure["target"])
+        pending = Path(exposure["pending"]) if exposure["pending"] else None
+        if (pending == previous or pending not in (None, target)
+                or (current != previous and not (pending == target and current == target)
+                    and not (current is None and previous == target and pending is None))):
+            raise RuntimeError("stale Claude exposure receipt or foreign link")
+        if previous != target and not previous_sdk(previous, Path.home()):
+            raise RuntimeError("foreign previous Claude SDK runtime")
+    # Candidate lookup must still select this slot; only an absent slot may
+    # retain unrelated CLIs later in the validated PATH.
+    from omnigent.onboarding import harness_install as api
+
+    candidates = {Path(p) for p in (
+        api.harness_cli_binary("anthropic"), shutil.which("claude"),
+    ) if p}
+    lower = {Path(directory) / "claude" for directory in
+             os.environ["PATH"].split(os.pathsep)[1:]}
+    if any(candidate != link and (occupied or candidate not in lower)
+           for candidate in candidates):
+        raise RuntimeError("foreign Claude executable")
+    changed = exposure is None or current != target or pending is not None
+    if exposure is None:
+        # Publishing this first also admits interruption before the initial link.
+        write_exposure(receipt, target, None)
+    if current != target:
+        if previous != target and pending is None:
+            write_exposure(receipt, previous, target)
+        staged = link.with_name(f".claude-link-{uuid.uuid4().hex}")
+        staged.symlink_to(target)
+        try:
+            os.replace(staged, link)
+            sync_directory(link.parent)
+        finally:
+            if staged.is_symlink():
+                staged.unlink()
+    if previous != target or pending is not None:
+        write_exposure(receipt, target, None)
+    return changed
+
+
+def provision(harness: str, node_bin: Path, cli_prefix: Path) -> bool:
     from omnigent.onboarding import harness_install as api
 
     home = Path.home()
-    if os.geteuid() == 0:
-        raise RuntimeError("deploy user required")
+    cli_bin = validate_native_paths(node_bin, cli_prefix)
     if harness == "claude-native":
         from omnigent.inner import claude_sdk_executor as executor
 
@@ -35,25 +161,8 @@ def provision(harness: str, node_bin: Path) -> bool:
             api.harness_install_spec("anthropic"), str(target)
         ):
             raise RuntimeError("incompatible SDK runtime")
-        if (node_bin.parent.parent != home / ".nvm/versions/node"
-                or not owned_tree(node_bin, home)):
-            raise RuntimeError("selected nvm ownership")
-        if os.environ.get("PATH", "").split(os.pathsep)[0] != str(node_bin):
-            raise RuntimeError("selected node PATH")
-        link = node_bin / "claude"
-        candidates = {Path(p) for p in (
-            api.harness_cli_binary("anthropic"), shutil.which("claude"),
-        ) if p}
-        if link.exists() or link.is_symlink():
-            candidates.add(link)
-        for candidate in candidates:
-            if (candidate != link or not candidate.is_symlink()
-                    or candidate.lstat().st_uid != os.getuid()
-                    or candidate.readlink() != target):
-                raise RuntimeError("foreign Claude executable")
-        changed = not link.is_symlink()
-        if changed:
-            link.symlink_to(target)
+        link = cli_bin / "claude"
+        changed = expose_claude(link, target)
         api.invalidate_harness_probe_caches()
         if (not api.harness_cli_installed("anthropic")
                 or api.harness_cli_binary("anthropic") != str(link)
@@ -62,27 +171,9 @@ def provision(harness: str, node_bin: Path) -> bool:
         return changed
     if harness != "pi":
         raise RuntimeError("unsupported harness")
-    prefix = node_bin.parent
-    if prefix.parent != home / ".nvm/versions/node" or not owned_tree(node_bin, home):
-        raise RuntimeError("selected nvm ownership")
-    if os.environ.get("PATH", "").split(os.pathsep)[0] != str(node_bin):
-        raise RuntimeError("selected node PATH")
-    npm = node_bin / "npm"
-    if not npm.is_file() or not os.access(npm, os.X_OK) or not owned_tree(npm.resolve(), prefix):
-        raise RuntimeError("npm ownership")
-    if subprocess.run([str(npm), "prefix", "--global"], capture_output=True,
-                      text=True, check=True, timeout=20).stdout.strip() != str(prefix):
-        raise RuntimeError("npm prefix")
-    package = prefix / "lib/node_modules/@earendil-works/pi-coding-agent"
-    ancestor = package
-    while True:
-        if ancestor.exists() or ancestor.is_symlink():
-            if ancestor.is_symlink() or not ancestor.is_dir() or ancestor.lstat().st_uid != os.getuid():
-                raise RuntimeError("foreign package destination")
-        if ancestor == home:
-            break
-        ancestor = ancestor.parent
-    target = node_bin / "pi"
+    package = cli_prefix / "lib/node_modules/@earendil-works/pi-coding-agent"
+    private_destination(package, home)
+    target = cli_bin / "pi"
     candidates = {Path(p) for p in (api.harness_cli_binary("pi"), shutil.which("pi")) if p}
     for directory in os.environ["PATH"].split(os.pathsep):
         candidate = Path(directory) / "pi"
@@ -100,12 +191,19 @@ def provision(harness: str, node_bin: Path) -> bool:
             command[3].startswith("@earendil-works/pi-coding-agent@")
         ):
             raise RuntimeError("installer contract")
-        if getattr(api.try_install_harness_cli("pi"), "installed", None) is not True:
+        selected_path = os.environ["PATH"]
+        try:
+            result = api.try_install_harness_cli("pi")
+        finally:
+            os.environ["PATH"] = selected_path
+        if getattr(result, "installed", None) is not True:
             raise RuntimeError("installation")
     api.invalidate_harness_probe_caches()
     if not api.harness_cli_installed("pi") or api.harness_cli_binary("pi") != str(target):
         raise RuntimeError("readiness")
-    if not owned_tree(target.resolve(), package):
+    private_destination(package, home)
+    if (target.lstat().st_uid != os.getuid()
+            or not owned_tree(target.resolve(), package)):
         raise RuntimeError("installed ownership")
     return not installed
 
@@ -113,11 +211,12 @@ def provision(harness: str, node_bin: Path) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node-bin", required=True, type=Path)
+    parser.add_argument("--cli-prefix", required=True, type=Path)
     parser.add_argument("--harness", required=True, choices=("pi", "claude-native"))
     args = parser.parse_args()
     try:
         with screened_output():
-            changed = provision(args.harness, args.node_bin)
+            changed = provision(args.harness, args.node_bin, args.cli_prefix)
     except Exception:
         print(f"ERROR: {args.harness} runtime provisioning failed; check owned "
               "runtime, supported API, compatibility and registry access. "

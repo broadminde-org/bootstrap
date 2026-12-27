@@ -5,7 +5,12 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import os
+import stat
+import sys
+import tempfile
 from pathlib import Path
+
+from provision_codex import owned_tree
 
 MAIN = "harnesses/claude_native/main.py"
 ASSETS = "server/static/web-ui/assets/"
@@ -79,12 +84,15 @@ def provision(package: Path, version: str, check: bool = False) -> bool:
     """Validate all inputs before writing; accept only pristine or exact patched bytes."""
     if version != "0.27.0":
         raise ValueError("Unsupported Omnigent version; audit picker sources before activation")
+    root = Path(sys.prefix)
+    if not owned_tree(root, Path.home()) or not owned_tree(package, root):
+        raise ValueError("Vendor package must belong to the private tool interpreter")
     changes = []
     for relative, digest in HASHES.items():
         path = package / relative
         if any(parent.is_symlink() for parent in (path, *path.parents)):
             raise ValueError("Refusing symlink vendor path")
-        if not path.is_file() or path.stat().st_uid != os.getuid():
+        if not path.is_file() or not owned_tree(path, package):
             raise ValueError("Vendor source must be a user-owned regular file")
         current = path.read_bytes()
         original = current
@@ -104,11 +112,33 @@ def provision(package: Path, version: str, check: bool = False) -> bool:
         elif relative == FALLBACK:
             desired = NEW_FALLBACK
         if current != desired:
-            changes.append((path, desired))
+            changes.append((path, desired, stat.S_IMODE(path.stat().st_mode)))
     if not check:
-        for path, desired in changes:
-            # In-place writes preserve vendor mode and avoid temporary vendor files.
-            path.write_bytes(desired)
+        staged = []
+        try:
+            # Finish every candidate before publishing any audited vendor file.
+            for path, desired, mode in changes:
+                descriptor, name = tempfile.mkstemp(
+                    prefix=".bootstrap-picker-", dir=path.parent)
+                candidate = Path(name)
+                staged.append((path, candidate))
+                with os.fdopen(descriptor, "wb") as handle:
+                    if handle.write(desired) != len(desired):
+                        raise OSError("Incomplete picker candidate write")
+                    handle.flush()
+                    os.fchmod(handle.fileno(), mode)
+                    os.fsync(handle.fileno())
+            for path, candidate in staged:
+                os.replace(candidate, path)
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        finally:
+            for _, candidate in staged:
+                if candidate.exists():
+                    candidate.unlink()
     return bool(changes)
 
 

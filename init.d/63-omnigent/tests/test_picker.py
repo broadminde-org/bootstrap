@@ -1,15 +1,21 @@
 """Offline picker patch tests; vendor sources are copied, never modified."""
 
 import asyncio
+import contextlib
 import importlib.util
+import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import omnigent
 
 STEP = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(STEP))
 spec = importlib.util.spec_from_file_location("picker", STEP / "provision_picker.py")
 picker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(picker)
@@ -17,10 +23,16 @@ spec.loader.exec_module(picker)
 
 class PickerTests(unittest.TestCase):
     def setUp(self):
-        self.scratch = tempfile.TemporaryDirectory(
-            prefix="picker-tests-", dir=Path.home() / ".tmpdir")
-        self.addCleanup(self.scratch.cleanup)
-        self.root = Path(self.scratch.name)
+        previous_umask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_umask)
+        self.root = Path(tempfile.mkdtemp(
+            prefix="picker-tests-", dir=Path.home() / ".tmpdir"))
+        home = patch.object(Path, "home", return_value=self.root)
+        interpreter = patch.object(picker.sys, "prefix", str(self.root))
+        home.start()
+        interpreter.start()
+        self.addCleanup(home.stop)
+        self.addCleanup(interpreter.stop)
         for relative in picker.HASHES:
             target = self.root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -36,7 +48,11 @@ class PickerTests(unittest.TestCase):
 
     def test_checked_install_converges(self):
         before = (self.root / picker.MAIN).read_bytes()
-        self.assertTrue(picker.provision(self.root, "0.27.0", check=True))
+        with patch.object(picker.tempfile, "mkstemp") as stage, \
+                patch.object(picker.os, "replace") as publish:
+            self.assertTrue(picker.provision(self.root, "0.27.0", check=True))
+        stage.assert_not_called()
+        publish.assert_not_called()
         self.assertEqual((self.root / picker.MAIN).read_bytes(), before)
         self.assertTrue(picker.provision(self.root, "0.27.0"))
         self.assertFalse(picker.provision(self.root, "0.27.0"))
@@ -48,10 +64,102 @@ class PickerTests(unittest.TestCase):
             picker.provision(self.root, "0.28.0")
         with (self.root / picker.DIALOG).open("ab") as stream:
             stream.write(b"/* drift */")
-        with self.assertRaises(ValueError):
+        with patch.object(picker.tempfile, "mkstemp") as stage, \
+                self.assertRaises(ValueError):
             picker.provision(self.root, "0.27.0")
+        stage.assert_not_called()
         self.assertEqual((self.root / picker.MAIN).read_bytes(), before)
         self.assertEqual((self.root / picker.FALLBACK).read_bytes(), picker.OLD_FALLBACK)
+
+    def test_foreign_interpreter_or_writable_parent_writes_nothing(self):
+        before = {p: (self.root / p).read_bytes() for p in picker.HASHES}
+        (self.root / "other").mkdir()
+        with patch.object(picker.sys, "prefix", str(self.root / "other")), \
+                self.assertRaises(ValueError):
+            picker.provision(self.root, "0.27.0")
+        (self.root / "harnesses").chmod(0o777)
+        with self.assertRaises(ValueError):
+            picker.provision(self.root, "0.27.0")
+        self.assertEqual(before, {p: (self.root / p).read_bytes()
+                                  for p in picker.HASHES})
+
+    def test_atomic_candidates_preserve_vendor_modes(self):
+        modes = {picker.MAIN: 0o750, picker.FALLBACK: 0o640, picker.DIALOG: 0o600}
+        for relative, mode in modes.items():
+            (self.root / relative).chmod(mode)
+        self.assertTrue(picker.provision(self.root, "0.27.0"))
+        self.assertEqual(modes, {relative: (self.root / relative).stat().st_mode & 0o777
+                                 for relative in modes})
+        self.assertFalse(picker.provision(self.root, "0.27.0"))
+
+    def test_failed_candidate_writes_preserve_all_files_and_retry(self):
+        pristine = {relative: (self.root / relative).read_bytes()
+                    for relative in picker.HASHES}
+        fdopen = os.fdopen
+        for failure, fail_at in (("short", 1), ("error", 2)):
+            with self.subTest(failure=failure, candidate=fail_at):
+                for relative, content in pristine.items():
+                    (self.root / relative).write_bytes(content)
+                before = {relative: ((self.root / relative).read_bytes(),
+                                     (self.root / relative).stat().st_ino,
+                                     (self.root / relative).stat().st_mode)
+                          for relative in picker.HASHES}
+                writes = 0
+
+                @contextlib.contextmanager
+                def writer(descriptor, mode, fail_at=fail_at, failure=failure):
+                    nonlocal writes
+                    writes += 1
+                    with fdopen(descriptor, mode) as handle:
+                        if writes != fail_at:
+                            yield handle
+                            return
+
+                        def incomplete(data):
+                            partial = data[:len(data) // 2]
+                            handle.write(partial)
+                            if failure == "error":
+                                raise OSError("synthetic candidate write failure")
+                            return len(partial)
+
+                        yield SimpleNamespace(write=incomplete, flush=handle.flush,
+                                              fileno=handle.fileno)
+
+                with patch.object(picker.os, "fdopen", side_effect=writer), \
+                        patch.object(picker.os, "replace") as publish, \
+                        self.assertRaises(OSError):
+                    picker.provision(self.root, "0.27.0")
+                publish.assert_not_called()
+                self.assertEqual(before, {
+                    relative: ((self.root / relative).read_bytes(),
+                               (self.root / relative).stat().st_ino,
+                               (self.root / relative).stat().st_mode)
+                    for relative in picker.HASHES})
+                self.assertTrue(picker.provision(self.root, "0.27.0"))
+                self.assertFalse(picker.provision(self.root, "0.27.0"))
+
+    def test_interrupted_publication_between_vendor_files_converges(self):
+        source = self.root / picker.MAIN
+        fallback = self.root / picker.FALLBACK
+        original = source.read_bytes()
+        replace = os.replace
+
+        def interrupted(candidate, destination):
+            self.assertEqual(candidate.parent, destination.parent)
+            if destination == fallback:
+                raise OSError("synthetic interruption before fallback")
+            replace(candidate, destination)
+
+        with patch.object(picker.os, "replace", side_effect=interrupted), \
+                self.assertRaisesRegex(OSError, "synthetic interruption"):
+            picker.provision(self.root, "0.27.0")
+        self.assertEqual(source.read_bytes(), original + picker.PATCH)
+        self.assertEqual(fallback.read_bytes(), picker.OLD_FALLBACK)
+        # MAIN is an exact recognized revision, not a relaxed source fingerprint.
+        self.assertTrue(picker.provision(self.root, "0.27.0", check=True))
+        self.assertTrue(picker.provision(self.root, "0.27.0"))
+        self.assertEqual(fallback.read_bytes(), picker.NEW_FALLBACK)
+        self.assertFalse(picker.provision(self.root, "0.27.0"))
 
     def test_previous_patch_migrates_without_losing_resolved_models(self):
         source = self.root / picker.MAIN

@@ -42,20 +42,21 @@ def wait_for_health(client: httpx.Client) -> None:
     )
 
 
-def create_invite(server: str, dotenv: str) -> None:
+def create_invite(server: str, server_input: str) -> None:
     """Authenticate the existing admin and emit one non-admin invite."""
-    from render_config import parse_dotenv
+    from project_inputs import load_service_input
 
-    from omnigent import cli, cli_auth
+    credentials = load_service_input(server_input, role="server")["environment"]
 
-    credentials = parse_dotenv(dotenv)
     username = credentials.get("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME", "")
     password = credentials.get("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", "")
     if not username or not password:
         raise EnrollmentError(
-            "Adjacent pinned-config .env requires both existing admin credentials."
+            "Private server input requires both existing admin credentials."
         )
     username = username.strip().lower()
+
+    from omnigent import cli, cli_auth
 
     with httpx.Client(base_url=server, timeout=5, trust_env=False) as client:
         wait_for_health(client)
@@ -128,9 +129,11 @@ def valid_secret(value: object) -> bool:
 
 def runner_token(client: httpx.Client, server: str, cli_auth: object) -> str | None:
     """Return a reusable ordinary runner grant, or None when enrollment is needed."""
+    runner_token_path()
     token = cli_auth.load_token(server, min_remaining_seconds=60)
     if not token:
         token = cli_auth.refresh_stored_token(server, timeout=5)
+    runner_token_path()
     if not token:
         return None
     response = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
@@ -154,7 +157,8 @@ def runner_token(client: httpx.Client, server: str, cli_auth: object) -> str | N
 
 def runner_token_path() -> Path:
     configured = os.environ.get("OMNIGENT_DATA_DIR", "")
-    if not configured or not os.path.isabs(configured):
+    if (not configured or not os.path.isabs(configured)
+            or os.path.normpath(configured) != configured):
         raise EnrollmentError("OMNIGENT_DATA_DIR must be an absolute private runner path.")
     data_dir = Path(configured)
     try:
@@ -165,21 +169,29 @@ def runner_token_path() -> Path:
         not stat.S_ISDIR(metadata.st_mode)
         or data_dir.is_symlink()
         or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
     ):
         raise EnrollmentError("Runner data directory ownership or type is unsafe.")
+    for parent in data_dir.parents:
+        metadata = parent.lstat()
+        if (not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid not in (0, os.getuid())
+                or metadata.st_mode & 0o022):
+            raise EnrollmentError("Runner data directory ancestor is unsafe.")
     target = data_dir / "auth_tokens.json"
     try:
         metadata = target.lstat()
     except FileNotFoundError:
         return target
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
         raise EnrollmentError("Runner token destination is unsafe; review manually.")
     return target
 
 
 def read_invite(filename: str) -> str:
     """Read a single-use invite only from a protected owner-private file."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         descriptor = os.open(filename, flags)
     except OSError as exc:
@@ -263,14 +275,16 @@ def enroll_runner(server: str, invite_file: str | None = None) -> None:
             expires_at=time.time() + float(body.get("expires_in", 8 * 3600)),
             refresh_token=body["refresh_token"],
         )
-        os.chmod(token_path, 0o600, follow_symlinks=False)
-        metadata = token_path.lstat()
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o600
-        ):
-            raise EnrollmentError("Persisted runner token file is unsafe; review manually.")
+        descriptor = os.open(token_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            metadata = os.fstat(descriptor)
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                    or metadata.st_nlink != 1):
+                raise EnrollmentError("Persisted runner token file is unsafe; review manually.")
+            os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
+        runner_token_path()
         response = client.get(
             "/auth/me", headers={"Authorization": f"Bearer {body['token']}"}
         )
@@ -332,7 +346,7 @@ def main() -> None:
         "invite", help="as omnigent, print one non-admin invite"
     )
     invite_parser.add_argument("--server", required=True)
-    invite_parser.add_argument("--dotenv", required=True)
+    invite_parser.add_argument("--server-input", required=True)
 
     enroll_parser = subparsers.add_parser(
         "enroll", help="as omnigent-runner, reuse or create runner credentials"
@@ -359,7 +373,7 @@ def main() -> None:
     logging.disable(logging.CRITICAL)
     try:
         if args.mode == "invite":
-            create_invite(args.server, args.dotenv)
+            create_invite(args.server, args.server_input)
         elif args.mode == "wait":
             with httpx.Client(base_url=args.server, timeout=5, trust_env=False) as client:
                 wait_for_health(client)

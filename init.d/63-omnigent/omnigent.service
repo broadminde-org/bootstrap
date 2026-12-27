@@ -11,11 +11,18 @@ Group=omnigent
 WorkingDirectory=/var/lib/omnigent
 Environment="HOME=/var/lib/omnigent"
 Environment="TMPDIR=/run/omnigent"
-Environment="PATH=@NODE_BIN@:@TOOL_BIN@:/usr/local/bin:/usr/bin:/bin"
+Environment="PATH=@CLI_PREFIX@/bin:@TOOL_BIN@:@NODE_BIN@:@UV_BIN@:/usr/local/bin:/usr/bin:/bin"
+Environment="npm_config_prefix=@CLI_PREFIX@"
+Environment="npm_config_cache=/var/lib/omnigent/.cache/npm"
+Environment="UV_PYTHON_DOWNLOADS=never"
+Environment="UV_TOOL_DIR=@TOOL_ROOT@"
+Environment="UV_TOOL_BIN_DIR=@TOOL_BIN@"
+Environment="UV_PYTHON_INSTALL_DIR=@PYTHON_INSTALL_DIR@"
+Environment="UV_CACHE_DIR=/var/lib/omnigent/.cache/uv"
 Environment="OMNIGENT_CONFIG_HOME=/var/lib/omnigent/config"
 Environment="OMNIGENT_DATA_DIR=/var/lib/omnigent/data"
 Environment="OMNIGENT_FEATURES=usage_page"
-EnvironmentFile=-/var/lib/omnigent/config/env
+EnvironmentFile=@SERVICE_ENV@
 RuntimeDirectory=omnigent
 RuntimeDirectoryMode=0700
 UMask=0077
@@ -24,7 +31,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/omnigent /run/omnigent
-ExecStartPre=+/usr/bin/python3 @CADDY_PREFLIGHT@ gate --hostname @HOSTNAME@ --bind @HOST@ --port @PORT@ --route-app @ROUTE_APP@ --firewall-app @FIREWALL_APP@ --caddy-route @CADDY_ROUTE@ --firewall-rule @FIREWALL_RULE@
+ExecStartPre=+/usr/bin/python3 -I @CADDY_PREFLIGHT@ gate --hostname @HOSTNAME@ --bind @HOST@ --port @PORT@ --route-app @ROUTE_APP@ --firewall-app @FIREWALL_APP@ --caddy-route @CADDY_ROUTE@ --firewall-rule @FIREWALL_RULE@
 ExecStart=@TOOL_BIN@/omni server --host @HOST@ --port @PORT@
 Restart=on-failure
 RestartSec=5

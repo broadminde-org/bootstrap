@@ -181,7 +181,7 @@ class RegressionTests(unittest.TestCase):
         target.parent.mkdir(parents=True)
         target.write_text("synthetic CLI")
         target.chmod(0o700)
-        node = self.root / ".nvm/versions/node/v22.1.0/bin"
+        node = self.root / "cli/node-v22.1.0/bin"
         node.mkdir(parents=True)
         link = node / "claude"
         lower = self.root / ".local/bin/claude"
@@ -189,6 +189,7 @@ class RegressionTests(unittest.TestCase):
         lower.write_text("retained unrelated CLI")
         lower.chmod(0o700)
         with patch.object(Path, "home", return_value=self.root), \
+                patch.object(optional_runtime, "validate_native_paths", return_value=node), \
                 patch.dict(os.environ, {"PATH": str(node)}), \
                 patch.object(optional_runtime.sys, "prefix", str(root)), \
                 patch.object(executor, "_find_bundled_claude", return_value=str(target)) as bundle, \
@@ -197,39 +198,36 @@ class RegressionTests(unittest.TestCase):
                 patch.object(api, "harness_cli_installed", return_value=True) as native, \
                 patch.object(api, "_harness_cli_version_satisfies", return_value=True) as version, \
                 patch.object(api, "try_install_harness_cli") as install:
-            self.assertTrue(optional_runtime.provision("claude-native", node))
+            self.assertTrue(optional_runtime.provision("claude-native", node, node.parent))
             self.assertEqual(link.readlink(), target)
-            self.assertFalse(optional_runtime.provision("claude-native", node))
+            self.assertFalse(optional_runtime.provision("claude-native", node, node.parent))
             with patch.dict(os.environ, {"PATH": os.pathsep.join((str(node), str(lower.parent)))}):
-                self.assertFalse(optional_runtime.provision("claude-native", node))
+                self.assertFalse(optional_runtime.provision("claude-native", node, node.parent))
                 self.assertEqual(lower.read_text(), "retained unrelated CLI")
                 self.assertEqual(lower.stat().st_mode & 0o777, 0o700)
-            with patch.dict(os.environ, {"PATH": os.pathsep.join((str(lower.parent), str(node)))}), \
-                    self.assertRaisesRegex(RuntimeError, "selected node PATH"):
-                optional_runtime.provision("claude-native", node)
             with patch.object(api, "harness_cli_binary", return_value=str(lower)), \
                     self.assertRaisesRegex(RuntimeError, "foreign"):
-                optional_runtime.provision("claude-native", node)
+                optional_runtime.provision("claude-native", node, node.parent)
             with patch.object(optional_runtime.shutil, "which", return_value=str(lower)), \
                     self.assertRaisesRegex(RuntimeError, "foreign"):
-                optional_runtime.provision("claude-native", node)
+                optional_runtime.provision("claude-native", node, node.parent)
             install.assert_not_called()
             native.assert_called_with("anthropic")
             version.return_value = False
             with self.assertRaisesRegex(RuntimeError, "incompatible"):
-                optional_runtime.provision("claude-native", node)
+                optional_runtime.provision("claude-native", node, node.parent)
             bundle.return_value = None
             with self.assertRaisesRegex(RuntimeError, "missing SDK"):
-                optional_runtime.provision("claude-native", node)
+                optional_runtime.provision("claude-native", node, node.parent)
             bundle.return_value = str(target)
             system.return_value = "/foreign/claude"
             version.return_value = True
-            self.assertFalse(optional_runtime.provision("claude-native", node))
+            self.assertFalse(optional_runtime.provision("claude-native", node, node.parent))
             self.assertEqual(link.readlink(), target)
             system.return_value = None
             native.return_value = False
             with self.assertRaisesRegex(RuntimeError, "readiness"):
-                optional_runtime.provision("claude-native", node)
+                optional_runtime.provision("claude-native", node, node.parent)
             install.assert_not_called()
 
     def test_native_claude_refuses_foreign_destinations_before_mutation(self):
@@ -243,7 +241,7 @@ class RegressionTests(unittest.TestCase):
         bundle.chmod(0o700)
         for kind in ("regular", "wrong-link", "dangling-link", "linked-parent"):
             home = self.root / kind
-            node = home / ".nvm/versions/node/v22.1.0/bin"
+            node = home / "cli/node-v22.1.0/bin"
             node.mkdir(parents=True)
             target = node / "claude"
             if kind == "regular":
@@ -262,9 +260,11 @@ class RegressionTests(unittest.TestCase):
             before = target.readlink() if target.is_symlink() else (
                 target.read_bytes() if target.exists() else None)
             with patch.object(Path, "home", return_value=home), \
+                    patch.object(optional_runtime, "validate_native_paths", side_effect=(
+                        RuntimeError("linked parent") if kind == "linked-parent" else None),
+                        return_value=node), \
                     patch.object(optional_runtime.sys, "prefix", str(root)), \
-                    patch.object(optional_runtime, "owned_tree", side_effect=lambda p, r:
-                                 False if p == node and kind == "linked-parent" else True), \
+                    patch.object(optional_runtime, "owned_tree", return_value=True), \
                     patch.dict(os.environ, {"PATH": str(node)}), \
                     patch.object(executor, "_find_bundled_claude", return_value=str(bundle)), \
                     patch.object(executor, "_find_system_claude", return_value=None), \
@@ -272,7 +272,7 @@ class RegressionTests(unittest.TestCase):
                     patch.object(api, "_harness_cli_version_satisfies", return_value=True), \
                     patch.object(api, "try_install_harness_cli") as install, \
                     self.assertRaises(RuntimeError):
-                optional_runtime.provision("claude-native", node)
+                optional_runtime.provision("claude-native", node, node.parent)
             install.assert_not_called()
             after = target.readlink() if target.is_symlink() else (
                 target.read_bytes() if target.exists() else None)
@@ -319,7 +319,7 @@ class RegressionTests(unittest.TestCase):
     def test_pi_install_and_failure_contract(self):
         from omnigent.onboarding import harness_install as api
 
-        node = self.root / ".nvm/versions/node/v22.1.0/bin"
+        node = self.root / "cli/node-v22.1.0/bin"
         node.mkdir(parents=True)
         npm = node / "npm"
         npm.write_text("synthetic npm")
@@ -331,32 +331,32 @@ class RegressionTests(unittest.TestCase):
         target = node / "pi"
         target.symlink_to(binary)
         with patch.object(Path, "home", return_value=self.root), \
+                patch.object(optional_runtime, "validate_native_paths", return_value=node), \
                 patch.dict(os.environ, {"PATH": str(node)}), \
-                patch.object(optional_runtime.subprocess, "run", return_value=SimpleNamespace(stdout=str(node.parent))), \
                 patch.object(api, "harness_cli_binary", return_value=str(target)), \
                 patch.object(api, "harness_cli_installed", side_effect=[False, True]) as ready, \
                 patch.object(api, "try_install_harness_cli", return_value=SimpleNamespace(installed=True)) as install:
-            self.assertTrue(optional_runtime.provision("pi", node))
+            self.assertTrue(optional_runtime.provision("pi", node, node.parent))
             install.assert_called_once_with("pi")
             ready.side_effect = [True, True]
             install.reset_mock()
-            self.assertFalse(optional_runtime.provision("pi", node))
+            self.assertFalse(optional_runtime.provision("pi", node, node.parent))
             install.assert_not_called()
             ready.side_effect = [False]
             install.return_value.installed = False
             with self.assertRaisesRegex(RuntimeError, "installation"):
-                optional_runtime.provision("pi", node)
+                optional_runtime.provision("pi", node, node.parent)
             ready.side_effect = [False, False]
             install.return_value.installed = True
             with self.assertRaisesRegex(RuntimeError, "readiness"):
-                optional_runtime.provision("pi", node)
+                optional_runtime.provision("pi", node, node.parent)
             with patch.object(api, "harness_cli_binary", return_value="/foreign/pi"), \
                     self.assertRaisesRegex(RuntimeError, "foreign"):
-                optional_runtime.provision("pi", node)
+                optional_runtime.provision("pi", node, node.parent)
             ready.side_effect = [False]
             with patch.object(api, "harness_install_command", return_value=["bash", "-c", "foreign"]), \
                     self.assertRaisesRegex(RuntimeError, "installer contract"):
-                optional_runtime.provision("pi", node)
+                optional_runtime.provision("pi", node, node.parent)
     def test_codex_missing_package_rejects_foreign_destination_ancestors(self):
         from omnigent.onboarding import harness_install as api
 
@@ -364,7 +364,7 @@ class RegressionTests(unittest.TestCase):
             for kind in ("symlink", "foreign-owner"):
                 with self.subTest(ancestor=relative, kind=kind):
                     home = self.root / (relative.replace("/", "-") + kind)
-                    node = home / ".nvm/versions/node/v22.1.0/bin"
+                    node = home / "cli/node-v22.1.0/bin"
                     node.mkdir(parents=True)
                     npm = node / "npm"
                     npm.write_text("synthetic npm")
@@ -387,19 +387,20 @@ class RegressionTests(unittest.TestCase):
                         return result
 
                     with patch.object(Path, "home", return_value=home), \
+                            patch.object(codex, "validate_native_paths", return_value=node), \
                             patch.object(Path, "lstat", metadata), \
                             patch.dict(os.environ, {"PATH": str(node)}), \
                             patch.object(codex.subprocess, "run", return_value=SimpleNamespace(
                                 stdout=str(node.parent))), \
                             patch.object(api, "try_install_harness_cli") as install, \
                             self.assertRaisesRegex(RuntimeError, "foreign package destination"):
-                        codex.provision(node)
+                        codex.provision(node, node.parent)
                     install.assert_not_called()
 
     def test_codex_fresh_install_with_missing_owned_destination(self):
         from omnigent.onboarding import harness_install as api
 
-        node = self.root / ".nvm/versions/node/v22.1.0/bin"
+        node = self.root / "cli/node-v22.1.0/bin"
         node.mkdir(parents=True)
         npm = node / "npm"
         npm.write_text("synthetic npm")
@@ -416,13 +417,14 @@ class RegressionTests(unittest.TestCase):
             return SimpleNamespace(installed=True)
 
         with patch.object(Path, "home", return_value=self.root), \
+                patch.object(codex, "validate_native_paths", return_value=node), \
                 patch.dict(os.environ, {"PATH": str(node)}), \
                 patch.object(codex.subprocess, "run", return_value=SimpleNamespace(
                     stdout=str(node.parent))), \
                 patch.object(api, "harness_cli_binary", side_effect=[None, str(target)]), \
                 patch.object(api, "harness_cli_installed", side_effect=[False, True]), \
                 patch.object(api, "try_install_harness_cli", side_effect=install):
-            self.assertTrue(codex.provision(node))
+            self.assertTrue(codex.provision(node, node.parent))
 
     def test_provider_export_is_read_only_and_excludes_admin_and_unrelated_secrets(self):
         conf = self.root / "export.yaml"
@@ -547,9 +549,10 @@ class RegressionTests(unittest.TestCase):
 
     def test_runner_refuses_foreign_token_destination(self):
         data = self.root / "data"
-        data.mkdir()
+        data.mkdir(mode=0o700)
         target = data / "auth_tokens.json"
         target.write_text("synthetic")
+        target.chmod(0o600)
         real_lstat = Path.lstat
         for foreign in (data, target):
             with self.subTest(path=foreign):
@@ -565,10 +568,36 @@ class RegressionTests(unittest.TestCase):
                         self.assertRaisesRegex(enrollment.EnrollmentError, "unsafe"):
                     enrollment.runner_token_path()
 
-    def test_codex_installs_only_owned_selected_nvm_cli(self):
+    def test_runner_refuses_unsafe_tokens_before_load_or_refresh(self):
+        for kind in ("mode", "hardlink", "symlink", "directory"):
+            with self.subTest(kind=kind):
+                data = self.root / f"tokens-{kind}"
+                data.mkdir(mode=0o700)
+                target = data / "auth_tokens.json"
+                target.write_text("synthetic")
+                target.chmod(0o600)
+                if kind == "mode":
+                    target.chmod(0o644)
+                elif kind == "hardlink":
+                    os.link(target, data / "linked")
+                elif kind == "symlink":
+                    target.rename(data / "original")
+                    target.symlink_to(data / "original")
+                else:
+                    data.chmod(0o755)
+                auth = MagicMock()
+                client = MagicMock()
+                with patch.dict(os.environ, {"OMNIGENT_DATA_DIR": str(data)}), \
+                        self.assertRaisesRegex(enrollment.EnrollmentError, "unsafe"):
+                    enrollment.runner_token(client, "https://omni.example.invalid", auth)
+                auth.load_token.assert_not_called()
+                auth.refresh_stored_token.assert_not_called()
+                client.get.assert_not_called()
+
+    def test_codex_installs_only_owned_selected_private_cli(self):
         from omnigent.onboarding import harness_install as api
 
-        node = self.root / ".nvm/versions/node/v22.1.0/bin"
+        node = self.root / "cli/node-v22.1.0/bin"
         node.mkdir(parents=True)
         npm = node / "npm"
         npm.write_text("synthetic executable")
@@ -580,43 +609,46 @@ class RegressionTests(unittest.TestCase):
         target = node / "codex"
         target.symlink_to(binary)
         with patch.object(Path, "home", return_value=self.root), \
+                patch.object(codex, "validate_native_paths", return_value=node) as paths, \
                 patch.dict(os.environ, {"PATH": str(node)}), \
                 patch.object(codex.subprocess, "run", return_value=SimpleNamespace(
-                    stdout=str(node.parent))) as npm_run, \
+                    stdout=str(node.parent))), \
                 patch.object(api, "harness_cli_binary", return_value=str(target)), \
                 patch.object(api, "invalidate_harness_probe_caches") as invalidate, \
                 patch.object(api, "harness_cli_installed", return_value=True) as ready, \
                 patch.object(api, "try_install_harness_cli", return_value=SimpleNamespace(
                     installed=True)) as install:
-            self.assertFalse(codex.provision(node))
+            self.assertFalse(codex.provision(node, node.parent))
             install.assert_not_called()
             self.assertEqual(ready.call_count, 2)
             self.assertEqual(invalidate.call_count, 2)
-            self.assertEqual(npm_run.call_args.args[0], [str(npm), "prefix", "--global"])
+            paths.assert_called_with(node, node.parent)
             ready.side_effect = [False, True]
-            self.assertTrue(codex.provision(node))
+            self.assertTrue(codex.provision(node, node.parent))
             install.assert_called_once_with("openai")
             ready.side_effect = [False]
             install.return_value.installed = False
             with self.assertRaisesRegex(RuntimeError, "installation"):
-                codex.provision(node)
+                codex.provision(node, node.parent)
             install.return_value.installed = True
             ready.side_effect = [False, False]
             with self.assertRaisesRegex(RuntimeError, "readiness"):
-                codex.provision(node)
+                codex.provision(node, node.parent)
             ready.side_effect = RuntimeError("internal API failure")
             with self.assertRaisesRegex(RuntimeError, "internal API failure"):
-                codex.provision(node)
+                codex.provision(node, node.parent)
             ready.side_effect = None
             with patch.object(api, "harness_cli_binary", return_value="/foreign/codex"), \
                     self.assertRaisesRegex(RuntimeError, "foreign codex"):
-                codex.provision(node)
+                codex.provision(node, node.parent)
             with patch.object(api, "try_install_harness_cli", None), \
                     self.assertRaisesRegex(RuntimeError, "api"):
-                codex.provision(node)
+                codex.provision(node, node.parent)
 
     def setUp(self):
-        scratch = Path(os.environ.get("TMPDIR", str(Path.home() / ".tmpdir")))
+        previous_umask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_umask)
+        scratch = Path.home() / ".tmpdir"
         self.assertTrue(scratch.is_dir())
         self.root = Path(tempfile.mkdtemp(prefix="omnigent-regression-", dir=scratch))
         self.entry = {
@@ -635,9 +667,18 @@ class RegressionTests(unittest.TestCase):
         invite = self.root / "invite"
         invite.write_text("synthetic-invite\n")
         invite.chmod(0o600)
-        dotenv = self.root / ".env"
-        dotenv.write_text("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME=test-admin\n"
-                          "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD=synthetic-password\n")
+        server_config = self.root / "server-config"
+        server_config.mkdir(mode=0o700)
+        server_input = server_config / ".bootstrap-input.json"
+        server_input.write_text(json.dumps({
+            "schema": 1, "role": "server",
+            "configuration": {"omnigent": {"providers": {}, "inference": {}}},
+            "environment": {
+                "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME": "test-admin",
+                "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD": "synthetic-password",
+            },
+        }))
+        server_input.chmod(0o600)
         account = {"id": "omnigent-runner", "is_admin": False}
         client = MagicMock()
         client.get.side_effect = lambda path, **kw: SimpleNamespace(
@@ -706,7 +747,7 @@ class RegressionTests(unittest.TestCase):
                 patch.object(cli_auth, "refresh_stored_token", return_value=None), \
                 patch.object(cli_auth, "store_token"):
             with contextlib.redirect_stdout(io.StringIO()) as output:
-                enrollment.create_invite(server, str(dotenv))
+                enrollment.create_invite(server, str(server_input))
             self.assertEqual(output.getvalue(), "one-use-invite\n")
             self.assertEqual(admin_client.post.call_args_list[1].kwargs["json"], {"is_admin": False})
             for body in ({"token": "one-use-invite", "is_admin": True},
@@ -720,7 +761,7 @@ class RegressionTests(unittest.TestCase):
                         patch.object(cli_auth, "load_token", return_value="admin-token"), \
                         contextlib.redirect_stdout(io.StringIO()) as refused, \
                         self.assertRaisesRegex(enrollment.EnrollmentError, "invalid runner invite"):
-                    enrollment.create_invite(server, str(dotenv))
+                    enrollment.create_invite(server, str(server_input))
                 self.assertEqual(refused.getvalue(), "")
 
     def test_runner_verification_waits_for_initial_identity_and_enforces_stability(self):

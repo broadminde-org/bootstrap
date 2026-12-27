@@ -258,12 +258,14 @@ def validate_providers(providers: object) -> dict:
     return needed_env
 
 
-def resolve_env(names: set, dotenv: dict, *, allow_missing: bool = False) -> dict:
+def resolve_env(names: set, dotenv: dict, *, allow_missing: bool = False,
+                environment: dict | None = None) -> dict:
+    environment = os.environ if environment is None else environment
     resolved = {}
     missing = []
     for name in sorted(names):
         for candidate in (name, f"OMNIGENT_{name}"):
-            value = os.environ.get(candidate)
+            value = environment.get(candidate)
             if value is None:
                 value = dotenv.get(candidate)
             if value and value.strip():
@@ -278,7 +280,8 @@ def resolve_env(names: set, dotenv: dict, *, allow_missing: bool = False) -> dic
     return resolved
 
 
-def ready_providers(providers: object, dotenv: dict) -> tuple[dict, dict]:
+def ready_providers(providers: object, dotenv: dict, *,
+                    environment: dict | None = None) -> tuple[dict, dict]:
     """Strip bootstrap metadata and decide readiness once for rendering/install."""
     if not isinstance(providers, dict):
         die("omnigent.providers must be a mapping")
@@ -291,7 +294,8 @@ def ready_providers(providers: object, dotenv: dict) -> tuple[dict, dict]:
         if not isinstance(optional, bool):
             die("provider optional must be true/false")
         needed = validate_providers({name: entry})
-        values = resolve_env(needed, dotenv, allow_missing=optional)
+        values = resolve_env(needed, dotenv, allow_missing=optional,
+                             environment=environment)
         missing = needed - values.keys()
         # Present malformed values must not become a missing-input skip.
         for key, value in values.items():
@@ -428,40 +432,60 @@ def validate_with_omnigent(config_home: str, merged: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap-conf", required=True)
+    parser.add_argument("--bootstrap-conf")
     parser.add_argument("--config", required=True, help="~/.omnigent/config.yaml")
     parser.add_argument("--env-file", required=True, help="~/.omnigent/env")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--dotenv", help="repo-root .env")
     inputs.add_argument("--provider-input", help="protected provider JSON export")
+    inputs.add_argument("--service-input", help="protected private service snapshot")
     parser.add_argument("--state", required=True, help="owned provider names state file")
     parser.add_argument("--export-env", action="store_true",
                          help="emit only provider environment JSON; do not mutate state")
     parser.add_argument("--no-admin-seed", action="store_true",
                         help="never resolve or render administrator seed credentials")
     args = parser.parse_args()
+    if args.service_input:
+        if args.bootstrap_conf or args.export_env:
+            parser.error("--service-input cannot use --bootstrap-conf or --export-env")
+    elif not args.bootstrap_conf:
+        parser.error("--bootstrap-conf is required without --service-input")
 
     binding_state = args.state + ".inference"
     if not args.export_env:
         for path in (args.config, args.env_file, args.state, binding_state):
             check_target(path)
 
-    bootstrap = load_yaml_file(args.bootstrap_conf, "bootstrap conf")
+    snapshot = None
+    if args.service_input:
+        from project_inputs import load_service_input
+
+        snapshot = load_service_input(args.service_input)
+        bootstrap = snapshot["configuration"]
+    else:
+        bootstrap = load_yaml_file(args.bootstrap_conf, "bootstrap conf")
     omnigent_section = bootstrap.get("omnigent") or {}
     if not isinstance(omnigent_section, dict):
         die("omnigent section of the bootstrap conf must be a mapping")
     providers = omnigent_section.get("providers") or {}
-    if args.no_admin_seed or args.export_env or args.provider_input:
+    if snapshot or args.no_admin_seed or args.export_env or args.provider_input:
         reject_admin_refs(providers)
-    dotenv = (load_provider_input(args.provider_input) if args.provider_input
-              else parse_dotenv(args.dotenv))
-    admin_env = ({} if args.no_admin_seed or args.export_env or args.provider_input
-                 else resolve_admin_env(dotenv))
+    if snapshot:
+        dotenv = snapshot["environment"]
+        admin_env = ({name: dotenv[name] for name in ADMIN_ENV_NAMES if name in dotenv}
+                     if snapshot["role"] == "server" and not args.no_admin_seed else {})
+    else:
+        dotenv = (load_provider_input(args.provider_input) if args.provider_input
+                  else parse_dotenv(args.dotenv))
+        admin_env = ({} if args.no_admin_seed or args.export_env or args.provider_input
+                     else resolve_admin_env(dotenv))
     # Export stdout is a machine-only channel, including when optional inputs skip.
     output = (contextlib.redirect_stdout(sys.stderr) if args.export_env
               else contextlib.nullcontext())
     with output:
-        providers, resolved = ready_providers(providers, dotenv)
+        providers, resolved = ready_providers(
+            providers, dotenv, environment={} if snapshot else None
+        )
     if args.export_env:
         print(json.dumps(resolved, sort_keys=True))
         return

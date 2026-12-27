@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mode="${1:-install}"
-[[ "$mode" == preflight || "$mode" == install || "$mode" == export-providers ]] || {
-  echo 'ERROR: user-run.sh accepts preflight, install or export-providers.' >&2; exit 1;
+[[ "$mode" == preflight || "$mode" == install ]] || {
+  echo 'ERROR: user-run.sh accepts preflight or install.' >&2; exit 1;
 }
 # Infrastructure inspection stays root-only; tool/provider phases use runuser.
 if [[ "$mode" == preflight ]]; then
@@ -12,8 +12,7 @@ if [[ "$mode" == preflight ]]; then
   . "$(dirname "$0")/../lib/conf.sh"
   load_conf
 else
-  # shellcheck disable=SC1091
-  . "$(dirname "$0")/../../user/init.d/lib/common.sh"
+  [[ "$(id -u)" != 0 ]] || { echo 'ERROR: service phase requires non-root.' >&2; exit 1; }
 fi
 role="${OMNIGENT_SERVICE_ROLE:-server}"
 [[ "$role" == server || "$role" == runner ]] || { echo 'ERROR: invalid Omnigent service role.' >&2; exit 1; }
@@ -76,6 +75,10 @@ fi
     if [[ -e "$unit" ]] && { [[ ! -f "$unit" ]] || ! grep -Fq "$marker" "$unit"; }; then
       die "Foreign $name; review manually."
     fi
+    if [[ -e "$unit" && "${OMNIGENT_TEST_MODE:-0}" != 1 ]]; then
+      [[ "$(stat -c %u "$unit")" == 0 ]] || die "Foreign $name owner; review manually."
+      (( (8#$(stat -c %a "$unit") & 0022) == 0 )) || die "Writable $name; review manually."
+    fi
     fragment="$(systemctl show "$name" -p FragmentPath --value)"
     [[ -z "$fragment" || "$fragment" == "$unit" ]] || die "Foreign/vendor $name; review manually."
     dropins="$(systemctl show "$name" -p DropInPaths --value)"
@@ -112,43 +115,34 @@ fi
   exit 0
 fi
 
-if [[ -n "${BOOTSTRAP_CONFIG_FILE:-}" ]]; then
-  conf_file="$BOOTSTRAP_CONFIG_FILE"
-elif ! conf_file="$(resolve_conf_file)"; then
-  conf_file=""
-fi
-[[ -n "$conf_file" ]] || die 'Pinned bootstrap config required.'
-uv="$HOME/.local/bin/uv"
-[[ -x "$uv" ]] || uv="$(command -v uv || true)"
-[[ -n "$uv" && -x "$uv" ]] || die 'uv missing; root 63-omnigent runs user step 20 first.'
-request=cpython
-[[ "$EE_PYTHON_VERSION" == latest ]] || request="cpython@$EE_PYTHON_VERSION"
-python_bin="$("$uv" python find --no-project --system --managed-python --no-python-downloads --no-config "$request")" || die 'Managed CPython missing.'
+uv="${OMNIGENT_UV:?Validated shared uv required}"
+python_bin="${OMNIGENT_PYTHON:?Validated shared CPython required}"
+node_bin="${OMNIGENT_NODE_BIN:?Validated shared Node required}"
+python_version="${OMNIGENT_PYTHON_VERSION:?CPython version required}"
+node_version="${OMNIGENT_NODE_VERSION:?Node version required}"
+[[ "$python_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$node_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Invalid runtime versions.'
+for path in "$uv" "$python_bin" "$node_bin"; do safe_path "$path"; done
+[[ -x "$uv" && -x "$python_bin" && -x "$node_bin/node" ]] || die 'Shared runtime missing; run independent root steps 15-python-runtime and 25-node-runtime.'
 "$python_bin" -c 'import sys; sys.exit(not (sys.implementation.name == "cpython" and sys.version_info >= (3, 12)))' || die 'Managed CPython 3.12+ required.'
-[[ -f "$HOME/.nvm/nvm.sh" ]] || die 'nvm/Node missing; root 63-omnigent runs user step 35 first.'
-export NVM_DIR="$HOME/.nvm"
-# shellcheck disable=SC1091
-. "$NVM_DIR/nvm.sh" --no-use
-node_version="$(nvm version default)" || die 'Node default missing.'
-[[ "$node_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Node default missing.'
-node_bin="$NVM_DIR/versions/node/$node_version/bin"
-[[ -x "$node_bin/node" ]] || die 'Node missing.'
-tool_bin="$("$uv" tool dir --bin --no-config)"
-tool_root="$("$uv" tool dir --no-config)"
-for path in "$node_bin" "$tool_bin" "$tool_root"; do safe_path "$path"; done
-worker_path="$node_bin:$tool_bin:/usr/local/bin:/usr/bin:/bin"
+tool_root="$HOME/tools/python-$python_version"
+tool_bin="$tool_root/bin"
+cli_prefix="$HOME/cli/node-v$node_version"
+for path in "$HOME/tools" "$tool_root" "$tool_bin" "$HOME/cli" "$cli_prefix" "$cli_prefix/bin" "$HOME/.cache" "$HOME/.cache/uv" "$HOME/.cache/npm"; do
+  safe_path "$path"
+  [[ ! -L "$path" ]] || die "Linked private tool path: $path"
+  if [[ -e "$path" ]]; then
+    [[ -d "$path" && -O "$path" && "$(stat -c %a "$path")" == 700 ]] || die "Foreign or unsafe private tool path: $path"
+  fi
+done
+for path in "$HOME/tools" "$tool_root" "$tool_bin" "$HOME/cli" "$cli_prefix" "$cli_prefix/bin" "$HOME/.cache" "$HOME/.cache/uv" "$HOME/.cache/npm"; do
+  [[ -e "$path" ]] || mkdir -m 0700 "$path"
+done
+export UV_TOOL_DIR="$tool_root" UV_TOOL_BIN_DIR="$tool_bin"
+export UV_CACHE_DIR="$HOME/.cache/uv" UV_PYTHON_INSTALL_DIR="${OMNIGENT_PYTHON_INSTALL_DIR:?Managed install directory required}"
+export UV_PYTHON_DOWNLOADS=never npm_config_prefix="$cli_prefix" npm_config_cache="$HOME/.cache/npm"
+worker_path="$cli_prefix/bin:$tool_bin:$node_bin:$(dirname "$uv"):/usr/local/bin:/usr/bin:/bin"
 export PATH="$worker_path"
 tool_python="$tool_root/omnigent/bin/python"
-
-if [[ "$mode" == export-providers ]]; then
-  [[ "$role" == server ]] || die 'Only the server identity may resolve the adjacent .env.'
-  [[ -x "$tool_python" ]] || die 'Omnigent tool interpreter missing.'
-  # Output is redirected by root directly into a pre-created runner-owned file.
-  exec "$tool_python" "$step_dir/render_config.py" --export-env \
-    --bootstrap-conf "$conf_file" --config "$HOME/config/config.yaml" \
-    --env-file "$HOME/config/env" --dotenv "$(dirname "$conf_file")/.env" \
-    --state "$HOME/config/.bootstrap-providers"
-fi
 
 fingerprint() {
   "$uv" tool list --no-config || return 1
@@ -163,21 +157,16 @@ after="$(fingerprint)" || die 'Cannot fingerprint installed uv tools.'
 [[ -x "$tool_bin/omni" && -x "$tool_python" ]] || die 'uv installation did not provide Omnigent.'
 changed=false
 [[ "$before" == "$after" ]] || changed=true
-codex_out="$("$tool_python" "$step_dir/provision_codex.py" --node-bin "$node_bin")" || die "Native Codex provisioning failed for $role."
+codex_out="$("$tool_python" "$step_dir/provision_codex.py" --node-bin "$node_bin" --cli-prefix "$cli_prefix")" || die "Native Codex provisioning failed for $role."
 printf '%s\n' "$codex_out"
 [[ "$codex_out" == *"RESULT: changed"* ]] && changed=true
 
-if [[ "$role" == server ]]; then
-  dotenv="$(dirname "$conf_file")/.env"
-  render_input=(--dotenv "$dotenv")
-else
-  dotenv="${OMNIGENT_PROVIDER_INPUT:-}"
-  [[ -n "$dotenv" && -f "$dotenv" && ! -L "$dotenv" && -O "$dotenv" ]] || die 'Runner provider handoff is absent or unsafe.'
-  [[ "$(stat -c %a "$dotenv")" == 600 ]] || die 'Runner provider handoff must be 0600.'
-  render_input=(--provider-input "$dotenv" --no-admin-seed)
-fi
+service_input="$HOME/config/.bootstrap-input.json"
+[[ -f "$service_input" && ! -L "$service_input" && -O "$service_input" && "$(stat -c %a "$service_input")" == 600 ]] || die 'Protected service input is absent or unsafe.'
+render_input=(--service-input "$service_input")
+[[ "$role" != runner ]] || render_input+=(--no-admin-seed)
 render_out="$("$tool_python" "$step_dir/render_config.py" \
-  --bootstrap-conf "$conf_file" --config "$HOME/config/config.yaml" \
+  --config "$HOME/config/config.yaml" \
   --env-file "$HOME/config/env" \
   --state "$HOME/config/.bootstrap-providers" "${render_input[@]}")" || die "Provider rendering failed for $role."
 printf '%s\n' "$render_out"
@@ -187,7 +176,7 @@ while IFS= read -r line; do
   read -r -a ready_harnesses <<< "${line#HARNESS_READY:}"
   for harness in "${ready_harnesses[@]}"; do
     [[ "$harness" == pi || "$harness" == claude-native ]] || die 'Invalid renderer harness decision.'
-    harness_out="$("$tool_python" "$step_dir/provision_optional.py" --node-bin "$node_bin" --harness "$harness")" || die 'Optional harness provisioning failed.'
+    harness_out="$("$tool_python" "$step_dir/provision_optional.py" --node-bin "$node_bin" --cli-prefix "$cli_prefix" --harness "$harness")" || die 'Optional harness provisioning failed.'
     printf '%s\n' "$harness_out"
     [[ "$harness_out" == *"RESULT: changed"* ]] && changed=true
   done
@@ -195,5 +184,5 @@ done <<< "$render_out"
 picker_out="$("$tool_python" "$step_dir/provision_picker.py")" || die 'Native picker correction refused.'
 printf '%s\n' "$picker_out"
 [[ "$picker_out" == *"RESULT: changed"* ]] && changed=true
-printf 'OMNIGENT_TOOL_BIN=%s\nOMNIGENT_TOOL_PYTHON=%s\nOMNIGENT_NODE_BIN=%s\nOMNIGENT_CHANGED=%s\n' \
-  "$tool_bin" "$tool_python" "$node_bin" "$changed"
+printf 'OMNIGENT_TOOL_BIN=%s\nOMNIGENT_TOOL_PYTHON=%s\nOMNIGENT_NODE_BIN=%s\nOMNIGENT_CLI_PREFIX=%s\nOMNIGENT_CHANGED=%s\n' \
+  "$tool_bin" "$tool_python" "$node_bin" "$cli_prefix" "$changed"
