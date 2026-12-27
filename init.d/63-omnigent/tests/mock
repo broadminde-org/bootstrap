@@ -30,11 +30,22 @@ case "$cmd" in
       *provision_optional.py*)
         [[ "${OPTIONAL_FAIL:-0}" == 0 ]] || exit 1
         printf 'RESULT: %s\n' "${OPTIONAL_RESULT:-unchanged}" ;;
-      *enroll_host.py*) [[ "${ENROLL_FAIL:-0}" == 0 ]] || exit 1 ;;
+      *enroll_host.py*) [[ "${ENROLL_FAIL:-0}" == 0 ]] || exit 1
+        case "$*" in *' reuse '*) exit 3 ;; *' invite '*) printf 'synthetic-invite\n' ;; esac ;;
       *render_config.py*)
         [[ "${RENDER_FAIL:-0}" == 0 ]] || exit 1
-        env_file=''; prev=''
-        for arg in "$@"; do [[ "$prev" == --env-file ]] && env_file="$arg"; prev="$arg"; done
+        if [[ "$*" == *--export-env* ]]; then
+          printf '{"SYNTHETIC_PROVIDER_KEY":"synthetic-provider"}\n'; exit 0
+        fi
+        env_file=''; provider_input=''; prev=''
+        for arg in "$@"; do
+          [[ "$prev" == --env-file ]] && env_file="$arg"
+          [[ "$prev" == --provider-input ]] && provider_input="$arg"
+          prev="$arg"
+        done
+        if [[ -n "$provider_input" ]]; then
+          /usr/bin/python3 -c 'import json,sys; value=json.load(open(sys.argv[1])); assert isinstance(value,dict)' "$provider_input"
+        fi
         if [[ -n "${CONF_PROVIDERS:-}" && -n "$env_file" ]]; then
           mkdir -p "$(dirname "$env_file")"
           printf 'AZURE_OPENAI_API_KEY=placeholder\n' > "$env_file"
@@ -57,9 +68,9 @@ case "$cmd" in
           mv "$HOME/service-listener" "$HOME/service-listener-previous"
         fi
         selected_port=6767 selected_host=127.0.0.1
-        if [[ -f "$HOME/.config/systemd/user/omnigent.service" ]]; then
-          selected_port="$(sed -n 's/.*--port \([0-9]*\)$/\1/p' "$HOME/.config/systemd/user/omnigent.service")"
-          selected_host="$(sed -n 's/.*--host \([^ ]*\) --port.*/\1/p' "$HOME/.config/systemd/user/omnigent.service")"
+        if [[ -f "$OMNIGENT_TEST_UNIT_DIR/omnigent.service" ]]; then
+          selected_port="$(sed -n 's/.*--port \([0-9]*\)$/\1/p' "$OMNIGENT_TEST_UNIT_DIR/omnigent.service")"
+          selected_host="$(sed -n 's/.*--host \([^ ]*\) --port.*/\1/p' "$OMNIGENT_TEST_UNIT_DIR/omnigent.service")"
         fi
         if [[ -n "${POST_LISTENER:-}" ]]; then printf '%s' "$POST_LISTENER" > "$HOME/service-listener"
         elif [[ ! -f "$HOME/service-listener" ]]; then
@@ -70,7 +81,9 @@ case "$cmd" in
   ss) if [[ -n "${LISTENER+x}" ]]; then printf '%s' "$LISTENER"; elif [[ -f "$HOME/service-listener" ]]; then printf '%s' "$(< "$HOME/service-listener")"; fi ;;
   caddy-route)
     case "$1" in
-      topology) [[ "${TOPOLOGY_FAIL:-0}" == 0 ]] || exit 1; printf '%s\n' "$TOPOLOGY_JSON" ;;
+      topology)
+        [[ "${OMNIGENT_TEST_ROOT_ID:-0}" == 1 ]] || { echo 'Topology requires root inspection.' >&2; exit 1; }
+        [[ "${TOPOLOGY_FAIL:-0}" == 0 ]] || exit 1; printf '%s\n' "$TOPOLOGY_JSON" ;;
       list) [[ "${ROUTES_FAIL:-0}" == 0 ]] || exit 1
         route_count=0; [[ ! -f "$HOME/.mock-route-count" ]] || route_count="$(< "$HOME/.mock-route-count")"
         route_count=$((route_count + 1)); printf '%s\n' "$route_count" > "$HOME/.mock-route-count"
@@ -128,17 +141,35 @@ case "$cmd" in
         printf '2000000000\n'
       fi
     else /bin/date "$@"; fi ;;
-  systemd-analyze) [[ "${VERIFY_FAIL:-0}" == 0 ]] ;;
+  systemd-analyze)
+    [[ "${VERIFY_FAIL:-0}" == 0 && "$1" == verify && "$2" == *.service ]] || exit 1
+    if [[ "${REAL_SYSTEMD_VERIFY:-0}" == 1 ]]; then
+      exec /usr/bin/systemd-analyze "$@"
+    fi ;;
   loginctl) printf 'yes\n' ;;
   tmux) printf 'tmux 3.3a\n' ;;
   bwrap) : ;;
   apt-get) : ;;
   id)
-    if [[ "${OMNIGENT_TEST_ROOT_ID:-0}" == 1 && "$*" == -u ]]; then printf '0\n'; else /usr/bin/id "$@"; fi ;;
+    if [[ "${OMNIGENT_TEST_ROOT_ID:-0}" == 1 && "$*" == -u ]]; then printf '0\n'
+    elif [[ "${2:-}" == omnigent || "${2:-}" == omnigent-runner ]]; then
+      case "$1" in -u) printf '900\n' ;; -gn|-nG) printf '%s\n' "$2" ;; *) /usr/bin/id "$@" ;; esac
+    else /usr/bin/id "$@"; fi ;;
+  useradd) : ;;
+  usermod) : ;;
+  passwd) [[ "$1" == -S ]] && printf '%s L synthetic\n' "$2" ;;
+  getent)
+    case "$1" in
+      passwd) account="$2"; home="/var/lib/$account"
+        [[ "$account" == "$REAL_USER" ]] && exec /usr/bin/getent "$@"
+        printf '%s:x:900:900::%s:/usr/sbin/nologin\n' "$account" "$home" ;;
+      group) account="$2"; printf '%s:x:900:\n' "$account" ;;
+    esac ;;
   runuser)
+    [[ "$*" != *'user-run.sh preflight'* ]] || { echo 'Preflight must not run as a service account.' >&2; exit 1; }
     home=''
     for arg in "$@"; do [[ "$arg" == HOME=* ]] && home="${arg#HOME=}"; done
-    printf 'deploy-home=%s\n' "$home" >> "$TEST_LOG"
+    printf 'service-home=%s\n' "$home" >> "$TEST_LOG"
     case "$*" in
       *20-python/run.sh*) [[ "${PREREQUISITE_FAIL:-0}" != 20 ]] ; exit $? ;;
       *35-node/run.sh*) [[ "${PREREQUISITE_FAIL:-0}" != 35 ]] ; exit $? ;;

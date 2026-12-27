@@ -378,8 +378,7 @@ class RegressionTests(unittest.TestCase):
                     else:
                         ancestor.mkdir()
                     real_lstat = Path.lstat
-
-                    def metadata(path):
+                    def metadata(path, ancestor=ancestor, kind=kind, real_lstat=real_lstat):
                         result = real_lstat(path)
                         if path == ancestor and kind == "foreign-owner":
                             values = list(result)
@@ -425,27 +424,146 @@ class RegressionTests(unittest.TestCase):
                 patch.object(api, "try_install_harness_cli", side_effect=install):
             self.assertTrue(codex.provision(node))
 
-    def test_worker_refuses_foreign_unit_and_ancestor_owners_before_manager(self):
-        unit = self.root / ".config/systemd/user/omnigent-host.service"
-        unit.parent.mkdir(parents=True)
-        unit.write_text("synthetic unit")
+    def test_provider_export_is_read_only_and_excludes_admin_and_unrelated_secrets(self):
+        conf = self.root / "export.yaml"
+        section = {"providers": {"managed": self.entry}}
+        conf.write_text(yaml.safe_dump({"omnigent": section}))
+        dotenv = self.root / "source.env"
+        dotenv.write_text("TEST_OMNIGENT_KEY=synthetic-provider\n"
+                          "UNRELATED_SECRET=must-not-cross\n"
+                          "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME=admin\n"
+                          "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD=admin-secret\n")
+        argv = ["render_config.py", "--bootstrap-conf", str(conf),
+                "--config", str(self.root / "config.yaml"), "--env-file", str(self.root / "env"),
+                "--state", str(self.root / "state"), "--dotenv", str(dotenv), "--export-env"]
+        with patch("sys.argv", argv), patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            renderer.main()
+        self.assertEqual(json.loads(output.getvalue()),
+                         {"TEST_OMNIGENT_KEY": "synthetic-provider"})
+        self.assertFalse((self.root / "config.yaml").exists())
+        self.assertFalse((self.root / "env").exists())
+        self.assertNotIn("UNRELATED_SECRET", output.getvalue())
+        for name in ("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD",
+                     "ACCOUNTS_INIT_ADMIN_PASSWORD",
+                     "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME",
+                     "ACCOUNTS_INIT_ADMIN_USERNAME"):
+            for field, value in (("api_key_ref", f"env:{name}"),
+                                 ("base_url", f"https://${{{name}}}.invalid/v1")):
+                forbidden = copy.deepcopy(self.entry)
+                forbidden["optional"] = True
+                forbidden["openai"][field] = value
+                conf.write_text(yaml.safe_dump({"omnigent": {
+                    "providers": {"managed": forbidden}}}))
+                for mode in ("--export-env", "--no-admin-seed"):
+                    with self.subTest(name=name, field=field, mode=mode), \
+                            patch("sys.argv", argv[:-1] + [mode]), \
+                            patch.dict(os.environ, {}, clear=True), \
+                            patch.object(renderer, "resolve_env") as resolve, \
+                            contextlib.redirect_stderr(io.StringIO()), \
+                            contextlib.redirect_stdout(io.StringIO()) as refused, \
+                            self.assertRaises(SystemExit):
+                        renderer.main()
+                    resolve.assert_not_called()
+                    self.assertEqual(refused.getvalue(), "")
+
+    def test_provider_json_roundtrip_preserves_escaped_values_and_optional_skip(self):
+        conf = self.root / "export.yaml"
+        optional = copy.deepcopy(self.entry)
+        optional["optional"] = True
+        optional["default"] = False
+        optional["openai"]["api_key_ref"] = "env:MISSING_SYNTHETIC_KEY"
+        conf.write_text(yaml.safe_dump({"omnigent": {"providers": {
+            "managed": self.entry, "optional": optional}}}))
+        dotenv = self.root / "source.env"
+        secret = 'synthetic \\key "quoted" $literal #hash'
+        dotenv.write_text(f"TEST_OMNIGENT_KEY='{secret}'\n")
+        argv = ["render_config.py", "--bootstrap-conf", str(conf),
+                "--config", str(self.root / "config.yaml"),
+                "--env-file", str(self.root / "env"),
+                "--state", str(self.root / "state")]
+        with patch("sys.argv", argv + ["--dotenv", str(dotenv), "--export-env"]), \
+                patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as notices:
+            renderer.main()
+        self.assertEqual(json.loads(output.getvalue()), {"TEST_OMNIGENT_KEY": secret})
+        self.assertIn("skipped optional provider", notices.getvalue())
+        self.assertNotIn(secret, notices.getvalue())
+        handoff = self.root / "provider-input.json"
+        handoff.write_text(output.getvalue())
+        handoff.chmod(0o600)
+        self.assertEqual(renderer.load_provider_input(str(handoff)),
+                         {"TEST_OMNIGENT_KEY": secret})
+        with patch("sys.argv", argv + ["--provider-input", str(handoff)]), \
+                patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as rendered:
+            renderer.main()
+        self.assertEqual((self.root / "env").read_text(),
+                         renderer.systemd_env_line("TEST_OMNIGENT_KEY", secret) + "\n")
+        self.assertNotIn(secret, rendered.getvalue())
+        before = (self.root / "env").read_bytes()
+        with patch("sys.argv", argv + ["--provider-input", str(handoff)]), \
+                patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as rerun:
+            renderer.main()
+        self.assertIn("RESULT: unchanged", rerun.getvalue())
+        self.assertEqual((self.root / "env").read_bytes(), before)
+
+    def test_provider_json_input_rejects_unsafe_files_and_invalid_mappings(self):
+        handoff = self.root / "provider-input.json"
+        for value in ([], {"BAD-NAME": "synthetic"}, {"TEST_KEY": 1},
+                      {"ACCOUNTS_INIT_ADMIN_PASSWORD": "synthetic"}):
+            with self.subTest(value=value):
+                handoff.write_text(json.dumps(value))
+                handoff.chmod(0o600)
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    renderer.load_provider_input(str(handoff))
+        handoff.write_text('{"TEST_KEY": "synthetic"}')
+        handoff.chmod(0o644)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            renderer.load_provider_input(str(handoff))
+        handoff.chmod(0o600)
+        linked = self.root / "linked-input"
+        linked.symlink_to(handoff)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            renderer.load_provider_input(str(linked))
+
+    def test_runner_unit_maps_identity_paths_and_root_gate(self):
+        server = (STEP / "omnigent.service").read_text()
+        runner = (STEP / "omnigent-host.service").read_text()
+        self.assertIn("User=omnigent\nGroup=omnigent\n", server)
+        self.assertIn("User=omnigent-runner\nGroup=omnigent-runner\n", runner)
+        self.assertIn("ExecStartPre=+/usr/bin/python3", server)
+        self.assertIn("OMNIGENT_DATA_DIR=/var/lib/omnigent/data", server)
+        self.assertIn("OMNIGENT_DATA_DIR=/var/lib/omnigent-runner/data", runner)
+        for text in (server, runner):
+            self.assertIn("ProtectHome=true", text)
+            self.assertIn("NoNewPrivileges=true", text)
+            self.assertIn("PrivateTmp=true", text)
+            self.assertIn("ProtectSystem=strict", text)
+            self.assertIn("UMask=0077", text)
+            self.assertNotIn("/home/luke", text)
+
+    def test_runner_refuses_foreign_token_destination(self):
+        data = self.root / "data"
+        data.mkdir()
+        target = data / "auth_tokens.json"
+        target.write_text("synthetic")
         real_lstat = Path.lstat
-        for foreign in (self.root, self.root / ".config", unit.parent, unit):
+        for foreign in (data, target):
             with self.subTest(path=foreign):
-                def metadata(path):
+                def metadata(path, foreign=foreign, real_lstat=real_lstat):
                     result = real_lstat(path)
                     if path == foreign:
                         values = list(result)
                         values[4] = os.getuid() + 1
                         return os.stat_result(values)
                     return result
-
-                with patch.object(Path, "home", return_value=self.root), \
+                with patch.dict(os.environ, {"OMNIGENT_DATA_DIR": str(data)}), \
                         patch.object(Path, "lstat", metadata), \
-                        patch.object(enrollment, "manager") as manager, \
-                        self.assertRaisesRegex(RuntimeError, "ownership"):
-                    enrollment.enroll("https://omni.example.invalid", "/unused", "/unused")
-                manager.assert_not_called()
+                        self.assertRaisesRegex(enrollment.EnrollmentError, "unsafe"):
+                    enrollment.runner_token_path()
 
     def test_codex_installs_only_owned_selected_nvm_cli(self):
         from omnigent.onboarding import harness_install as api
@@ -508,165 +626,142 @@ class RegressionTests(unittest.TestCase):
         }
 
     def test_worker_enrollment_login_reuse_and_conflicts(self):
-        from omnigent import cli, cli_auth
+        from omnigent import cli_auth
         from omnigent.host import identity
-        from omnigent.host.service import _systemd_unit
 
         server = "https://omni.example.invalid"
-        unit = self.root / ".config/systemd/user/omnigent-host.service"
+        data = self.root / "data"
+        data.mkdir(mode=0o700)
+        invite = self.root / "invite"
+        invite.write_text("synthetic-invite\n")
+        invite.chmod(0o600)
         dotenv = self.root / ".env"
         dotenv.write_text("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME=test-admin\n"
                           "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD=synthetic-password\n")
+        account = {"id": "omnigent-runner", "is_admin": False}
         client = MagicMock()
         client.get.side_effect = lambda path, **kw: SimpleNamespace(
             status_code=200, json=lambda: (
                 {"status": "ok"} if path == "/health" else
-                {"id": "test-admin", "is_admin": True} if path == "/auth/me" else
-                {"status": "online"}))
+                account if path == "/auth/me" else {"status": "online"}))
         client.post.return_value = SimpleNamespace(status_code=200, json=lambda: {
             "token": "synthetic-token", "refresh_token": "synthetic-refresh",
-            "expires_in": 3600, "user": {"id": "test-admin"}})
+            "expires_in": 3600, "user": account})
         http = MagicMock()
         http.__enter__.return_value = client
-        manager = MagicMock(return_value=SimpleNamespace(returncode=0, stdout=""))
-        # No active unit on the initial run.
-        manager.side_effect = lambda *args: SimpleNamespace(
-            returncode=1 if args[0] == "is-active" and not unit.exists() else 0,
-            stdout="")
-        def enable(*args, **kwargs):
-            unit.parent.mkdir(parents=True, exist_ok=True)
-            unit.write_bytes(_systemd_unit(
-                command=[enrollment.sys.executable, "-P", "-m",
-                         "omnigent.host.service_entry", "--server", server],
-                environment=native_environment))
-            return SimpleNamespace(returncode=0)
-        native_environment = {
-            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/synthetic/bus",
-            "HOME": str(self.root), "LANG": "C.UTF-8", "LOGNAME": "synthetic",
-            "PATH": "/old/node:/usr/bin", "SHELL": "/bin/bash",
-            "TMPDIR": str(self.root / ".tmpdir"), "USER": "synthetic",
-            "XDG_RUNTIME_DIR": "/synthetic/runtime",
-        }
-        output = io.StringIO()
-        with patch.object(Path, "home", return_value=self.root), \
-                patch.object(enrollment, "manager", manager), \
+        def persist(**values):
+            (data / "auth_tokens.json").write_text(json.dumps(values))
+        with patch.dict(os.environ, {"OMNIGENT_DATA_DIR": str(data)}), \
                 patch.object(enrollment.httpx, "Client", return_value=http), \
-                patch.object(enrollment.subprocess, "run", side_effect=enable) as run, \
-                patch.object(cli, "_list_daemon_records", return_value=[]), \
-                patch.object(cli_auth, "load_token", return_value=None) as load, \
+                patch.object(cli_auth, "load_token", return_value=None), \
                 patch.object(cli_auth, "refresh_stored_token", return_value=None), \
                 patch.object(cli_auth, "_load_entry", return_value={}), \
-                patch.object(cli_auth, "store_token") as store, \
-                patch.object(identity, "load_host_identity_if_present",
-                             return_value=SimpleNamespace(host_id="host_existing")), \
-                contextlib.redirect_stdout(output):
-            enrollment.enroll(server, str(dotenv), "/synthetic/omni")
-            self.assertEqual(run.call_args.args[0], ["/synthetic/omni", "host", "enable",
-                             "--server", server, "--non-interactive"])
-            self.assertEqual(client.post.call_args.kwargs["json"]["issue_refresh"], True)
+                patch.object(cli_auth, "store_token", side_effect=persist) as store:
+            with self.assertRaises(enrollment.InviteRequired):
+                enrollment.enroll_runner(server)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                enrollment.enroll_runner(server, str(invite))
+            register = client.post.call_args_list[0].kwargs["json"]
+            self.assertEqual(register["username"], "omnigent-runner")
+            self.assertGreaterEqual(len(register["password"]), 40)
             self.assertEqual(store.call_args.kwargs["refresh_token"], "synthetic-refresh")
             self.assertNotIn("synthetic-token", output.getvalue())
-            (self.root / ".tmpdir").mkdir()
-            manager.reset_mock()
-            with patch.object(enrollment.subprocess, "run", return_value=SimpleNamespace(
-                    returncode=0)), patch.object(cli_auth, "_load_entry", return_value={
-                        "refresh_token": "existing"}):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni",
-                                  "/synthetic/node:/usr/bin")
-            self.assertIn("EnvironmentFile=-%h/.omnigent/env", unit.read_text())
-            self.assertNotIn("synthetic-password", unit.read_text())
-            self.assertNotIn("synthetic-token", unit.read_text())
-            for key, value in native_environment.items():
-                self.assertIn(f'{key}={value if key != "PATH" else "/synthetic/node:/usr/bin"}',
-                              unit.read_text())
-            reconciled = unit.read_bytes()
-            for foreign in ('Environment="OPENAI_API_KEY=synthetic-secret"\n',
-                            'Environment="UNEXPECTED_NATIVE_KEY=value"\n',
-                            'ExecStartPre=/foreign\n'):
-                with self.subTest(foreign=foreign):
-                    unit.write_bytes(reconciled + foreign.encode())
-                    client.get.reset_mock()
-                    with self.assertRaisesRegex(RuntimeError, "Foreign worker unit directives"):
-                        enrollment.enroll(server, str(dotenv), "/synthetic/omni",
-                                          "/synthetic/node:/usr/bin")
-                    client.get.assert_not_called()
-                    self.assertEqual(unit.read_bytes(), reconciled + foreign.encode())
-            unit.write_bytes(reconciled)
-            self.assertTrue(any(c.args == ("restart", unit.name) for c in manager.call_args_list))
-            manager.reset_mock()
-            with patch.object(cli_auth, "_load_entry", return_value={"refresh_token": "existing"}):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni",
-                                  "/synthetic/node:/usr/bin")
-            self.assertTrue(any(c.args == ("restart", unit.name)
-                                for c in manager.call_args_list))
-            self.assertTrue(any(c.args == ("daemon-reload",)
-                                 for c in manager.call_args_list))
-            self.assertEqual(unit.read_bytes(), reconciled)
-            original_unit = unit.read_bytes()
-            with patch.object(enrollment.subprocess, "run", return_value=SimpleNamespace(
-                    returncode=1)), patch.object(cli_auth, "_load_entry", return_value={
-                        "refresh_token": "existing"}), \
-                    self.assertRaisesRegex(RuntimeError, "verification"):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni", "/different/node")
-            self.assertEqual(unit.read_bytes(), original_unit)
-            run.reset_mock()
+            self.assertNotIn(register["password"], output.getvalue())
+            self.assertEqual(stat.S_IMODE((data / "auth_tokens.json").stat().st_mode), 0o600)
             client.post.reset_mock()
-            store.reset_mock()
-            load.return_value = "synthetic-token"
-            with patch.object(cli_auth, "_load_entry", return_value={"refresh_token": "existing"}):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni")
-            run.assert_not_called()
+            with patch.object(cli_auth, "load_token", return_value="synthetic-token"), \
+                    patch.object(cli_auth, "_load_entry", return_value={"refresh_token": "existing"}), \
+                    patch.object(identity, "load_host_identity_if_present",
+                                 return_value=SimpleNamespace(host_id="host_existing")):
+                enrollment.enroll_runner(server)
+                enrollment.verify_runner(server)
             client.post.assert_not_called()
-            store.assert_not_called()
-            client.get.side_effect = lambda path, **kw: SimpleNamespace(
-                status_code=200, json=lambda: (
-                    {"status": "ok"} if path == "/health" else
-                    {"id": "test-admin", "is_admin": True} if path == "/auth/me" else
-                    {"status": "offline"}))
-            with patch.object(cli_auth, "_load_entry", return_value={"refresh_token": "existing"}), \
-                    patch.object(enrollment.time, "sleep"), \
-                    self.assertRaisesRegex(RuntimeError, "did not connect"):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni")
-            run.assert_not_called()
-            manager.reset_mock()
-            client.get.side_effect = lambda path, **kw: SimpleNamespace(
-                status_code=200, json=lambda: (
-                    {"status": "ok"} if path == "/health" else
-                    {"id": "test-admin", "is_admin": True} if path == "/auth/me" else
-                    {"status": "online"}))
-            with patch.object(cli_auth, "_load_entry", return_value={"refresh_token": "existing"}):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni")
-            self.assertTrue(any(c.args == ("restart", unit.name)
-                                for c in manager.call_args_list))
-            with self.assertRaisesRegex(RuntimeError, "conflicting server"):
-                enrollment.enroll("https://other.example.invalid", str(dotenv), "/synthetic/omni")
-            with patch.object(cli, "_list_daemon_records", return_value=[
-                SimpleNamespace(target="https://other.example.invalid")
-            ]), patch.object(cli, "_daemon_owner_is_live", return_value=True), \
-                    self.assertRaisesRegex(RuntimeError, "live worker daemon"):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni")
-            load.return_value = None
-            client.post.return_value.status_code = 401
-            manager.reset_mock()
-            with self.assertRaisesRegex(RuntimeError, "must match"):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni")
-            self.assertFalse(any(c.args == ("restart", unit.name)
-                                 for c in manager.call_args_list))
-            client.post.return_value.status_code = 200
-            manager.reset_mock()
-            with patch.object(cli_auth, "_load_entry", return_value={"refresh_token": "existing"}):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni",
-                                  "/synthetic/node:/usr/bin")
-            self.assertTrue(any(c.args == ("restart", unit.name)
-                                for c in manager.call_args_list))
-            load.return_value = "synthetic-token"
-            client.get.side_effect = lambda *a, **kw: SimpleNamespace(
-                status_code=200, json=lambda: {"status": "ok"})
-            with self.assertRaisesRegex(RuntimeError, "configured admin"):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni")
-            unit.write_text('Description=foreign\nExecStart=/foreign\n')
-            with self.assertRaisesRegex(RuntimeError, "Foreign worker"):
-                enrollment.enroll(server, str(dotenv), "/synthetic/omni")
+            account.update(id="test-admin", is_admin=True)
+            with patch.object(cli_auth, "load_token", return_value="synthetic-token"), \
+                    self.assertRaisesRegex(enrollment.EnrollmentError, "ordinary omnigent-runner"):
+                enrollment.enroll_runner(server)
+            account.update(id="omnigent-runner", is_admin=False)
+            invite.chmod(0o644)
+            with self.assertRaisesRegex(enrollment.EnrollmentError, "0600"):
+                enrollment.read_invite(str(invite))
+
+        admin_client = MagicMock()
+        admin_client.get.side_effect = lambda path, **kw: SimpleNamespace(
+            status_code=200, json=lambda: {"status": "ok"} if path == "/health" else
+            {"id": "test-admin", "is_admin": True})
+        admin_client.post.side_effect = [
+            SimpleNamespace(status_code=200, json=lambda: {
+                "token": "admin-token", "refresh_token": "admin-refresh",
+                "user": {"id": "test-admin"}}),
+            SimpleNamespace(status_code=201, json=lambda: {
+                "token": "one-use-invite", "is_admin": False,
+                "register_url": "https://omni.example.invalid/register?invite=one-use-invite",
+                "expires_at": "2027-01-01T00:00:00Z"}),
+        ]
+        admin_http = MagicMock()
+        admin_http.__enter__.return_value = admin_client
+        with patch.object(enrollment.httpx, "Client", return_value=admin_http), \
+                patch.object(cli_auth, "load_token", return_value=None), \
+                patch.object(cli_auth, "refresh_stored_token", return_value=None), \
+                patch.object(cli_auth, "store_token"):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                enrollment.create_invite(server, str(dotenv))
+            self.assertEqual(output.getvalue(), "one-use-invite\n")
+            self.assertEqual(admin_client.post.call_args_list[1].kwargs["json"], {"is_admin": False})
+            for body in ({"token": "one-use-invite", "is_admin": True},
+                         {"token": "one-use-invite"},
+                         {"invite": "one-use-invite", "is_admin": False},
+                         {"token": "invalid invite", "is_admin": False}):
+                admin_client.post.side_effect = None
+                admin_client.post.return_value = SimpleNamespace(
+                    status_code=201, json=lambda body=body: body)
+                with self.subTest(body=body), \
+                        patch.object(cli_auth, "load_token", return_value="admin-token"), \
+                        contextlib.redirect_stdout(io.StringIO()) as refused, \
+                        self.assertRaisesRegex(enrollment.EnrollmentError, "invalid runner invite"):
+                    enrollment.create_invite(server, str(dotenv))
+                self.assertEqual(refused.getvalue(), "")
+
+    def test_runner_verification_waits_for_initial_identity_and_enforces_stability(self):
+        from omnigent.host import identity
+
+        from omnigent import cli_auth
+
+        host = SimpleNamespace(host_id="host_existing")
+        cases = [
+            ([None, None, host, host], ["offline", "online"], None, 2),
+            ([None] * 61, [], "did not connect", 59),
+            ([None, host, None], ["offline"], "changed unexpectedly", 1),
+            ([host, SimpleNamespace(host_id="host_changed")], [],
+             "changed unexpectedly", 0),
+        ]
+        for identities, statuses, error, sleeps in cases:
+            client = MagicMock()
+            client.get.side_effect = [SimpleNamespace(
+                status_code=200, json=lambda status=status: {"status": status}
+            ) for status in statuses]
+            http = MagicMock()
+            http.__enter__.return_value = client
+            with self.subTest(error=error, identities=identities), \
+                    patch.object(enrollment.httpx, "Client", return_value=http), \
+                    patch.object(enrollment, "wait_for_health"), \
+                    patch.object(enrollment, "runner_token", return_value="runner-token"), \
+                    patch.object(cli_auth, "load_token", return_value="runner-token"), \
+                    patch.object(identity, "load_host_identity_if_present",
+                                 side_effect=identities), \
+                    patch.object(enrollment.time, "sleep") as sleep, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                if error:
+                    with self.assertRaisesRegex(enrollment.EnrollmentError, error):
+                        enrollment.verify_runner("https://omni.example.invalid")
+                else:
+                    enrollment.verify_runner("https://omni.example.invalid")
+                    self.assertIn("authenticated and connected", output.getvalue())
+                self.assertEqual(sleep.call_count, sleeps)
+                self.assertEqual(client.get.call_count, len(statuses))
+                for call in client.get.call_args_list:
+                    self.assertEqual(call.args[0], "/v1/hosts/host_existing")
 
     def test_registration_reads_large_reports_from_bounded_files(self):
         firewall = self.root / "firewall.json"

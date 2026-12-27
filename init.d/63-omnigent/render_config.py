@@ -20,9 +20,10 @@ file is wholly owned and fully re-rendered each run.
 Harness binding ownership uses a sibling state file with the `.inference` suffix;
 unmanaged bindings are preserved and dropped owned bindings are removed.
 
-Secrets: values come from the process environment or the repo-root .env
-(parsed, never shell-sourced). Values are never printed, logged, or copied
-anywhere but the 0600 env file.
+Secrets: values come from the process environment, the repo-root .env (parsed,
+never shell-sourced), or a protected provider JSON handoff. Normal rendering
+writes secrets only to the 0600 env file. --export-env emits provider-only JSON
+on stdout for redirection to a protected handoff file, never operator logs.
 
 Output: human-readable summary lines plus a final machine line for run.sh:
     RESULT: unchanged
@@ -33,7 +34,9 @@ Exit 0 on success, 1 on any validation/resolution failure (nothing written).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import json
 import os
 import re
 import stat
@@ -117,6 +120,52 @@ def parse_dotenv(path: str) -> dict:
         if key not in values:
             values[key] = value
     return values
+
+
+def load_provider_input(path: str) -> dict:
+    """Read a lossless provider-only handoff from a protected private file."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            metadata = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != os.getuid()
+                    or stat.S_IMODE(metadata.st_mode) != 0o600
+                    or metadata.st_nlink != 1):
+                die("provider input must be a non-linked owner-private 0600 file")
+            values = json.load(handle)
+    except (OSError, ValueError):
+        die("cannot read protected provider JSON input")
+    if not isinstance(values, dict) or not all(
+        isinstance(name, str) and ENV_REF_RE.fullmatch(f"env:{name}")
+        and isinstance(value, str) for name, value in values.items()
+    ):
+        die("provider input must be a JSON mapping of environment names to strings")
+    reject_admin_refs([f"env:{name}" for name in values])
+    return values
+
+
+def reject_admin_refs(value: object) -> None:
+    """Reject seeds under either spelling accepted by resolve_env."""
+    references = set()
+
+    def collect_refs(item: object) -> None:
+        if isinstance(item, dict):
+            for child in item.values():
+                collect_refs(child)
+        elif isinstance(item, list):
+            for child in item:
+                collect_refs(child)
+        elif isinstance(item, str):
+            match = ENV_REF_RE.match(item)
+            if match:
+                references.add(match.group(1))
+            references.update(v for ref in VAR_RE.findall(item) for v in ref if v)
+
+    collect_refs(value)
+    if any(candidate in ADMIN_ENV_NAMES for name in references
+           for candidate in (name, f"OMNIGENT_{name}")):
+        die("provider configuration references administrator seed credentials")
 
 
 def validate_providers(providers: object) -> dict:
@@ -382,22 +431,40 @@ def main() -> None:
     parser.add_argument("--bootstrap-conf", required=True)
     parser.add_argument("--config", required=True, help="~/.omnigent/config.yaml")
     parser.add_argument("--env-file", required=True, help="~/.omnigent/env")
-    parser.add_argument("--dotenv", required=True, help="repo-root .env")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--dotenv", help="repo-root .env")
+    inputs.add_argument("--provider-input", help="protected provider JSON export")
     parser.add_argument("--state", required=True, help="owned provider names state file")
+    parser.add_argument("--export-env", action="store_true",
+                         help="emit only provider environment JSON; do not mutate state")
+    parser.add_argument("--no-admin-seed", action="store_true",
+                        help="never resolve or render administrator seed credentials")
     args = parser.parse_args()
 
     binding_state = args.state + ".inference"
-    for path in (args.config, args.env_file, args.state, binding_state):
-        check_target(path)
+    if not args.export_env:
+        for path in (args.config, args.env_file, args.state, binding_state):
+            check_target(path)
 
     bootstrap = load_yaml_file(args.bootstrap_conf, "bootstrap conf")
     omnigent_section = bootstrap.get("omnigent") or {}
     if not isinstance(omnigent_section, dict):
         die("omnigent section of the bootstrap conf must be a mapping")
     providers = omnigent_section.get("providers") or {}
-    dotenv = parse_dotenv(args.dotenv)
-    admin_env = resolve_admin_env(dotenv)
-    providers, resolved = ready_providers(providers, dotenv)
+    if args.no_admin_seed or args.export_env or args.provider_input:
+        reject_admin_refs(providers)
+    dotenv = (load_provider_input(args.provider_input) if args.provider_input
+              else parse_dotenv(args.dotenv))
+    admin_env = ({} if args.no_admin_seed or args.export_env or args.provider_input
+                 else resolve_admin_env(dotenv))
+    # Export stdout is a machine-only channel, including when optional inputs skip.
+    output = (contextlib.redirect_stdout(sys.stderr) if args.export_env
+              else contextlib.nullcontext())
+    with output:
+        providers, resolved = ready_providers(providers, dotenv)
+    if args.export_env:
+        print(json.dumps(resolved, sort_keys=True))
+        return
     inference = omnigent_section.get("inference", {})
     if not isinstance(inference, dict) or set(inference) - {"harnesses"}:
         die("omnigent.inference must contain only a harnesses mapping")

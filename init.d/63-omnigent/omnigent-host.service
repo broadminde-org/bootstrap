@@ -1,0 +1,34 @@
+# bootstrap-managed: init.d/63-omnigent worker
+[Unit]
+Description=Omnigent host
+After=network-online.target omnigent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=omnigent-runner
+Group=omnigent-runner
+WorkingDirectory=/var/lib/omnigent-runner
+Environment="HOME=/var/lib/omnigent-runner"
+Environment="TMPDIR=/run/omnigent-runner"
+Environment="PATH=@NODE_BIN@:@TOOL_BIN@:/usr/local/bin:/usr/bin:/bin"
+Environment="OMNIGENT_CONFIG_HOME=/var/lib/omnigent-runner/config"
+Environment="OMNIGENT_DATA_DIR=/var/lib/omnigent-runner/data"
+EnvironmentFile=-/var/lib/omnigent-runner/config/env
+RuntimeDirectory=omnigent-runner
+RuntimeDirectoryMode=0700
+UMask=0077
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/omnigent-runner /run/omnigent-runner
+ExecStart=@TOOL_PYTHON@ -P -m omnigent.host.service_entry --server @SERVER@
+Restart=on-failure
+RestartPreventExitStatus=78 143
+RestartSec=10s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
