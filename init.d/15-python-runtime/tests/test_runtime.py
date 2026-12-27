@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tarfile
@@ -49,6 +50,24 @@ class RuntimeTests(unittest.TestCase):
             original(path, expected, readable)
 
         patch.object(runtime, "_safe_entry", side_effect=fixture_uid).start()
+        original_fstat = os.fstat
+
+        def fixture_lock_uid(descriptor):
+            info = original_fstat(descriptor)
+            try:
+                lock = (self.root / "python/.lock").lstat()
+            except FileNotFoundError:
+                return info
+            if (info.st_dev, info.st_ino) == (
+                lock.st_dev,
+                lock.st_ino,
+            ) and info.st_uid == os.getuid():
+                values = list(info)
+                values[4] = 0
+                return os.stat_result(values)
+            return info
+
+        patch.object(installer.os, "fstat", side_effect=fixture_lock_uid).start()
         patch.object(installer.os, "geteuid", return_value=0).start()
         self.probe = patch.object(
             runtime.subprocess, "check_output", side_effect=self.command
@@ -107,7 +126,15 @@ class RuntimeTests(unittest.TestCase):
         if "list" in argv:
             return self.catalog
         if "install" in argv:
-            self.python(self.install_version)
+            lock = self.root / "python/.lock"
+            if not lock.exists():
+                lock.touch()
+                lock.chmod(0o666)
+            binary = self.python(self.install_version)
+            minor = ".".join(self.install_version.split(".")[:2])
+            alias = self.root / "python" / f"cpython-{minor}-linux-x86_64-gnu"
+            if not alias.is_symlink():
+                alias.symlink_to(binary.parent.parent)
             return ""
         raise AssertionError(f"unexpected subprocess: {argv}")
 
@@ -331,6 +358,115 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(
             any("install" in argv and "--help" not in argv for argv, _ in self.commands)
         )
+
+    def test_uv_created_lock_and_minor_alias_allow_fresh_install_and_rerun(self):
+        selected = installer.provision(self.root, "3.13.4", "0.8.13")
+        lock = self.root / "python/.lock"
+        alias = self.root / "python/cpython-3.13-linux-x86_64-gnu"
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o644)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(selected["python"], str(alias.resolve() / "bin/python3.13"))
+        record = self.root / "python.json"
+        before = record.read_bytes(), record.stat().st_mtime_ns, lock.stat().st_ino
+        self.commands.clear()
+        self.assertEqual(installer.provision(self.root, "3.13.4", "0.8.13"), selected)
+        self.assertEqual(
+            before, (record.read_bytes(), record.stat().st_mtime_ns, lock.stat().st_ino)
+        )
+        self.assertFalse(
+            any("install" in argv and "--help" not in argv for argv, _ in self.commands)
+        )
+
+    def test_partial_install_uv_lock_is_normalized_without_reinstall(self):
+        self.uv()
+        binary = self.python("3.13.4")
+        alias = self.root / "python/cpython-3.13-linux-x86_64-gnu"
+        alias.symlink_to(binary.parent.parent)
+        lock = self.root / "python/.lock"
+        lock.touch()
+        for mode in (0o666, 0o777):
+            with self.subTest(mode=oct(mode)):
+                lock.chmod(mode)
+                inode = lock.stat().st_ino
+                selected = installer.provision(self.root, "3.13", "0.8.13")
+                self.assertEqual(selected["version"], "3.13.4")
+                self.assertEqual(lock.stat().st_ino, inode)
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o644)
+                self.assertFalse(self.downloads)
+                self.assertFalse(
+                    any(
+                        "install" in argv and "--help" not in argv
+                        for argv, _ in self.commands
+                    )
+                )
+
+    def test_uv_lock_foreign_links_content_and_modes_refuse_without_repair(self):
+        self.uv()
+        self.python("3.13.4")
+        lock = self.root / "python/.lock"
+        for kind in (
+            "owner",
+            "symlink",
+            "hardlink",
+            "directory",
+            "fifo",
+            "content",
+            "mode",
+        ):
+            with self.subTest(kind=kind):
+                target = self.base / f"lock-{kind}"
+                target.touch()
+                target.chmod(0o666)
+                if kind == "symlink":
+                    lock.symlink_to(target)
+                elif kind == "hardlink":
+                    os.link(target, lock)
+                elif kind == "directory":
+                    lock.mkdir(mode=0o755)
+                elif kind == "fifo":
+                    os.mkfifo(lock, 0o666)
+                else:
+                    lock.write_text("foreign" if kind == "content" else "")
+                    lock.chmod(0o664 if kind == "mode" else 0o666)
+                before = lock.lstat()
+                original_fstat = os.fstat
+
+                def metadata(descriptor, kind=kind, original_fstat=original_fstat):
+                    info = original_fstat(descriptor)
+                    if kind == "owner":
+                        values = list(info)
+                        values[4] = 12345
+                        return os.stat_result(values)
+                    return info
+
+                with (
+                    patch.object(installer.os, "fstat", side_effect=metadata),
+                    self.assertRaises((ValueError, OSError)),
+                ):
+                    installer.provision(self.root, "3.13", "0.8.13")
+                after = lock.lstat()
+                self.assertEqual(
+                    (before.st_ino, before.st_mode), (after.st_ino, after.st_mode)
+                )
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o666)
+                self.assertFalse(self.downloads)
+                self.assertFalse((self.root / "python.json").exists())
+                if kind == "directory":
+                    lock.rmdir()
+                else:
+                    lock.unlink()
+
+    def test_managed_minor_alias_escape_refuses_before_execution(self):
+        self.uv()
+        (self.root / "python").mkdir(mode=0o755)
+        outside = self.root / "node/cpython-3.13.4-linux-x86_64-gnu"
+        outside.mkdir(parents=True)
+        alias = self.root / "python/cpython-3.13-linux-x86_64-gnu"
+        alias.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            installer.provision(self.root, "3.13", "0.8.13")
+        self.assertFalse(self.commands)
+        self.assertFalse(self.downloads)
 
     def test_fresh_checksum_verified_install_no_links_or_home(self):
         selected = installer.provision(self.root, "3.13.4", "0.8.13")

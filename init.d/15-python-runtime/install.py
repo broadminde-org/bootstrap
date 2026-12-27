@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -148,13 +149,47 @@ def uv_command(uv: Path, root: Path, *args: str) -> str:
     return subprocess.check_output([str(uv), *args], env=env, text=True, timeout=900)
 
 
+def prepare_python_lock(root: Path) -> None:
+    """Keep uv's empty coordination lock immutable without replacing its inode."""
+    directory = root / "python"
+    if runtime.validate_path(directory, root) != directory or not directory.is_dir():
+        raise ValueError("foreign managed Python directory")
+    lock = directory / ".lock"
+    descriptor = os.open(
+        lock, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644
+    )
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != 0
+            or metadata.st_nlink != 1
+            or metadata.st_size != 0
+            or stat.S_IMODE(metadata.st_mode) not in (0o644, 0o666, 0o777)
+        ):
+            raise ValueError("foreign or unsafe uv Python lock")
+        # uv creates 0666 (older versions: 0777), deliberately ignoring umask.
+        if stat.S_IMODE(metadata.st_mode) != 0o644:
+            os.fchmod(descriptor, 0o644)
+    finally:
+        os.close(descriptor)
+    runtime.validate_path(lock, root)
+
+
 def find_python(root: Path, request: str) -> tuple[Path, str] | None:
     candidates = []
     for directory in (root / "python").iterdir():
         if directory.name.startswith("."):
             runtime.validate_path(directory, root)
             continue
-        if not directory.name.startswith("cpython-") or not directory.is_dir():
+        if not directory.name.startswith("cpython-"):
+            raise ValueError("foreign managed Python installation")
+        directory = runtime.validate_path(directory, root)
+        if (
+            not directory.is_relative_to(root / "python")
+            or not directory.name.startswith("cpython-")
+            or not directory.is_dir()
+        ):
             raise ValueError("foreign managed Python installation")
         runtime._tree(directory, root)
         binaries = sorted((directory / "bin").glob("python3*"))
@@ -189,6 +224,7 @@ def provision(root: Path, python_request: str, uv_request: str) -> dict:
         if (root / "python.json").exists() or (root / "python.json").is_symlink():
             runtime.validate_record(root, "python", "latest")
         ensure_directory(root / "python", root)
+        prepare_python_lock(root)
         find_python(root, "latest")
         uv, uv_version = install_uv(root, uv_request)
         help_text = uv_command(uv, root, "python", "install", "--help")
@@ -232,7 +268,7 @@ def provision(root: Path, python_request: str, uv_request: str) -> dict:
                 f"cpython@{download_request}",
             )
             for directory in (root / "python").iterdir():
-                runtime._tree(directory, root)
+                runtime._tree(runtime.validate_path(directory, root), root)
             selected = find_python(root, download_request)
             if selected is None:
                 raise ValueError("uv installed no matching managed CPython")
