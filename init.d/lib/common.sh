@@ -4,7 +4,7 @@ set -euo pipefail
 # Common environment and privilege setup for bootstrap init.d scripts.
 #
 # Sources ./env.sh (which sets EE_ROOT to the bootstrap repo root and
-# exports toolchain version pins), then enforces root and sets the
+# preserves explicit toolchain requests), then enforces root and sets the
 # non-interactive apt defaults that every host step relies on.
 
 export DEBIAN_FRONTEND=noninteractive

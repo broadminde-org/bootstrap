@@ -30,8 +30,9 @@ export EE_ROOT INIT_ROOT SCRIPT_ROOT
 # Versions may be overridden via env var. These are the versions the
 # bootstrap host is expected to end up at — apps can rely on them.
 # ---------------------------------------------------------------------------
-export EE_PYTHON_VERSION="${EE_PYTHON_VERSION:-3.14}"
-export EE_UV_VERSION="${EE_UV_VERSION:-0.8.13}"
+# Version requests are resolved by each consumer from explicit environment,
+# pinned host configuration, then its documented default. Do not export defaults
+# here: the root runner would turn them into apparent caller overrides.
 export LAZYDOCKER_VERSION="${LAZYDOCKER_VERSION:-v0.25.2}"
 
 # CGO off by default — host-level Go toolchain uses static binaries.

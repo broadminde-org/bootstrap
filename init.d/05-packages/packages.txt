@@ -51,6 +51,9 @@ gettext-base
 jq
 openssl
 
+# Trusted root-side YAML projection (never import service-owned modules as root).
+python3-yaml
+
 # Per-directory environment loading (.envrc → shell env)
 direnv
 
