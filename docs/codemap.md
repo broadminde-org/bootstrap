@@ -41,9 +41,9 @@ flowchart TD
 |---|---|---|
 | Runner | `bootstrap/init.sh` | `user/init.sh` |
 | Runs as | root, normally via `sudo` | deploy user, never root |
-| Install target | `/etc`, `/usr`, system services, root-owned service accounts, shared root:admins `/opt/infra/` | `$HOME/.local/`, `$HOME/.config/`, `$HOME/.kilo/` |
+| Install target | `/etc`, `/usr`, system services, root-owned `/opt/bootstrap/runtimes`, service accounts, shared root:admins `/opt/infra/` | `$HOME/.local/`, `$HOME/.config/`, `$HOME/.kilo/` |
 | Shared config | `init.d/lib/conf.sh` | sources `../init.d/lib/conf.sh` through user `lib/common.sh` |
-| Root-only dependencies | apt, system accounts, Docker, sshd, ufw, fail2ban, CrowdSec | nvm/Node, uv/Python, Go, npm, Kilo, user config |
+| Tool/dependency ownership | apt, system accounts, Docker, sshd, ufw, fail2ban, CrowdSec; immutable uv/CPython/Node for Omnigent | nvm/Node, uv/Python, Go, npm, Kilo, deploy-user config (unchanged) |
 
 This table describes provisioning ownership, not authority granted to an LLM.
 Chat LLM sessions do not execute privilege escalation. Root-tier commands are
@@ -55,8 +55,8 @@ when elevated work is required.
 ```mermaid
 flowchart LR
     subgraph Root["Root tier"]
-        R1["01 apt"] --> R2["05 packages"] --> R3["06 Playwright deps"]
-        R3 --> R4["10 deploy user"] --> R5["20 groups"] --> R6["30 sudo"]
+        RH["01 hostname"] --> R1["02 apt"] --> R2["05 packages"] --> R3["06 Playwright deps"]
+        R3 --> R4["10 deploy user"] --> RP["15 Python runtime (omnigent)"] --> R5["20 groups"] --> RN["25 Node runtime (omnigent)"] --> R6["30 sudo"]
         R6 --> R7["40 profile"] --> R9["50 Docker"]
         R9 --> R10["51 SSH hardening"] --> R11["52 ufw"] --> R12["53 fail2ban"]
         R12 --> R13["54 CrowdSec"] --> R14["55 lazydocker"] --> R15["56 SSH client"]
@@ -88,7 +88,7 @@ an exact signed-release tag whenever `cluster` is enabled.
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
 | `public` | `init.d/54-crowdsec`; also enables CrowdSec integration in `60-caddy` when present |
 | `cluster` | `init.d/65-bmcluster` (no Docker/dev prerequisite; preparation only) |
-| `omnigent` | root `init.d/63-omnigent` (independent opt-in; prerequisite orchestration, integrated registration, isolated per-service uv tools + system services) |
+| `omnigent` | root `init.d/15-python-runtime`, `init.d/25-node-runtime`, `init.d/63-omnigent` (immutable runtime selection, then isolated tools/system services and integrated registration) |
 | `woodpecker` | RETIRED — `init.d/45-woodpecker-local.disabled` (local agent runs as deploy user via ci repo) |
 
 Steps that act on the deploy account (`20-groups`, `30-passwordless-sudo`,
@@ -115,10 +115,12 @@ tools installed; unconditional `20-python` still ensures uv and managed CPython.
 |---|---|
 | `01-hostname` | Reads optional `host.hostname` from the selected config; validates a short DNS label, sets static/runtime hostname, reconciles `127.0.1.1` in `/etc/hosts`, and preserves it through cloud-init. Empty/omitted leaves the host unchanged. Renaming affects hostname-specific config discovery on the next run. |
 | `02-apt-update-upgrade` | Refreshes apt indexes and applies pending upgrades. |
-| `05-packages` | Installs baseline packages from `packages.txt`, including curl, git, sudo, jq, openssl, gettext-base, direnv, and build tools. |
+| `05-packages` | Installs baseline packages from `packages.txt`, including curl, git, sudo, jq, openssl, gettext-base, direnv, build tools and trusted system `python3-yaml` for root nested-config preflight. |
 | `06-playwright-deps` | Installs distro-specific shared libraries required by Chromium, Firefox, and WebKit. Unknown distros are skipped with instructions. Requires `dev`. |
 | `10-create-deploy-user` | Creates the configured non-root deploy user, home, shell, and sudo membership; applies the bootstrap password and/or enrolls `BOOTSTRAP_SSH_PUBKEY` into `authorized_keys`. Parameters come from the environment or a parsed repo-root `.env`. |
+| `15-python-runtime` | Requires `omnigent`; installs immutable root-owned versioned uv/managed CPython under `/opt/bootstrap/runtimes`, validates then atomically publishes root-owned `0644` `python.json`. Numeric major/minor/exact requests reuse matching managed CPython; `latest` resolves from selected uv's stable catalog without fallback. Never controls services or replaces OS Python. |
 | `20-groups` | Adds the resolved deploy user to groups listed in `groups.txt`: `adm`, `docker`, `sudo`, and `systemd-journal`. |
+| `25-node-runtime` | Requires `omnigent`; installs immutable root-owned official Node distributions under `/opt/bootstrap/runtimes`, validates then atomically publishes root-owned `0644` `node.json`. Supports exact/partial requests; `latest` selects the newest stable release actually marked LTS in the official index. Never controls services or changes user nvm/global PATH. |
 | `30-passwordless-sudo` | Manages a validated (temp-file + `visudo -cf` before install) sudoers drop-in with verb-scoped systemctl entries, the exact cscli bouncer commands, and the root-owned maintenance wrappers it installs to `/usr/local/sbin/`. |
 | `40-profile` | Adds the marker-guarded PATH block for `~/.local/bin` and `~/.kilo/bin` to the deploy user’s `~/.profile`. |
 | `45-woodpecker-local.disabled` | RETIRED — formerly provisioned a dedicated `woodpecker` service account for the local backend. Canonical architecture: the local agent runs as the deploy user via a user systemd unit from the ci repo's `init.d/20-agent-local`. Kept for reference only; never re-enable without an ADR. |
@@ -134,7 +136,7 @@ tools installed; unconditional `20-python` still ensures uv and managed CPython.
 | `59-gh-cli` | Installs GitHub CLI from the official signed Debian repository; authentication remains a separate per-user operation. |
 | `60-caddy` | Requires `docker` and `caddy`; owns the root:admins host project `infra` at `/opt/infra/compose.yaml`, Caddy files, assets and `/usr/local/bin/caddy-route`. Consumes edge from 50 and preserves Caddy's subnet-plus-two reservation. Never starts stopped Caddy; private-state recovery remains operator-only. |
 | `62-firewall-rule` | Always installs root-owned app policy tooling. With running central Caddy or an existing registry, derives/preserves caller identity, initializes only a fresh complete-absent registry, reconciles the dedicated inet nftables app table, enables the reconciliation timer/status socket and verifies convergence. Exact known NetBird `wt0` external-chain ACCEPTs are compatible under the operator-accepted NetBird-ACL trust model (including the broad INPUT bypass); other foreign drift refuses. Fresh non-Caddy hosts defer activation; existing identities and incomplete state refuse. Never owns Docker/UFW/NetBird tables. Convergence is not backend activation or packet-path proof. |
-| `63-omnigent` | Requires only `omnigent`; creates/validates locked, nologin `omnigent` and `omnigent-runner` system accounts with private groups and separate `0700` `/var/lib/omnigent{,-runner}` homes. Invokes user 20/35 separately per identity with pinned config and scrubbed environment, installs bubblewrap, and provisions independent uv/Python/Node/Omnigent/harness state. Root owns hardened `omnigent.service` (`User=omnigent`) and `omnigent-host.service` (`User=omnigent-runner`) with private `config`/`data` paths. Legacy deploy-user state/user units and foreign system units/listeners refuse without migration or adoption. The server-only admin seed creates a non-admin invite; the runner registers application account `omnigent-runner`, stores its own JWT/refresh grant, and owns the host invisibly to the human admin. Integrated mode validates/registers exact Caddy-only app-firewall protection plus a narrow marked UFW allowance before one ungated private route and fresh root gates, and reports public DNS-01 delegation without exposing credentials. Standalone performs no registration. Partial registrations are preserved; tombstones and active endpoint migration refuse. Reruns preserve tokens/host ID and restart only an owning changed service. See `omnigent/linux-deployment.md`. |
+| `63-omnigent` | Requires only `omnigent` and existing validated runtime selections (CPython 3.12+); never installs runtimes or invokes numbered steps. Creates/validates locked, nologin `omnigent` and `omnigent-runner` system accounts with private groups and separate `0700` `/var/lib/omnigent{,-runner}` homes. Installs bubblewrap and root-owned helpers under `/usr/local/lib/bootstrap/omnigent`; scrubbed service phases own `HOME/tools/python-FULL`, `HOME/cli/node-vFULL`, private caches/config/data. Root owns hardened `omnigent.service` (`User=omnigent`) and `omnigent-host.service` (`User=omnigent-runner`). Trusted system Python/PyYAML projects narrow private inputs; only server input contains admin seeds and runner input contains provider values only. Legacy deploy-user state/user units and foreign system units/listeners refuse without migration or adoption. The server-only seed creates a non-admin invite; the runner stores its own JWT/refresh grant and owns the host invisibly to the human admin. Integrated mode preserves firewall -> narrow UFW allowance -> ungated private route -> fresh gate ordering and public DNS-01 reporting without credentials. Standalone performs no registration. Partial registrations are preserved; tombstones and active endpoint migration refuse. Reruns preserve tokens/host ID and create no extra invites. Runtime/tool/provider/unit/helper or root-environment changes and missing/mismatched activation receipts can restart the affected service; unchanged health-qualified reruns do not restart. See `omnigent/linux-deployment.md`. |
 | `65-bmcluster` | Requires `cluster`; verifies a pinned amd64/arm64 prebuilt binary with an out-of-band Ed25519 key, signed manifest and SHA-256 checksum before preparing a locked account, private state parent, root-owned binary, disabled systemd service and operator socket, denied SSH command, and UFW deny. Never creates membership or activates admission. See `docs/cluster.md`. |
 
 Steps 53 and 54 also expose operator-only `--ban-policy-only` modes. Step 53
@@ -145,8 +147,61 @@ families, DOCKER-USER; single-family Docker chains fail validation. Its normal
 provisioning retains the gateway-only LAPI listener and endpoint INPUT guard.
 Ban-jump presence is not proof of effective ordering or packet-path enforcement.
 
-**Active root-tier step count: 21** (01, 05, 06, 10, 20, 30, 40, 50, 51,
-52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 63, 65). Step 45 is retained but disabled.
+**Root-tier inventory: 24 active step numbers** (01, 02, 05, 06, 10, 15, 20, 25,
+30, 40, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 63, 65).
+Step 45 is retained but disabled. Completed runtime migration source/offline evidence
+is recorded in `.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md`;
+this inventory is not a test receipt.
+
+### Omnigent Runtime Boundaries
+
+`init.d/lib/runtime.py` is an import-safe standard-library validator for canonical
+immutable selection records; records are never shell-sourced. Real
+`EE_UV_VERSION`/`EE_PYTHON_VERSION`/`EE_NODE_VERSION` environment overrides precede
+runner-selected conf values, then `latest`. Step 63 snapshots validated paths and
+uses absolute executables. Unit PATH is private CLI bin, private tool bin, immutable
+Node bin, immutable uv bin, then system bins; `npm_config_prefix` is private.
+No service depends on the repository or human homes. Deploy-user steps 20/35,
+Ruff, nvm, developer npm packages, profiles, projects and lockfiles stay unchanged.
+
+Root config/input preflight requires trusted system Python/PyYAML and currently
+fails with guidance when `python3-yaml` is absent. Root projects only
+`omnigent.providers`/`omnigent.inference` and whitelisted resolved credentials into
+each service's transient `0600` `config/.bootstrap-input.json`; runner input rejects
+direct/aliased admin references. No service receives the host config path/full
+`.env`. Installed helpers are root-owned and service-readable; service tools,
+native CLI prefixes and caches remain private and service-owned.
+Private app `config/env` is not the system unit's trusted environment source:
+`EnvironmentFile=` points to root-owned `0600` `server.environment`/
+`runner.environment` under `/var/lib/bootstrap-omnigent`, generated from the same
+root projection, never read back from service-writable files. Integrated root
+`+ExecStartPre` uses isolated system Python (`-I`).
+
+Root-owned per-service activation receipts under `/var/lib/bootstrap-omnigent`
+retain health-qualified desired state across interrupted updates; unit reload
+markers retain daemon-reload intent. A private-prefix `.claude-exposure.json`
+records validated exact SDK target/pending exposure for Python-only/recovery
+switches, never permission to adopt arbitrary executables. These receipts are
+implementation state, not live test evidence or automatic cleanup targets.
+
+Manual operator commands, **working directory repository root**, after reviewed
+fresh/partial layout and backups:
+
+```bash
+sudo apt-get install -y python3-yaml
+sudo ./init.sh 15-python-runtime
+sudo ./init.sh 25-node-runtime
+sudo ./init.sh 63-omnigent
+```
+
+Expected: validated immutable selections before application provisioning. A full
+`sudo ./init.sh` orders 15 before 25 before 63; `sudo ./init.sh --from 25` skips 15;
+a single 63 selector installs no prerequisites. Runtime-only changes never touch
+active services until explicit step 63. Keep old runtimes/private tools/CLI trees
+for application/schema-reviewed rollback; no automatic cleanup or account/database
+migration. Unchanged reruns must not restart services or create invites. These are
+operator acceptance requirements, not live results; non-privileged status and
+listener checks are in `omnigent/linux-deployment.md`.
 
 ## User-Tier Step Ownership
 
@@ -390,10 +445,10 @@ flowchart LR
     style C fill:#fff3e0
 ```
 
-## Completeness Verification
+## Source Inventory
 
-| Tier | Expected steps | Found in source | Status |
-|---|---|---|---|
-| Root (`init.d/`) | 01, 05, 06, 08, 10, 20, 30, 40, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 65 = **21 active** | Same 21 active directory steps, plus disabled `45-woodpecker-local.disabled/` and `lib/` (library) | All accounted for |
-| User (`user/init.d/`) | 10, 12, 15, 20, 22, 25, 30, 35, 36, 37, 38, 39, 40, 45, 60, 97, 98, 99 = **18** | Same 18 directory steps, plus `lib/` (library, not a step) | All accounted for |
-| **Total executable steps** | **39** | **39** | Complete |
+| Tier | Expected step numbers | Qualification |
+|---|---|---|
+| Root (`init.d/`) | 01, 02, 05, 06, 10, 15, 20, 25, 30, 40, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 62, 63, 65 = **24 active** | Verified against source directory steps. Disabled 45 and `lib/` are not executable steps. |
+| User (`user/init.d/`) | 10, 12, 15, 20, 22, 25, 30, 35, 36, 37, 38, 39, 40, 60, 97, 98, 99 = **17** | Unchanged by the runtime migration; `lib/` is not a step. |
+| **Total executable steps** | **41** | Source inventory, not provisioning or live acceptance evidence. |

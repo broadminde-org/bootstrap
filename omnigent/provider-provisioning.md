@@ -1,9 +1,11 @@
 # Omnigent Declarative Provider Provisioning
 
-Disposition: implemented design record. Research verified against the installed
-0.26.0 provider research, extended against the installed 0.27.0 inference parser
-(re-verify after any `omnigent` upgrade). Step 63 and `render_config.py` implement
-the declarative provisioning described below.
+Disposition: active design contract. Historical provider research used installed
+0.26.0, then the installed 0.27.0 inference parser (re-verify after any `omnigent`
+upgrade). Shared-runtime source and offline integration checks are complete; exact
+evidence is recorded in
+[`Omnigent Shared Runtime Migration`](../.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md).
+No live service, native model call or current-host state is qualified here.
 
 Goal: render provider configuration for the running Omnigent server from the
 bootstrap init.d system, starting with the Azure `gpt-6.1-sol` provider and
@@ -54,14 +56,13 @@ Kilo-as-harness is deferred (needs its own session).
   below; interactive account management and other server settings remain outside
   this iteration.
 - **Merge semantics**: internal writers deep-merge the `providers` key and
-  preserve unrelated content. Our step must do the same — manage only the
-  providers it owns, preserve user extras and other providers.
+  preserve unrelated content. Step 63 manages only the providers it owns and
+  preserves user extras and other providers.
 
 ## Implemented Declarative Design
 
-Extend the existing `omnigent:` config section in `bootstrap.conf.yml`
-(currently `host`/`port`) with a `providers` map. One entry per provider,
-keyed by provider name:
+The existing `omnigent:` section supports a `providers` map alongside endpoint,
+Caddy and optional inference settings. Each provider entry is keyed by name:
 
 ```yaml
 # bootstrap.conf.yml (capabilities: omnigent: true)
@@ -118,7 +119,8 @@ Provider entries use omnigent's native family-block schema (`openai:`,
 ### Authoritative Harness Bindings
 
 Optional `omnigent.inference.harnesses` is rendered to top-level
-`inference.harnesses` in `~/.omnigent/config.yaml`, beside `providers`:
+`inference.harnesses` in each service's `$OMNIGENT_CONFIG_HOME/config.yaml`, beside
+`providers`:
 
 ```yaml
 omnigent:
@@ -143,7 +145,7 @@ no providers are managed by bootstrap. No credentials or live calls are resolved
 by inference parsing.
 
 Binding names are tracked separately in
-`~/.omnigent/.bootstrap-providers.inference` (0600, compare-before-write).
+`$OMNIGENT_CONFIG_HOME/.bootstrap-providers.inference` (0600, compare-before-write).
 Dropping an owned binding removes it; never-owned bindings are preserved.
 The existing provider state format remains unchanged. Omit the entire inference
 section to remove all previously owned bindings. Bindings may select unmanaged
@@ -193,17 +195,25 @@ unmanaged providers and installed CLIs remain. The renderer emits one readiness
 decision consumed by user-run, with no second dotenv parser.
 
 Ready `Azure_Kimi` provisions Pi through Omnigent's installed harness API, only
-within the owned selected-nvm npm prefix/package; foreign binaries, destination
+within the identity's owned `HOME/cli/node-vFULL` npm prefix/package; foreign binaries, destination
 ancestors and installer-contract drift refuse. Compatible Pi is retained and
 fresh uncached compatibility is checked after any install. Ready `Azure_Claude`
-emits `claude-native`. The helper reuses the deploy-user-owned `claude-agent-sdk`
+emits `claude-native`. The helper reuses the service-owned `claude-agent-sdk`
 bundled executable under the Omnigent tool environment, validates its supported
 Claude version range with an explicit-path probe, then exposes a symlink at the
-owned selected-nvm `bin/claude`. Foreign managed-slot occupants or
+owned private CLI `bin/claude`. Foreign managed-slot occupants or
 selected-executable shadowing refuse, rather than being adopted or overwritten.
 Unrelated lower-priority CLIs are retained. No vendor curl installer or global Claude install
 runs. Missing/incompatible SDK bundles fail clearly and require operator tool
-provisioning. Server and worker use the same selected-nvm PATH.
+provisioning. Server and runner have separate private CLI/tool PATHs and tool state;
+only the immutable root-owned runtime selection is shared.
+
+The private CLI prefix's service-owned `0600` `.claude-exposure.json` records exact
+target/pending SDK exposure for interrupted or Python-only switches at unchanged
+Node prefix. Only a recorded validated old service-owned versioned SDK and the
+newly probed tool SDK permit atomic relinking; arbitrary same-home links and unsafe
+or mismatched receipts refuse. Old tools remain retained. An exact current SDK
+exposure can acquire its receipt; it does not authorize other legacy adoption.
 
 The native generic anthropic provider sets `base_url` and `apiKeyHelper` in
 protected invocation settings, not global credential configuration. The
@@ -231,22 +241,73 @@ is required for previously cached UI assets. This does not rewrite old session
 overrides or relax the model allowlist.
 Operator acceptance from the repository root runs `sudo ./init.sh 63-omnigent`
 and reruns the same command. Verify `claude-native` readiness, the compatible
-owned bundle/link, shared server/worker PATH, unchanged worker identity and
+owned bundle/link, separate server/runner private PATHs, unchanged worker identity and
 connectivity, and explicit new-session picker/shortlist behavior without
 first-party login on the credential-ready path. Actual Pi/Claude model calls and
 Azure auth-header/model compatibility remain separate live operator checks.
 
-Secrets: only env-var **names** in the tracked/example config; values come
-from the `.env` adjacent to the runner-pinned bootstrap config (parsed, never
-shell-sourced; first duplicate assignment wins) or the process environment.
-The step collects every `api_key_ref: env:VAR`
-name across providers and renders a single gitignored environment file at
-`~/.omnigent/env` (`0600`, compare-before-write), referenced from
-`omnigent.service` via `EnvironmentFile=-%h/.omnigent/env`. This satisfies
-the deferred requirement in `linux-deployment.md` that credential
-configuration explicitly account for the service environment. Missing env
-values for required providers fail loudly, listing the needed `.env` keys before any provider or
-environment-file mutation; no unresolved provider entries are rendered.
+### Private Inputs And Runtime Ownership
+
+Root steps `15-python-runtime` and `25-node-runtime` each require `omnigent`,
+install immutable root-owned runtimes under `/opt/bootstrap/runtimes`, and publish
+validated `0644` `python.json`/`node.json` records atomically. Step 63 requires the
+existing selection (CPython 3.12+); it never installs runtimes or invokes user steps
+20/35 or any other numbered step. Deploy-user uv/Python, Ruff, nvm, npm tools,
+profiles, project environments and lockfiles remain unchanged.
+
+Real `EE_UV_VERSION`/`EE_PYTHON_VERSION`/`EE_NODE_VERSION` environment overrides
+precede the runner-selected conf, then `latest`. Python exact/partial requests
+reuse matching managed CPython without incidental patch upgrades; `latest` uses
+the selected uv's stable catalog with no guessed fallback. Shared Node supports
+exact/partial requests; `latest` is the newest stable release actually marked LTS
+in the official index. Runtime-only runs never control services. Explicit step 63
+switches the private application environment and restarts only affected services;
+old runtimes/private trees are retained for reviewed application/schema rollback.
+
+Each locked system identity owns `HOME/tools/python-FULL` and its private `bin`,
+`HOME/cli/node-vFULL`, and separate uv/npm caches. Tools use explicit immutable uv
+and CPython, copy link mode, no interpreter downloads and no force. Unit PATH is
+private CLI bin, private tool bin, immutable Node bin, immutable uv bin, then
+system bins. `npm_config_prefix` is the private CLI prefix; native helpers receive
+separate `--node-bin` and `--cli-prefix`. Installed helpers under root-owned
+`/usr/local/lib/bootstrap/omnigent` need no repository/human-home access.
+
+Secrets: only env-var **names** belong in tracked/example config. Root's trusted
+system Python/PyYAML reads the runner-pinned host config and its adjacent `.env`
+(parsed, never shell-sourced; first duplicate assignment wins), using the existing
+reference/resolution rules. Only `omnigent.providers`, `omnigent.inference` and
+whitelisted resolved values are projected into private service-owned `0600`
+transient `config/.bootstrap-input.json` snapshots. The server snapshot alone may include
+the paired existing admin seeds; the runner snapshot contains provider values
+only and rejects direct/aliased admin references. Neither service receives the
+host config path, full `.env` or ambient unrelated secrets. The runner never reads
+the adjacent `.env`, admin seed or server files.
+
+Snapshots and invite handoffs use inode-bound exit cleanup. Unexpected existing
+handoffs after an interruption require operator review, not automatic overwrite.
+Root environment files and application config/token state persist independently.
+
+Each service renderer consumes its own `--service-input` snapshot and writes its
+own `$OMNIGENT_CONFIG_HOME/env` (`0600`, compare-before-write), referenced by the
+application's protected env loading. System-unit `EnvironmentFile=` instead uses
+root-owned `0600` `/var/lib/bootstrap-omnigent/server.environment` and
+`runner.environment`, generated directly from trusted root projection with the
+same role boundaries, never from service-writable snapshots or `config/env`.
+Integrated root `+ExecStartPre` uses isolated system Python (`-I`); no service-owned
+env file may supply environment to that privileged gate. Missing required inputs fail
+before managed provider/env writes; optional missing/empty inputs skip their
+provider/harness. Diagnostics list names only, never values. No provider or native
+worker phase installs system Python/PyYAML. If `python3-yaml` is absent, root input
+preflight currently fails with actionable operator guidance before account or
+application mutation.
+
+Root `05-packages` owns `python3-yaml`; current step-63 guidance names the manual
+`sudo ./init.sh 05-packages` prerequisite. The explicit apt command below is an
+independent operator alternative. Root per-service activation receipts under
+`/var/lib/bootstrap-omnigent` retain health-qualified restart intent across
+interrupted updates, and unit reload markers retain daemon-reload intent. They are
+not proof of operator acceptance or cleanup targets.
+
 For bootstrap-owned providers, `base_url` references are expanded into literal
 non-secret endpoints in the generated config, so native terminals need not inherit
 endpoint variables. Credential references remain unchanged. Unmanaged providers
@@ -254,45 +315,64 @@ are preserved. Endpoint changes require rerunning step 63, not just restarting
 the services; do not put credentials or secret query parameters in endpoint URLs.
 `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
 `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` are optional, must be supplied together,
-and are rendered into the same 0600 env file even without providers. They are
+and are rendered only into the server's 0600 env file even without providers. They are
 preserved across provider updates and unchanged rerenders; the application makes
 them inert after an account exists.
 
-Step behavior (implemented in `init.d/63-omnigent/user-run.sh`; root 63 invokes
-it as the deploy user through a scrubbed environment because it touches `$HOME`):
+Step behavior (`init.d/63-omnigent/user-run.sh` is installed as a root-owned helper;
+root 63 invokes it separately as each service identity through a scrubbed boundary):
 
-1. After root prerequisite orchestration, topology/ownership checks and, in
-   integrated mode, firewall-before-route registration plus a fresh gate succeed,
-   `user-run.sh` invokes `render_config.py` with the omnigent tool's own
-   interpreter (PyYAML + omnigent package guaranteed present post-install).
-   Failed prerequisites, registration or preflight render nothing. The flat
-   conf.sh awk reader cannot represent the nested map, so the renderer parses
-   the resolved bootstrap conf itself with PyYAML.
+1. Root validates existing runtime records and nested configuration/input with
+   trusted system Python/PyYAML before account/application mutation. It installs
+   immutable helper code and projects role-appropriate private JSON snapshots.
+   Topology/ownership checks and, in integrated mode, firewall-before-route
+   registration plus a fresh gate must succeed before tool/provider/unit mutation.
+   The service phase invokes `render_config.py` with its own installed Omnigent
+   tool interpreter against private JSON, not the host conf or adjacent `.env`.
 2. Absent/empty `providers` map = converge-removes previously owned
-   providers (tracked in `~/.omnigent/.bootstrap-providers`) and the env
-   file unless declarative admin-seed values are present; otherwise no-op.
-3. Schema-validates entries and resolves every `env:VAR`/`$VAR` reference from
-   the process environment or the `.env` adjacent to the runner-pinned bootstrap
-   config (parsed, never sourced; `OMNIGENT_<VAR>` fallback honored). Root 63
-   deliberately forwards no inherited secret environment values, so its supported
-    entry point uses the adjacent `.env`. Missing required names fail loudly;
-    optional entries with missing names skip provider and harness provisioning.
-4. Deep-merges owned entries into `~/.omnigent/config.yaml` preserving all
+   providers (tracked in `$OMNIGENT_CONFIG_HOME/.bootstrap-providers`) and the env
+   file unless server-only declarative admin-seed values are present; otherwise no-op.
+3. Schema-validates projected entries/values and role boundaries. The projection
+   reuses the existing `env:VAR`/`$VAR` rules and `OMNIGENT_<VAR>` fallback;
+   consumers do not introduce another dotenv parser or resolve ambient credentials.
+   Missing required names fail loudly; optional entries with missing names skip
+   provider and harness provisioning. Runner input cannot carry admin seeds.
+4. Deep-merges owned entries into `$OMNIGENT_CONFIG_HOME/config.yaml` preserving all
    unrelated content; validates the merged result with omnigent's own
     parsers (`onboarding.provider_config` and `inference_config`) in a scratch config home before
    writing anything. Note: the first managed write reformats the file via
    PyYAML (comments are dropped, extras preserved).
-5. Writes `config.yaml` (0600), `~/.omnigent/env` (0600), and the state
-   file compare-before-write; reports `RESULT: changed ...` so user-run.sh
-   restarts the service only on real changes. The unit template gained
-   `EnvironmentFile=-%h/.omnigent/env`.
+5. Writes `config.yaml`, `env`, and ownership-state files (0600) compare-before-write
+   and reports changes. Root alone manages system units and restarts only the
+   service whose selected runtime/tool/provider/unit/helper or root-projected
+   environment changed. Missing/mismatched activation receipts may require recovery
+   restart even without current-run installation changes. An unchanged
+   health-qualified rerun preserves runner tokens/host ID, creates no invite and
+   restarts neither service.
+   Server-side invite enrollment consumes only private `--server-input`, never a
+   human-home `.env`; runner registration/connection use only runner credentials.
 
-New keys: `omnigent.providers` added to `example.bootstrap.conf.yml`, this
-file's design record, and each host conf opting in. Secret placeholders
-added to `.env.example`. No new capability — gated by existing
-`omnigent: true`. Offline coverage: `tests/test-provisioning.sh` (mock
-scenarios plus direct renderer scenarios with the real tool interpreter
-when present).
+No new runtime capability or version key is introduced: existing `omnigent` and
+`versions.uv/python/node` select this work. Host confs and `.env` are operator-owned
+and are not automatically migrated. Manual operator commands from repository root,
+after reviewing fresh/partial state, ownership/listeners/units and backups:
+
+```bash
+sudo apt-get install -y python3-yaml
+sudo ./init.sh 15-python-runtime
+sudo ./init.sh 25-node-runtime
+sudo ./init.sh 63-omnigent
+sudo ./init.sh 63-omnigent
+```
+
+Expected: validated selections precede application provisioning; the unchanged
+rerun retains both services and the same connected non-admin runner-owned host
+without restarts/invites. A full root run orders 15 before 25 before 63; resume
+`--from 25` omits 15, and single 63 installs neither prerequisite. No automatic
+cleanup, account reset, database move or route deregistration is allowed. See
+`linux-deployment.md` for rollback and non-privileged verification. Offline suites
+and syntax/lint checks are offline evidence, not live/native acceptance;
+actual model calls, ownership/connectivity and reboot remain operator work.
 
 ## Deferred
 
@@ -301,7 +381,12 @@ when present).
   above, while interactive account management remains application-owned.
 - Ollama model pull/inventory automation (endpoint config only here).
 
-## Decisions (user, 2026-12-22)
+## Historical Decisions (user, 2026-12-22)
+
+The original step-45/deploy-user path decisions below describe the old layout,
+not current execution instructions. Step 63's separate system identities, private
+config/env paths and root-projected inputs supersede those ownership assumptions;
+the required GPT/provider semantics remain unchanged.
 
 1. Extend step 45 in place — same ownership, one restart decision.
 2. Env file at `~/.omnigent/env` (0600) — app-owned, matches `OMNIGENT_DATA_DIR`.

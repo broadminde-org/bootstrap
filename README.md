@@ -34,12 +34,41 @@ deploy user.
 
 ### Omnigent System Services
 
-The independent `omnigent` capability selects root-tier `init.d/63-omnigent`.
-From the repository root, the operator runs `sudo ./init.sh 63-omnigent`. Root
-creates or strictly validates locked, nologin system accounts `omnigent` and
-`omnigent-runner`, installs bubblewrap, and invokes existing `20-python` and
-`35-node` steps separately for each identity through a scrubbed `runuser` boundary.
-Each account has its own uv, Python, Node, Omnigent tool and native harnesses.
+The independent `omnigent` capability selects root-tier `15-python-runtime`,
+`25-node-runtime`, and `63-omnigent`. Steps 15/25 install immutable root-owned
+uv/managed CPython and official Node distributions under `/opt/bootstrap/runtimes`,
+then atomically publish validated root-owned `0644` `python.json`/`node.json`
+selection records. These are data, never shell-sourced, and runtime steps never
+control services. Step 63 requires an existing valid selection, independently
+enforces CPython 3.12+, and never installs runtimes or invokes another numbered step.
+Deploy-user steps 20/35, Ruff, nvm, developer npm tools, profiles, projects and
+lockfiles remain unchanged; there is no OS Python replacement or global PATH change.
+
+After reviewing fresh or partial new-layout state and taking backups, the operator
+runs these commands **from the repository root**, never through an agent:
+
+```bash
+sudo apt-get install -y python3-yaml
+sudo ./init.sh 15-python-runtime
+sudo ./init.sh 25-node-runtime
+sudo ./init.sh 63-omnigent
+```
+
+System Python/PyYAML is required for root configuration/input preflight; absent
+`python3-yaml` currently makes step 63 fail with guidance before account/application
+mutation, not install it from a service or user phase. Root `05-packages` also owns
+this system dependency; the apt command above is an independent manual alternative.
+A full `sudo ./init.sh`
+orders 15 before 25 before 63. `sudo ./init.sh --from 25` omits step 15; a single
+63 selector installs neither prerequisite. Missing selections require the explicit
+15/25 commands above. Root 63 creates or strictly validates locked, nologin system
+accounts `omnigent` and `omnigent-runner`, installs bubblewrap, and snapshots the
+selection for scrubbed service-account phases. Each owns `HOME/tools/python-FULL`
+and `HOME/cli/node-vFULL` for private Omnigent tools/native CLIs and private caches.
+Unit PATH is private CLI bin, private tool bin, immutable Node bin, immutable uv
+bin, then system bins; `npm_config_prefix` is the private CLI prefix. Installed
+root-owned helpers at `/usr/local/lib/bootstrap/omnigent` remove any service
+dependency on the repository or human homes.
 
 Root enables `omnigent.service` as `User=omnigent` and `omnigent-host.service` as
 `User=omnigent-runner`. Their private `0700` homes are `/var/lib/omnigent` and
@@ -49,8 +78,21 @@ The hardened system units use `ProtectHome=true`, `NoNewPrivileges=true`,
 No deploy-user units, shared `~/.omnigent` state or lingering user manager are used.
 Legacy deploy-user state or units refuse without migration or changes to old state.
 
-After server readiness, the server-side helper uses the existing human admin seed
-from the pinned config's adjacent `.env` only to create a non-admin invite. The
+Root projects only `omnigent.providers`/`omnigent.inference` and whitelisted resolved
+inputs from the pinned config and adjacent `.env` into each identity's protected
+transient `config/.bootstrap-input.json`. Only server input contains the paired existing
+admin seeds; runner input contains provider values only and rejects direct/aliased
+admin references. Neither service receives the host config path or full `.env`.
+Private `config/env` remains application-owned; system-unit `EnvironmentFile=`
+uses root-owned `0600` `server.environment`/`runner.environment` under
+`/var/lib/bootstrap-omnigent`, projected from the same trusted root inputs rather
+than service-writable files. Integrated root `+ExecStartPre` uses isolated system
+Python (`-I`), never a service-controlled environment file.
+Input snapshots and invite handoffs use identity-bound exit cleanup; unexpected
+leftovers require operator review, not automatic overwrite. Root environment
+files and application config/token state persist independently.
+After server readiness, the server-side helper uses its private admin-seed input
+only to create a non-admin invite. The
 runner registers dedicated application account `omnigent-runner`, logs in with
 `issue_refresh: true`, discards its one-time password, and stores its JWT/refresh
 grant in its private `data/auth_tokens.json`. Valid credentials and host ID are
@@ -59,20 +101,31 @@ standalone endpoint and verifies connection using only runner credentials. The
 human admin neither owns nor sees this host. No new capability or configuration
 key is needed.
 
-Each service phase also provisions its own selected-nvm native Codex CLI through
+Each service phase also provisions its own private-prefix native Codex CLI through
 Omnigent's installation API, retaining compatible versions and refusing foreign
 executable replacement. A fresh uncached Codex compatibility check is separate
 from server health and worker connectivity. The native worker uses only its
-renderer-owned protected env file, with no inline credentials, admin/unrelated
+protected provider environment, with no inline credentials, admin/unrelated
 secrets or global `~/.codex` edits. Root restarts only the service whose
-tool/provider/unit changed; unchanged reruns do not restart either service. See
+selected runtime/tool/provider/unit/helper or root-projected environment changed;
+unchanged health-qualified reruns create no invites and do not restart either
+service. A missing or mismatched activation receipt can require recovery restart
+even when current-run installation reports no changes. Runtime-only changes do not touch active services
+until explicit step 63. Keep old runtimes/private tool and CLI trees; application
+and schema rollback requires review and backups, never automatic cleanup, account
+reset, database moves or route deregistration. See
 [`omnigent/linux-deployment.md`](omnigent/linux-deployment.md#native-codex-provisioning)
 for the contract and remaining operator acceptance.
 
+Root-owned per-service activation receipts under `/var/lib/bootstrap-omnigent`
+retain restart intent after interrupted updates; unit reload markers retain
+daemon-reload intent. They record health-qualified desired state, not operator
+acceptance, and are not cleanup targets.
+
 The step upgrades each identity's unpinned PyPI tool with uv, copy link mode,
-managed CPython 3.12+, and no interpreter downloads or forced replacement. Each
-unit uses its own default nvm Node in its explicit PATH; changing either alias
-requires a rerun.
+selected managed CPython 3.12+, and no interpreter downloads or forced replacement.
+Switching selected runtimes requires explicit step 63 to provision the private
+application environment and restart only affected services.
 Standalone mode binds `127.0.0.1:6767`; legacy wildcard/LAN binds are refused.
 Optional `omnigent.caddy` configuration selects a native-TCP backend on the
 freshly probed default-bridge gateway. Integrated execution validates and
@@ -99,16 +152,19 @@ rollback ordering. Missing prerequisites, discovery, protection, foreign system
 unit/drop-in or conflicting listener fails before activation. Native harness
 readiness (tmux 3.3+, bubblewrap) is reported separately from service state.
 Offline tests: `bash init.d/63-omnigent/tests/test-provisioning.sh`.
+Shared-runtime source/offline completion and exact validation receipts are recorded
+in the [completed migration plan](.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md),
+separately from operator-only live acceptance.
 
 Azure_Kimi and Azure_Claude support bootstrap-only `optional: true`: missing or
 empty referenced inputs skip provider and harness, while invalid present config
 fails. Skipped owned entries/env references are removed, installed CLIs retained.
-Ready Kimi provisions owned selected-nvm Pi; ready Claude emits `claude-native`.
+Ready Kimi provisions owned private-prefix Pi; ready Claude emits `claude-native`.
 The helper validates the owned Omnigent tool's Claude SDK bundle by explicit-path
-version probe, then exposes its executable by symlink at owned selected-nvm
+version probe, then exposes its executable by symlink at owned private CLI
 `bin/claude`. Foreign managed-slot occupants, selected-executable shadowing and
 missing/incompatible bundles refuse; unrelated lower-priority CLIs are retained;
-no vendor/global Claude installer runs. Server and runner use separate selected-nvm
+no vendor/global Claude installer runs. Server and runner use separate private CLI
 PATHs and tool state. Native generic anthropic providers use `base_url` and `apiKeyHelper` in protected
 invocation settings, not global credential config. No first-party login is needed
 on the credential-ready configured path. Live Azure auth headers and model
@@ -572,7 +628,7 @@ prerequisites fails before any step runs.
 | `dev` | 06-playwright-deps, user-tier 22-python-dev, 25-go, 39-playwright, 97-gh-auth-instructions, 98-npm-shared + 99-go-shared | `false` |
 | `public` | 54-crowdsec | `false` |
 | `cluster` | 65-bmcluster (preparation only; no Docker/Go dependency) | `false` |
-| `omnigent` | root-tier 63-omnigent (prerequisites, integrated registration, isolated per-service uv tools + systemd system services) | `false` |
+| `omnigent` | root-tier 15-python-runtime, 25-node-runtime, 63-omnigent (immutable runtime selection, isolated tools/system services, integrated registration) | `false` |
 | `woodpecker` | RETIRED — 45-woodpecker-local.disabled (local agent runs as deploy user via ci repo) | `false` |
 
 Always-run root-tier steps (no `.requires`): 01-hostname, 02-apt, 05-packages, 10-user,
@@ -758,13 +814,21 @@ For Python, a matching installed managed interpreter satisfies a partial
 request without a patch upgrade; `latest` uses uv's catalog after uv setup.
 Ruff is deliberately outside `versions:` and upgrades unpinned via uv.
 
+Shared root runtimes use real `EE_UV_VERSION`/`EE_PYTHON_VERSION`/`EE_NODE_VERSION`
+environment overrides before the runner-selected conf, then `latest`. Python uses
+the selected uv's stable CPython catalog with no guessed fallback; exact/partial
+requests reuse matching managed interpreters without incidental patch upgrades.
+Shared Node `latest` means the newest stable release actually marked LTS in the
+official index, not simply the newest Node release. Exact/partial pins remain
+supported. This does not change the user-tier nvm installer's version policy.
+
 | Tool | Env var | Description |
 |---|---|---|
 | `uv` | `EE_UV_VERSION` | Astral uv Python package manager |
 | `python` | `EE_PYTHON_VERSION` | Managed CPython via uv; numeric major/minor/exact or `latest` |
 | `kilo` | `KILO_VERSION` | Kilo CLI binary |
 | `go` | `EE_GO_VERSION` | Go toolchain |
-| `node` | `EE_NODE_VERSION` | Node.js (via nvm) |
+| `node` | `EE_NODE_VERSION` | User Node.js via nvm; immutable official Node for root shared runtimes |
 | `caddy` | `CADDY_VERSION` | Central Caddy builder, binary, and runtime (exact version or `"latest"`) |
 | `bmcluster` | None | YAML `versions.bmcluster`: exact signed prebuilt release tag (required only when `cluster: true`; no latest fallback) |
 
@@ -872,15 +936,18 @@ bootstrap/
 │   ├── lib/
 │   │   ├── env.sh                    # sets EE_ROOT=bootstrap, toolchain version pins
 │   │   ├── common.sh                 # root check + DEBIAN_FRONTEND / NEEDRESTART_MODE exports
-│   │   └── conf.sh                   # unified config reader: load_conf, cap_enabled, step_requires_caps, get_pinned_version
+│   │   ├── conf.sh                   # unified config reader: load_conf, cap_enabled, step_requires_caps, get_pinned_version
+│   │   └── runtime.py                # import-safe shared runtime record/version validation
 │   ├── 01-hostname/                  # optional host.hostname from config
 │   ├── 02-apt-update-upgrade/        # apt-get update + upgrade -y
 │   ├── 05-packages/                  # git, curl, wget, vim, htop, unzip, ca-certificates, sudo,
 │   │   └── packages.txt              #   gnupg, gettext-base, jq, openssl, direnv, build-essential
 │   ├── 06-playwright-deps/           # browser shared libs (Chromium/Firefox/WebKit; dev-gated)
 │   ├── 10-create-deploy-user/        # useradd + chpasswd + sudo group + SSH key enrollment (idempotent)
+│   ├── 15-python-runtime/            # immutable root uv/managed CPython + python.json (omnigent-gated)
 │   ├── 20-groups/                    # DEPLOY_USER → groups from groups.txt
 │   │   └── groups.txt                # adm, docker, sudo, systemd-journal, kvm, libvirt
+│   ├── 25-node-runtime/              # immutable official Node + node.json (omnigent-gated)
 │   ├── 30-passwordless-sudo/         # writes /etc/sudoers.d/99-<user>-passwordless (visudo-checked first)
 │   │   ├── commands.txt              # verb-scoped systemctl, exact cscli bouncer cmds, maintenance wrappers
 │   │   └── wrappers/                 # root-owned /usr/local/sbin helpers (drop-caches, prune-text-logs)
@@ -899,7 +966,7 @@ bootstrap/
 │   ├── 59-gh-cli/                    # GitHub CLI from the official signed APT repository
 │   ├── 60-caddy/                     # single /opt/infra host Compose project, root:admins
 │   ├── 62-firewall-rule/             # root-owned app policy registry and owned inet nftables protection
-│   ├── 63-omnigent/                  # root orchestration + isolated Omnigent server/runner system services (omnigent-gated)
+│   ├── 63-omnigent/                  # consumes existing runtimes; private server/runner system services (omnigent-gated)
 │   └── 65-bmcluster/                 # signed prebuilt release, locked account, disabled unit (cluster-gated)
 ├── user/                   # USER-tier — runs as the deploy user, not as root
 │   ├── init.sh                       # user-tier runner — refuses root

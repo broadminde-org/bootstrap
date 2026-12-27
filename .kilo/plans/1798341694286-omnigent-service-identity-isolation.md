@@ -1,12 +1,19 @@
 # Omnigent server/runner identity isolation
 
-Disposition: completed
+Disposition: historical
+
+Successor execution queue: [Omnigent Shared Runtime Migration](1798355704094-omnigent-shared-runtime-migration.md).
+This record is not executable. Its per-identity invocation of user steps 20/35,
+nvm runtime and repository/helper access assumptions are superseded by immutable
+root runtimes and installed helpers. The successor preserves the security decisions
+and authentic receipts below. Shared-runtime source/offline completion is recorded
+in the successor; neither record qualifies current-host services or live isolation.
 
 ## Objective and current state
 
 Change only bootstrap root step 63 and directly related helpers/templates/tests/docs so new or rebuilt installations run the production Omnigent server as `omnigent` and its persistent connected host, session runners, and harness children as `omnigent-runner`, with separate supported configuration, credentials, runtime, and data paths.
 
-Tasks 1-6 and the six completion-review corrections are implemented in the step and related tests/docs. Implementation and regressions are committed as `27596f1` (`feat: isolate Omnigent server and runner service identities`). Root-only preflight inspects Caddy/listeners before service-account mutation; provisioning phases do not inspect infrastructure. Unit staging preserves real `.service` names. Enrollment consumes the actual non-admin invite response and waits for initial host identity creation. The protected provider handoff uses lossless JSON and rejects administrator-seed aliases before resolution. Offline acceptance below passes; there are no remaining implementation actions or input blockers. Live provisioning and production-state changes remain outside this completed queue.
+Historical implementation and regressions were committed as `27596f1` (`feat: isolate Omnigent server and runner service identities`); the successor also names `239712b` as baseline. Root-only preflight, real `.service` staging, non-admin invite enrollment and lossless provider handoff remain security decisions, not proof of the new runtime integration. The operator subsequently reported exit 126 invoking step 20 through the private `/home/luke` path: the historical mocked checks did not qualify this access boundary. Current accounts, data, services and reported prior cleanup remain unqualified. Do not infer a clean host or execute the implementation scope below.
 
 The installed Omnigent 0.27.0 source confirms:
 
@@ -43,7 +50,7 @@ Both units set the supported Omnigent config/data variables and explicit `HOME`,
 
 Keep `/var/lib/bootstrap-omnigent` root-owned `0700` for existing route/firewall policy artifacts; it is not application state.
 
-## Implementation scope
+## Superseded Implementation Scope (Not Executable)
 
 1. **Refactor identity and directory orchestration in `init.d/63-omnigent/run.sh`.**
    - Add strict, idempotent account validation/creation and top-level directory ownership/mode checks; never recursively chown existing data.

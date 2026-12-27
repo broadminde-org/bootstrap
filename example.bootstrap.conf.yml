@@ -71,6 +71,11 @@ host:
 #   cluster Root-owned bmcluster binary, locked account, private state and
 #           disabled systemd unit. No Docker or Go dependency. Does not
 #           initialize/join a cluster or open the firewall. See docs/cluster.md.
+#
+#   omnigent Root 15-python-runtime and 25-node-runtime publish immutable shared
+#           runtime selections; 63-omnigent consumes them for separate locked
+#           server/runner system accounts and private application environments.
+#           No numbered step invokes another; deploy-user tooling stays unchanged.
 
 capabilities:
   docker: true
@@ -80,7 +85,7 @@ capabilities:
   public: false
   woodpecker: false
   cluster: false
-  omnigent: false  # Independent opt-in root/63-omnigent; deploy-user uv tool + user service
+  omnigent: false  # Independent opt-in root/15-python-runtime, 25-node-runtime, 63-omnigent
 
 # ── Versions ─────────────────────────────────────────────────────────────────
 # Omnigent has no versions key; enabled runs resolve the latest compatible package.
@@ -97,6 +102,13 @@ capabilities:
 # upgrade; system Python does not satisfy the check. Python "latest" resolves
 # from the selected uv's stable CPython catalog after uv installation/update,
 # failing if no candidate is available rather than using a hardcoded fallback.
+# Shared root runtimes use real EE_UV_VERSION/EE_PYTHON_VERSION/EE_NODE_VERSION
+# environment overrides before the runner-selected conf, then latest. Shared Node
+# latest selects the newest stable release actually marked LTS in the official
+# index; exact/partial requests remain supported. The user nvm policy is unchanged.
+# Runtime selections are data under /opt/bootstrap/runtimes, not global PATH changes;
+# runtime steps never control services. Apply an application switch with explicit
+# step 63, retaining old runtimes/private tools/CLI trees for reviewed rollback.
 # uv, kilo, and caddy accept "latest" or a fully-specified version.
 # Omit a user tool or caddy (or delete versions:) to default to "latest".
 # Ruff has no pin or versions key: user/22-python-dev uses uv tool install
@@ -144,9 +156,21 @@ cluster:
 ufw:
   mgmt_ssh_cidr: ""
 
-# Omnigent user server, provisioned by operator command `sudo ./init.sh 63-omnigent`.
-# Root invokes 20-python and 35-node as the deploy user, enables linger, and keeps
-# all uv/provider/home/unit/server work behind a scrubbed non-root boundary.
+# Omnigent system services; manual operator commands from repository root:
+# sudo apt-get install -y python3-yaml
+# sudo ./init.sh 15-python-runtime
+# sudo ./init.sh 25-node-runtime
+# sudo ./init.sh 63-omnigent
+# Root config/input preflight requires trusted system Python/PyYAML; step 63 fails
+# with guidance if absent, never installs it from a user/service phase. Root
+# 05-packages owns that system dependency; the apt command above is an alternative.
+# Step 63 requires existing validated runtime records, never installs runtimes or invokes
+# user 20/35. Full root runs order 15 -> 25 -> 63; --from 25 does not run 15.
+# Review fresh/partial ownership, listeners, units and backups before rollout.
+# Separate 0700 /var/lib/omnigent and /var/lib/omnigent-runner homes own private
+# tools/python-FULL and cli/node-vFULL; helpers are installed root-owned under
+# /usr/local/lib/bootstrap/omnigent. Units use private CLI/tool, immutable Node/uv,
+# then system bins; npm_config_prefix selects each private CLI prefix. No linger.
 # host/port empty or omitted select the topology and port 6767. Standalone binds
 # only 127.0.0.1 and performs no registration. Legacy wildcard/LAN binds refuse.
 # caddy.mode: auto integrates only with running discovery and complete config;
@@ -162,14 +186,26 @@ ufw:
 # App identities default to omnigent
 # and are immutable once registered. Partial registrations are never rolled back.
 #
-# providers (optional) declaratively provisions ~/.omnigent/config.yaml via
-# root/63-omnigent's deploy-user phase (see omnigent/provider-provisioning.md).
+# providers (optional) declaratively provisions each identity's config/config.yaml
+# via root/63-omnigent's scrubbed service phase (see omnigent/provider-provisioning.md).
 # The step manages exactly the listed providers (dropping one removes it on the
 # next run) and preserves all other config content. kind: key|gateway|local;
 # family blocks follow omnigent's native schema. Secrets are env references only.
-# Root-entry provisioning resolves values from the pinned config's adjacent .env
-# into the 0600 ~/.omnigent/env file loaded by the service unit; root does not
-# forward inherited secret environment values. At most one provider may claim
+# Root projects only providers/inference and whitelisted resolved inputs from the
+# pinned config/adjacent .env into transient private 0600 config/.bootstrap-input.json.
+# Input/invite handoffs use inode-bound exit cleanup; unexpected leftovers require
+# operator review. Root environment files and application config/token state persist.
+# Server input alone may contain the two existing admin seeds; runner input has
+# provider values only and rejects direct/aliased admin references. Neither service
+# receives the host config path or full .env. Private config/env remains app-owned;
+# unit EnvironmentFile loads root-owned 0600 server.environment/runner.environment
+# under /var/lib/bootstrap-omnigent, projected from trusted root inputs only.
+# Integrated root +ExecStartPre uses isolated Python, never service-writable env.
+# Unchanged health-qualified reruns preserve tokens/host ID, create no invites and
+# restart neither service. Runtime/tool/provider/unit/helper/root-environment changes
+# or missing/mismatched activation receipts can require restart in explicit step 63;
+# runtime-only selectors do not touch services.
+# At most one provider may claim
 # default per family. Local/network OpenAI-compatible endpoints
 # (Ollama, vLLM) use kind: local + wire_api: chat with a placeholder api_key.
 #
@@ -234,8 +270,9 @@ ufw:
 # Azure_Claude/model; Pi sessions explicitly select from the Kimi shortlist.
 # optional:true skips missing/empty references; present invalid settings fail.
 # Ready Claude emits claude-native: validate the owned SDK bundle's explicit-path
-# version, then expose its executable at owned selected-nvm bin/claude by symlink.
-# Foreign CLIs/links refuse; no vendor/global install. Server/worker share PATH.
+# version, then expose its executable at the identity's private CLI bin/claude.
+# Foreign CLIs/links refuse; no vendor/global install. Server/runner PATHs and tool
+# state are separate. No automatic cleanup, account reset or database migration.
 # Native anthropic invocation settings protect base_url + apiKeyHelper; no global
 # credential config or first-party login on the credential-ready configured path.
 # Live Azure auth headers/model compatibility and step63 rerun remain unproven.

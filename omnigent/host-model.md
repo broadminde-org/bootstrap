@@ -3,7 +3,8 @@
 How machines attach to an omnigent deployment. Ground truth: installed
 package 0.26.0 under
 `~/.local/share/uv/tools/omnigent/lib/python3.13/site-packages/omnigent/`;
-verified 2026-12-22 against the running deployment on bm1.
+historically verified 2026-12-22 against the running deployment on bm1. That package
+path is not the current system-service layout or evidence of current host state.
 
 ## Topology
 
@@ -19,6 +20,8 @@ logged into separately.
 The server bind address alone does not register a worker. Root step 63 now
 provisions the local worker automatically after server readiness. The server-side
 helper uses the existing human admin seed only to create a non-admin invite. The
+seed comes only from the server's protected root-projected input, not a service
+read of the host config or adjacent `.env`. The
 `omnigent-runner` service identity registers the dedicated non-admin application
 account of the same name, logs in with a refresh grant, and stores its tokens in
 `/var/lib/omnigent-runner/data/auth_tokens.json`. Root enables the native
@@ -27,6 +30,36 @@ standalone endpoint, and the helper verifies connection using only runner
 credentials. Existing runner tokens and host ID are reused. The human admin does
 not own or see this host. This contract is not live acceptance evidence; see
 `linux-deployment.md` for operator step/rerun and ownership/connection checks.
+
+Root `15-python-runtime` and `25-node-runtime` (both `omnigent`-gated) publish
+immutable root-owned selections under `/opt/bootstrap/runtimes`; step 63 requires
+existing validated records and never installs runtimes or executes user steps 20/35.
+Each service owns private `HOME/tools/python-FULL` and `HOME/cli/node-vFULL` trees;
+unit PATH is private CLI/tool bins, immutable Node/uv bins, then system bins, with
+private `npm_config_prefix`. Root-owned helpers are installed at
+`/usr/local/lib/bootstrap/omnigent`. Only server input may contain admin seeds;
+runner transient `config/.bootstrap-input.json` contains provider configuration/values only.
+No service depends on the repository or human homes. Deploy-user tooling is unchanged.
+
+Manual operator commands from repository root, after fresh/partial layout review,
+ownership/listener checks and coherent backups:
+
+```bash
+sudo apt-get install -y python3-yaml
+sudo ./init.sh 15-python-runtime
+sudo ./init.sh 25-node-runtime
+sudo ./init.sh 63-omnigent
+```
+
+System Python/PyYAML is a root input-preflight prerequisite, never a service-phase
+install. Full root runs order 15 before 25 before 63; resume from 25 skips 15 and
+single 63 installs no prerequisites. Runtime-only changes do not control services;
+explicit 63 switches the application environment. Unchanged reruns must retain
+host ID/tokens and create no invites or restarts. Old runtimes/private trees remain
+for application/schema-reviewed rollback, never automatic cleanup or host/account
+reset. Offline completion evidence is in the
+[shared-runtime plan](../.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md);
+these operator requirements are not live qualification.
 
 For other machines, registration still requires the host-side CLI:
 

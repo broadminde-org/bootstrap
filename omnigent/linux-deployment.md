@@ -1,29 +1,49 @@
 # Omnigent Linux Deployment
 
-Disposition: active. Source and offline provisioning support are implemented.
+Disposition: active deployment contract. Shared-runtime source and offline
+integration checks are complete; exact evidence is recorded in
+[`Omnigent Shared Runtime Migration`](../.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md).
 Live service, Caddy packet-path, HTTPS/UI/API and reboot acceptance remain operator
-milestones; no installed or running service is qualified by this document.
+milestones; no installed or running service is qualified here.
 
-Entry point: operator command `sudo ./init.sh 63-omnigent` from the repository
-root. Root orchestrates the baseline Python and Node steps separately as
-`omnigent` and `omnigent-runner`; `user-run.sh` is an internal service-account
-phase, not a second operator entry point.
+Entry points, all manual operator commands from the repository root:
+`sudo ./init.sh 15-python-runtime`, `sudo ./init.sh 25-node-runtime`, then
+`sudo ./init.sh 63-omnigent`. The selectors are independent: 63 requires existing
+validated selections and installs neither prerequisite. `user-run.sh` is an internal
+service-account phase installed under `/usr/local/lib/bootstrap/omnigent`, not a
+second operator entry point. No numbered step executes another, directly or through
+a runner. Deploy-user steps 20/35 and their tooling remain unchanged.
 Provider provisioning is specified in `provider-provisioning.md`.
 Agents must never execute privileged provisioning. The automatic local worker
 contract below does not establish live acceptance.
 
 ## Scope And Installation Contract
 
+- Root 15/25 each require `omnigent`, install immutable root-owned uv/managed
+  CPython and official Node distributions under `/opt/bootstrap/runtimes`, and
+  atomically publish validated root-owned `0644` `python.json`/`node.json` records.
+  Records are data, never shell-sourced. Runtime steps never control services.
 - Root 63 installs bubblewrap and creates or strictly validates the locked,
   nologin system accounts `omnigent` and `omnigent-runner`, each with a private
-  primary group and no supplementary groups. It invokes existing user steps 20
-  and 35 separately for each identity with the pinned config and a scrubbed
-  `runuser` environment. Disabling `omnigent` does not uninstall it.
-- Each identity has its own uv, managed CPython 3.12+, default nvm Node,
-  Omnigent tool and native harnesses. Installation uses unpinned
+  primary group and no supplementary groups. It snapshots existing validated
+  runtime selections (CPython 3.12+) and passes absolute runtime paths through a
+  scrubbed `runuser` environment; it never installs runtimes or runs other steps.
+  Disabling `omnigent` does not uninstall anything or stop existing services.
+- Each identity owns `HOME/tools/python-FULL` (including private `bin`),
+  `HOME/cli/node-vFULL`, Omnigent tool/native harnesses and private uv/npm caches.
+  Selected root uv/CPython/Node are immutable and service-readable, never
+  service-writable. Installation uses unpinned
   `uv tool install --upgrade`, copy link mode, no interpreter download and no
   forced replacement. Neither service shares writable tool or application state
-  with the deploy user or the other service.
+  with the deploy user or the other service. `UV_TOOL_DIR`/`UV_TOOL_BIN_DIR` are
+  private; `npm_config_prefix` selects the private CLI prefix. Unit PATH is private
+  CLI bin, private tool bin, immutable Node bin, immutable uv bin, then system bins.
+  No OS Python replacement, global PATH/profile change or shared writable app env.
+- Root installs immutable helper code compare-before-write beneath
+  `/usr/local/lib/bootstrap/omnigent`, with no tests, secrets or full repository
+  copy. Services and integrated prestart need neither repository nor human homes.
+  Deploy-user uv/Python, Ruff, nvm, developer npm tools, profiles, projects and
+  lockfiles are unchanged by these root runtimes.
 - Root owns `/etc/systemd/system/omnigent.service` (`User=omnigent`) and
   `omnigent-host.service` (`User=omnigent-runner`), enabled for `multi-user.target`.
   Server state is under `0700` `/var/lib/omnigent`; runner state is under `0700`
@@ -35,8 +55,11 @@ contract below does not establish live acceptance.
   home/runtime. Human administration uses root service management; there are no
   shared read groups or human-home credentials.
 - Compare-before-write, systemd unit verification, reload only on unit change,
-  same-endpoint restart on the owning tool/provider/unit change, and no restart
-  on a no-op rerun. Foreign units/drop-ins/listeners are refused, never adopted
+  same-endpoint restart on the owning selected runtime/tool/provider/unit/helper
+  or root-projected environment change, and no restart on an unchanged
+  health-qualified rerun. Missing/mismatched activation receipts can require a
+  recovery restart even without current-run installation changes.
+  Foreign units/drop-ins/listeners are refused, never adopted
   or killed. Native harness readiness (tmux 3.3+ and bubblewrap) is separate from
   web readiness; verify bubblewrap non-privileged with `bwrap --version`.
 - This supports new/rebuilt installations only. Existing deploy-user
@@ -45,8 +68,17 @@ contract below does not establish live acceptance.
   read, copied, chowned, stopped or repaired. Within the new layout, reruns
   preserve provider/user extras, runner tokens and host ID. No password reset or
   account recovery is attempted.
+- Root's trusted system Python/PyYAML projects only `omnigent.providers` and
+  `omnigent.inference` plus whitelisted resolved inputs from the runner-pinned
+  config/adjacent `.env` into private service-owned `0600`
+  transient `config/.bootstrap-input.json`. Server input alone may contain the paired
+  existing admin seeds; runner input contains only provider values and rejects
+  direct/aliased admin references. Neither service receives the host config path,
+  full `.env` or ambient unrelated secrets. Missing system `python3-yaml` currently
+  fails root config/input preflight before account/application mutation, with
+  guidance to install it manually, never through a user/service phase.
 - After server readiness, the server-side helper alone uses the existing human
-  admin seed from the pinned config's adjacent `.env` to create a non-admin
+  admin seed from its protected private input to create a non-admin
   invite. The runner consumes it through a protected handoff as application user
   `omnigent-runner`, registers and logs in with `issue_refresh: true`, discards
   its generated one-time password, and stores its ordinary JWT/refresh grant
@@ -55,22 +87,77 @@ contract below does not establish live acceptance.
   workflows authenticate as the runner application identity. No new capabilities
   or configuration keys are added.
 
+Root `05-packages` owns the trusted `python3-yaml` dependency; step-63 failure
+guidance names `sudo ./init.sh 05-packages` from repository root. The explicit apt
+command in the rollout examples is an independent manual alternative, not an
+implicit service installation.
+
+Private input snapshots and invite handoffs are removed by identity-bound exit
+cleanup, not retained configuration. Interrupted runs may leave them behind;
+unexpected existing handoff paths refuse with operator-review guidance rather
+than being overwritten or automatically adopted. Persistent root environment
+files, activation receipts and application config/token state are separate.
+
+The private application `config/env` remains service-owned. System units instead
+load root-owned `0600` `/var/lib/bootstrap-omnigent/server.environment` and
+`runner.environment`, generated directly from the same trusted root projection
+(server seeds only on server, runner providers only). Root never reads these values
+back from service-writable snapshots or `config/env`. Integrated root
+`+ExecStartPre` uses isolated system Python (`-I`) and must not inherit a
+service-controlled environment file; otherwise application state could inject
+environment into the privileged gate. Root environment bytes participate in the
+owning service's activation receipt.
+
+Root-owned `0600` `server.applied.sha256`/`runner.applied.sha256` under
+`/var/lib/bootstrap-omnigent` record each service's health-qualified desired
+tool/CLI/config/unit/helper state. An interrupted update retains restart intent
+until the matching service qualifies; a first managed active installation with no
+receipt may need one restart. Verified units publish atomically, with unit-specific
+`.reload-pending` markers retaining daemon-reload intent. Do not delete these
+receipts to force a no-op rerun; they do not prove live operator acceptance.
+
+### Version Selection And Switching
+
+Real `EE_UV_VERSION`, `EE_PYTHON_VERSION` and `EE_NODE_VERSION` environment overrides
+precede the runner-selected conf's existing `versions.uv/python/node`, then `latest`.
+Python accepts numeric major/minor/exact requests and reuses matching managed
+CPython without incidental patch upgrades; `latest` resolves only from the selected
+uv's stable CPython catalog. Shared Node supports exact/partial requests; `latest`
+selects the newest stable release actually marked LTS in the official index. No
+guessed versions or silent fallback. User-tier nvm behavior is unchanged.
+
+A full `sudo ./init.sh` runs selected root steps in numeric order, including 15
+before 25 before 63. `sudo ./init.sh --from 25` skips 15 and may reach 63 with a
+missing Python selection; single 63 skips both runtime steps. Missing/invalid
+records must fail with guidance, not trigger implicit provisioning. Runtime-only
+updates publish selections but leave active services untouched until explicit step
+63 provisions the selected private application environments. Keep old immutable
+runtimes, private tool environments and CLI prefixes; there is no automatic pruning.
+
 ### Native Codex Provisioning
 
 Optional `Azure_Kimi`/`Azure_Claude` entries declare `optional: true`, stripped
 before native parsing. The renderer skips missing/empty referenced inputs and
 removes previously owned skipped entries/env references without uninstalling
 CLIs. Invalid present configuration fails; GPT remains required. Its single
-readiness decision selects owned selected-nvm Pi installation for Kimi and
+readiness decision selects owned private-prefix Pi installation for Kimi and
 emits `claude-native` for ready Claude. The helper validates the owned
 tool-bundled Claude SDK executable with an explicit-path version probe, then
-exposes a symlink at owned selected-nvm `bin/claude`. Missing/incompatible bundles
+exposes a symlink at owned private CLI `bin/claude`. Missing/incompatible bundles
 and foreign managed-slot occupants or selected-executable shadowing refuse;
 unrelated lower-priority CLIs are retained. No vendor/global install runs. Server and
-runner each use their own selected-nvm PATH. Native generic anthropic providers set
+runner each use their own private CLI/tool PATH. Native generic anthropic providers set
 `base_url` and `apiKeyHelper` in protected invocation settings, never global
 credential config. No first-party login is needed on the credential-ready
 configured path. Live Azure auth headers/model compatibility remain unproven.
+
+The private CLI prefix's service-owned `0600` `.claude-exposure.json` records the
+exact SDK target and pending replacement. A Python-only switch with unchanged Node
+prefix may relink only the recorded validated old service-owned versioned SDK to
+the newly validated tool SDK. Interrupted recorded old/new states are recoverable;
+missing/mismatched/unsafe receipts and arbitrary same-home links refuse. Old tool
+trees are retained. An exact already-current SDK exposure may acquire its receipt;
+this is not general legacy executable adoption.
 
 Approved scoped defaults leave Azure_AI `default: true`, set Azure_Claude
 `default: anthropic` and Azure_Kimi `default: pi`; Pi must not fall back to
@@ -80,7 +167,7 @@ its Kimi shortlist. Offline probes do not qualify native execution, model calls
 or live worker behavior. See `provider-provisioning.md`.
 
 Each service-account phase uses its own installed Omnigent tool interpreter and its
-`harness_cli_installed("openai")` compatibility gate. Compatible selected-nvm
+`harness_cli_installed("openai")` compatibility gate. Compatible private-prefix
 Codex installations are retained; otherwise `try_install_harness_cli("openai")`
 installs or upgrades the owned npm package. Omnigent owns supported version
 constraints, not a bootstrap version pin. Foreign executables, packages or npm
@@ -90,16 +177,20 @@ and connected-worker status; neither authentication nor a model call is tested.
 
 The root-owned native worker system unit is reconciled only at the same endpoint
 after ownership and foreign-drop-in checks. Its explicit PATH selects the runner's
-configured nvm Node; `EnvironmentFile=-/var/lib/omnigent-runner/config/env` uses
-only the runner provider renderer's protected credentials, with no secrets inline.
+private CLI/tool bins, then immutable Node/uv and system bins;
+`npm_config_prefix` selects the runner's private CLI tree.
+`EnvironmentFile=/var/lib/bootstrap-omnigent/runner.environment` uses
+only root-projected runner provider credentials, with no secrets inline.
 The runner never reads the adjacent `.env`, admin seed or server files: root
-mediates a transient provider-only JSON export from the server identity, consumed
-through the renderer's private `--provider-input` path without changing user dotenv
+projects provider-only JSON into runner-owned private `config/.bootstrap-input.json`,
+consumed through the renderer's `--service-input` path without changing user dotenv
 parsing or quote/backslash values. Native Codex
 consumes Omnigent's provider transport at runtime; provisioning never edits global
 `~/.codex` configuration. Root reloads systemd only for unit changes and restarts
-the worker only for runner tool/provider/unit changes, preserving endpoint, tokens
-and host ID. Unchanged provisioning avoids either service restarting.
+the worker for runner selected runtime/tool/provider/unit/helper or root-projected
+environment changes, or missing/mismatched health-qualified activation receipts, preserving
+endpoint, tokens and host ID. Unchanged provisioning creates no invite and avoids
+either service restarting.
 
 Operator acceptance must verify the printed fresh Codex readiness for each identity,
 the selected worker PATH and protected env-file reference, stable host ID and
@@ -148,19 +239,68 @@ interface, Caddy's edge-only static IPv4 address and the exact matching
 The private Caddy route has no source-IP restriction; NetBird ACLs select peers.
 Source restrictions, when required, are separate operator-applied policy.
 
+## Rollout Review And Backups
+
+All elevated commands here are **manual operator actions**, never agent execution.
+Use a disposable/rebuilt host or an operator-reviewed partial new layout. Reported
+prior cleanup is not proof of absent accounts/data/units/listeners. From repository
+root, inspect before changes (non-privileged where possible):
+
+```bash
+getent passwd omnigent omnigent-runner
+getent group omnigent omnigent-runner
+systemctl show omnigent.service omnigent-host.service -p User -p Group -p FragmentPath -p DropInPaths -p ActiveState -p ExecMainStartTimestamp -p NRestarts
+ss -ltn 'sport = :6767'
+stat -c '%U:%G %a %n' /opt/bootstrap/runtimes /opt/bootstrap/runtimes/python.json /opt/bootstrap/runtimes/node.json
+```
+
+On a fresh host missing entries are expected, not a reason to manufacture them.
+With a configured non-default port, inspect that exact port instead. Private homes
+require operator root inspection without reading or printing credentials:
+
+```bash
+sudo stat -c '%U:%G %a %n' /var/lib/omnigent /var/lib/omnigent-runner /usr/local/lib/bootstrap/omnigent
+```
+
+Expected new-layout identities are locked nologin system users, private groups/no
+supplementary groups, private `0700` homes and root-owned helpers/runtimes. Foreign
+accounts, units/drop-ins/listeners or unsafe partial ownership require review, not
+recursive repair, account reset or legacy adoption. Establish application-consistent
+database/state backups under a separately reviewed maintenance procedure before
+switching an active installation; a raw copy of a live database is not acceptance.
+Preserve unit/runtime/helper backups outside the repo, root-only. Example metadata/
+artifact backup, repository root, after consistency review:
+
+```bash
+backup="/root/bootstrap-omnigent-backup-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo install -d -m 0700 "$backup"
+for path in /etc/systemd/system/omnigent.service /etc/systemd/system/omnigent-host.service /etc/systemd/system/omnigent.service.d /etc/systemd/system/omnigent-host.service.d /opt/bootstrap/runtimes /usr/local/lib/bootstrap/omnigent /var/lib/bootstrap-omnigent; do
+  if sudo test -e "$path"; then sudo cp -a --parents "$path" "$backup/"; fi
+done
+printf 'Retain recovery backup: %s\n' "$backup"
+```
+
+Expected: only existing artifacts copied with metadata; absent fresh-host paths
+stay absent. Record the backup location and separate coherent state-backup receipt.
+Do not publish backups, env/input snapshots, token files or logs containing secrets.
+
 ## Standalone Activation
 
 1. Add `omnigent: true` under `capabilities:` in the target gitignored host conf.
    Use `caddy.mode: disabled`, or `auto` with central Caddy absent.
    Supply the existing admin seed credentials in that config's adjacent `.env`;
    they must authenticate the live account, not merely seed a fresh database.
-2. **Operator root shell, from the repository root:** run:
+2. **Manual operator commands, from the repository root:** install the trusted
+   system parser if needed, publish runtime selections, then explicitly apply 63:
 
    ```bash
+   sudo apt-get install -y python3-yaml
+   sudo ./init.sh 15-python-runtime
+   sudo ./init.sh 25-node-runtime
    sudo ./init.sh 63-omnigent
    ```
 
-   Expected: bubblewrap and per-identity version-pinned prerequisites are present,
+   Expected: validated immutable root runtime selections and bubblewrap are present,
    both root-owned system units are enabled, and the server is active. After server
    readiness, automatic non-admin runner enrollment starts the native host system
    service and verifies its connection using runner credentials.
@@ -197,11 +337,11 @@ state refuse rather than resetting protection. `OMNIGENT_CADDY_PREPARE` is retir
 
 Central Caddy uses its existing acme-dns DNS-01 issuer for every automatically
 managed certificate and does not fall back to HTTP-01 or TLS-ALPN-01. For the
-configured Omnigent hostname `omni.broadminde.org`, create this record in the
-**public authoritative** `broadminde.org` DNS zone:
+operator-selected Omnigent hostname, create a record in its **public authoritative**
+DNS zone. For the synthetic example `omni.example.net` in zone `example.net`:
 
 ```text
-_acme-challenge.omni.broadminde.org  CNAME  <existing-acme-dns-account-fulldomain>
+_acme-challenge.omni.example.net  CNAME  <existing-acme-dns-account-fulldomain>
 ```
 
 Use the account target printed by the existing
@@ -226,7 +366,7 @@ These checks do not print the acme-dns username/password or other credentials,
 and they do not replace live HTTPS verification. Central Caddy, not Omnigent,
 acquires and renews the certificate and retries automatically after propagation.
 
-The separate overlay DNS record for `omni.broadminde.org` supplies client
+The separate overlay DNS record for the operator-selected hostname supplies client
 resolution to the NetBird service address. It does **not** replace the public
 `_acme-challenge` CNAME that Let's Encrypt follows for DNS-01 validation. The
 configured `dev`/`host` wildcard subjects do not cover this exact hostname, so do
@@ -256,9 +396,12 @@ verified. A publicly delegated challenge name does not itself establish access.
    host gateway. The default and edge interfaces are distinct identities.
 
 2. **Operator root shell, from the repository root:** provision the shared
-   firewall foundation if necessary, then run Omnigent:
+   runtime selections and firewall foundation if necessary, then run Omnigent:
 
    ```bash
+   sudo apt-get install -y python3-yaml
+   sudo ./init.sh 15-python-runtime
+   sudo ./init.sh 25-node-runtime
    sudo ./init.sh 62-firewall-rule
    sudo ./init.sh 63-omnigent
    ```
@@ -307,10 +450,12 @@ verified. A publicly delegated challenge name does not itself establish access.
    match the selected numeric address before and after activation; wildcard, IPv6
    and additional sockets are refused.
 
-5. Non-privileged verification:
+5. Non-privileged verification. Set `firewall_app` to the configured
+   `omnigent.caddy.firewall_app` (default `omnigent`), not a different existing app:
 
    ```bash
-   firewall-rule inspect omnigent --json
+   firewall_app=omnigent # replace if the selected config uses a custom app name
+   firewall-rule inspect "$firewall_app" --json
    caddy-route list --json
    systemctl is-active omnigent.service
    ss -ltnp 'sport = :6767'
@@ -322,6 +467,18 @@ verified. A publicly delegated challenge name does not itself establish access.
    allowance to the gateway/port on that same edge interface.
 
 ## Endpoint Migration And Rollback
+
+Runtime/application switching is separate from endpoint migration. Runtime steps
+alone never stop/restart services; explicit step 63 consumes the new selection and
+restarts only affected services. Before switching, retain old runtimes,
+`HOME/tools/python-FULL`, `HOME/cli/node-vFULL`, unit/helper backups and coherent
+application data backups. Review Omnigent/schema compatibility before rollback;
+reselecting an old interpreter does not downgrade an unpinned application or undo
+a database migration. A reviewed rollback must restore a compatible application,
+runtime selection, private trees, units/helpers and data together as needed.
+No automatic cleanup, account/password reset, host-ID change, database move or
+route deregistration is provided. On partial failure, preserve state and diagnose
+under operator authority rather than deleting old trees or retrying foreign state.
 
 Private hostname/upstream identities and firewall owner/port/purpose are immutable.
 An FQDN or upstream-address change requires a **new route app**; a port change
@@ -359,8 +516,12 @@ Offline entry point (ordinary user, never sudo):
 bash init.d/63-omnigent/tests/test-provisioning.sh
 ```
 
-Use the existing regression suite and syntax/lint checks for the worker change;
-they do not qualify a live service. From the repository root, the operator runs
+The combined entry point covers both runtime installers, existing regressions,
+picker, private inputs, native helpers and real copied orchestration behind
+fail-closed mocks. It verifies both real unit templates with actual
+`systemd-analyze verify` in standalone and integrated cases. The completed plan
+records exact test/lint receipts and retained baseline diagnostics; none qualify
+a live service. From the repository root, the operator runs
 `sudo ./init.sh 63-omnigent`, then reruns the same command. Check
 `systemctl is-active omnigent.service` and `systemctl is-active
 omnigent-host.service`; the rerun must retain the same runner-owned host and
@@ -375,7 +536,7 @@ confirmation remain unperformed operator acceptance.
 For native Claude/Pi acceptance, the operator runs the same step 63 command and
 reruns it from the repository root. Expected: `claude-native` readiness for
 credential-ready Azure_Claude, a compatible owned SDK target exposed at the
-selected-nvm `bin/claude`, each service's own selected-nvm PATH, and the same
+private CLI `bin/claude`, each service's own private CLI/tool PATH, and the same
 connected runner-owned host after rerun. As root, inspect the per-identity links
 and unit PATHs without printing credentials. New runner-owned native Claude
 sessions explicitly select Azure_Claude/model and Pi sessions select the Kimi
@@ -383,6 +544,16 @@ shortlist; confirm Pi does not fall back to Claude and the configured
 credential-ready path does not require first-party login. These checks are
 distinct from the SDK agent. Actual model calls must separately qualify Azure
 authentication headers and deployment-model compatibility; neither is proven.
+
+Operator runtime-switch acceptance must additionally verify immutable root ownership
+and denial of runtime writes, service/child UIDs, private CLI/tool/cache ownership,
+denial of cross-service and human-home access, retention of old runtime/private
+trees, and unchanged active services after runtime-only selectors. Record service
+start timestamps/restart counts before runtime-only runs and before/after the
+unchanged step-63 rerun with the non-privileged `systemctl show` command above.
+Expected: runtime-only selectors leave service timestamps unchanged; an unchanged
+63 rerun restarts neither unit and creates no invite or host-ID change. No active
+unit, version probe or mocked ownership check proves these live boundaries.
 
 Operator integrated acceptance must additionally prove Caddy reachability and
 reserved caller identity; direct-backend denial on relevant interfaces/families,
