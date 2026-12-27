@@ -17,13 +17,16 @@ logged into separately.
 ## Host registration
 
 The server bind address alone does not register a worker. Root step 63 now
-provisions the local worker automatically through its existing deploy-user
-boundary after server readiness. It authenticates with the existing admin seed
-credentials in the pinned config's adjacent `.env`, which must match the live
-account, preserves tokens and host ID, enables the native `omnigent-host` user
-service for the validated integrated HTTPS endpoint or standalone endpoint, and
-verifies the worker is connected. This contract is not live acceptance evidence;
-see `linux-deployment.md` for operator step/rerun and UI confirmation.
+provisions the local worker automatically after server readiness. The server-side
+helper uses the existing human admin seed only to create a non-admin invite. The
+`omnigent-runner` service identity registers the dedicated non-admin application
+account of the same name, logs in with a refresh grant, and stores its tokens in
+`/var/lib/omnigent-runner/data/auth_tokens.json`. Root enables the native
+`omnigent-host` system service for the validated integrated HTTPS endpoint or
+standalone endpoint, and the helper verifies connection using only runner
+credentials. Existing runner tokens and host ID are reused. The human admin does
+not own or see this host. This contract is not live acceptance evidence; see
+`linux-deployment.md` for operator step/rerun and ownership/connection checks.
 
 For other machines, registration still requires the host-side CLI:
 
@@ -67,9 +70,12 @@ harness install/login, secret storage, workspace RPC, MCP config.
   account the CLI logged in as; other accounts cannot see it, and
   cross-owner re-registration is refused (HTTP 409) until an admin
   removes the registration or the host id is reset.
-- Step 63's local worker belongs to the **Omnigent admin account** used for
-  authentication, while its service and coding processes run as the **Linux
-  deploy user**, never root. These are separate application and OS identities.
+- Step 63's local worker belongs to the dedicated **non-admin Omnigent
+  `omnigent-runner` application account**. Its service, session runners and coding
+  children run as Linux system account **`omnigent-runner`**, with private state
+  under `/var/lib/omnigent-runner`; the server separately runs as `omnigent` under
+  `/var/lib/omnigent`. Neither runs as root or the deploy user, and the human admin
+  cannot see or administer the runner-owned host through ordinary host ownership.
 
 ## Multiple servers
 
@@ -91,9 +97,11 @@ designing cluster-manager auto-enrollment around it.
   `init.d/63-omnigent` source, which refuses wildcard binds.
   Current runtime state has not been reverified; endpoint migration and live
   qualification remain operator work under `linux-deployment.md`.
-- `server: http://localhost:6767` is set in `~/.omnigent/config.yaml`
-  (2026-12-22). `render_config.py` owns only the `providers:` key and
-  preserves other top-level keys, so this survives provisioning runs.
-- Local host registration was not done in this historical snapshot. Step 63's
-  current automatic local worker contract supersedes manual enrollment for that
-  entry point; current runtime connection has not been reverified.
+- `server: http://localhost:6767` was set in `~/.omnigent/config.yaml`
+  (2026-12-22). This legacy state is historical only: current step 63 refuses it
+  without reading or migrating its contents and requires a separately reviewed
+  migration plan rather than an in-place rerun.
+- Local host registration was not done in this historical snapshot. Current step
+  63's non-admin runner enrollment applies only to new/rebuilt installations and
+  does not adopt this legacy deployment; current runtime connection has not been
+  reverified.

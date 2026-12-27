@@ -1,45 +1,59 @@
 # Omnigent Linux Deployment
 
 Disposition: active. Source and offline provisioning support are implemented.
-Live service, Caddy packet-path, HTTPS/UI/API, linger and reboot acceptance remain
-operator milestones; no installed or running service is qualified by this document.
+Live service, Caddy packet-path, HTTPS/UI/API and reboot acceptance remain operator
+milestones; no installed or running service is qualified by this document.
 
 Entry point: operator command `sudo ./init.sh 63-omnigent` from the repository
-root. Root orchestrates the baseline Python and Node steps as the deploy user;
-`user-run.sh` is an internal non-root phase, not a second operator entry point.
+root. Root orchestrates the baseline Python and Node steps separately as
+`omnigent` and `omnigent-runner`; `user-run.sh` is an internal service-account
+phase, not a second operator entry point.
 Provider provisioning is specified in `provider-provisioning.md`.
 Agents must never execute privileged provisioning. The automatic local worker
 contract below does not establish live acceptance.
 
 ## Scope And Installation Contract
 
-- Root 63 installs bubblewrap, invokes existing user steps 20 and 35 with the
-  runner-pinned config and a scrubbed `runuser` environment, enables linger, and
-  verifies the real per-user manager. It owns only host prerequisites and
-  infrastructure/policy artifacts. Disabling `omnigent` does not uninstall it.
-- Deploy-user unpinned `uv tool install --upgrade` with copy link mode, existing
-  uv-managed CPython 3.12+, no interpreter download and no forced replacement.
-  Every uv/provider/home/unit/application-state write and the server process stay
-  with that account; root's home and inherited secret environment are not used.
-- A marked systemd **user** unit under `~/.config/systemd/user/`, with the default
-  nvm Node directory in its explicit PATH. Changing that alias requires a rerun.
+- Root 63 installs bubblewrap and creates or strictly validates the locked,
+  nologin system accounts `omnigent` and `omnigent-runner`, each with a private
+  primary group and no supplementary groups. It invokes existing user steps 20
+  and 35 separately for each identity with the pinned config and a scrubbed
+  `runuser` environment. Disabling `omnigent` does not uninstall it.
+- Each identity has its own uv, managed CPython 3.12+, default nvm Node,
+  Omnigent tool and native harnesses. Installation uses unpinned
+  `uv tool install --upgrade`, copy link mode, no interpreter download and no
+  forced replacement. Neither service shares writable tool or application state
+  with the deploy user or the other service.
+- Root owns `/etc/systemd/system/omnigent.service` (`User=omnigent`) and
+  `omnigent-host.service` (`User=omnigent-runner`), enabled for `multi-user.target`.
+  Server state is under `0700` `/var/lib/omnigent`; runner state is under `0700`
+  `/var/lib/omnigent-runner`. Each has `config` and `data` subdirectories selected
+  by `OMNIGENT_CONFIG_HOME` and `OMNIGENT_DATA_DIR`, plus `0600` `config/env`.
+  Runtime directories are `/run/omnigent` and `/run/omnigent-runner`.
+- Both units use `ProtectHome=true`, `NoNewPrivileges=true`, `PrivateTmp=true`,
+  `ProtectSystem=strict`, `UMask=0077` and `ReadWritePaths=` limited to their own
+  home/runtime. Human administration uses root service management; there are no
+  shared read groups or human-home credentials.
 - Compare-before-write, systemd unit verification, reload only on unit change,
-  same-endpoint restart on tool/provider change, and no restart on a no-op rerun.
-- Foreign units/drop-ins/listeners are refused, never adopted or killed. A marked
-  unit from retired user step 45 is adopted only at the same live endpoint.
-  Native harness readiness (tmux 3.3+ and bubblewrap) is separate from web
-  readiness; verify bubblewrap non-privileged with `bwrap --version`.
-- Existing application identity, databases, sessions, provider/user configuration
-  and user extras remain intact, including existing tokens and host ID. No
-  credential generation or live-account password reset.
-- After server readiness, the existing deploy-user boundary authenticates the
-  local worker using `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
-  `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` from the pinned config's adjacent `.env`.
-  These existing seed credentials must match the live Omnigent admin account.
-  It enables the native `omnigent-host` systemd user service for the validated
-  integrated HTTPS endpoint or standalone endpoint, then verifies the worker is
-  connected. Worker ownership is the Omnigent admin identity; execution remains
-  the Linux deploy user. No new capabilities or configuration keys are added.
+  same-endpoint restart on the owning tool/provider/unit change, and no restart
+  on a no-op rerun. Foreign units/drop-ins/listeners are refused, never adopted
+  or killed. Native harness readiness (tmux 3.3+ and bubblewrap) is separate from
+  web readiness; verify bubblewrap non-privileged with `bwrap --version`.
+- This supports new/rebuilt installations only. Existing deploy-user
+  `~/.omnigent` state or legacy user units conflict and refuse before account or
+  service mutation; legacy services, files, databases and registrations are not
+  read, copied, chowned, stopped or repaired. Within the new layout, reruns
+  preserve provider/user extras, runner tokens and host ID. No password reset or
+  account recovery is attempted.
+- After server readiness, the server-side helper alone uses the existing human
+  admin seed from the pinned config's adjacent `.env` to create a non-admin
+  invite. The runner consumes it through a protected handoff as application user
+  `omnigent-runner`, registers and logs in with `issue_refresh: true`, discards
+  its generated one-time password, and stores its ordinary JWT/refresh grant
+  in `/var/lib/omnigent-runner/data/auth_tokens.json`. Valid runner credentials
+  are reused on reruns. The human admin neither owns nor sees this host; runner
+  workflows authenticate as the runner application identity. No new capabilities
+  or configuration keys are added.
 
 ### Native Codex Provisioning
 
@@ -53,7 +67,7 @@ tool-bundled Claude SDK executable with an explicit-path version probe, then
 exposes a symlink at owned selected-nvm `bin/claude`. Missing/incompatible bundles
 and foreign managed-slot occupants or selected-executable shadowing refuse;
 unrelated lower-priority CLIs are retained. No vendor/global install runs. Server and
-worker share the selected-nvm PATH. Native generic anthropic providers set
+runner each use their own selected-nvm PATH. Native generic anthropic providers set
 `base_url` and `apiKeyHelper` in protected invocation settings, never global
 credential config. No first-party login is needed on the credential-ready
 configured path. Live Azure auth headers/model compatibility remain unproven.
@@ -65,7 +79,7 @@ New sessions explicitly select Azure_Claude and its deployment model, or Pi and
 its Kimi shortlist. Offline probes do not qualify native execution, model calls
 or live worker behavior. See `provider-provisioning.md`.
 
-The deploy-user phase uses the installed Omnigent tool interpreter and its
+Each service-account phase uses its own installed Omnigent tool interpreter and its
 `harness_cli_installed("openai")` compatibility gate. Compatible selected-nvm
 Codex installations are retained; otherwise `try_install_harness_cli("openai")`
 installs or upgrades the owned npm package. Omnigent owns supported version
@@ -74,26 +88,30 @@ prefixes are refused without replacement. API and installer failures are fatal.
 A fresh uncached compatibility probe is reported separately from server health
 and connected-worker status; neither authentication nor a model call is tested.
 
-The native worker unit is reconciled only at the same endpoint after ownership
-and foreign-drop-in checks. Its explicit PATH selects the configured nvm Node;
-`EnvironmentFile=-%h/.omnigent/env` reuses the provider renderer's protected
-credentials, with no secrets inline and no duplicate credential store. Native
-Codex consumes Omnigent's provider transport at runtime; provisioning never edits
-global `~/.codex` configuration. Native worker enrollment reloads the user manager
-and restarts the worker on every successful authentication, without resetting
-its host ID, tokens or server. This deliberately repairs stale worker state when
-an earlier run committed tool/provider/unit changes but failed enrollment.
-Unchanged server provisioning still avoids a server restart.
+The root-owned native worker system unit is reconciled only at the same endpoint
+after ownership and foreign-drop-in checks. Its explicit PATH selects the runner's
+configured nvm Node; `EnvironmentFile=-/var/lib/omnigent-runner/config/env` uses
+only the runner provider renderer's protected credentials, with no secrets inline.
+The runner never reads the adjacent `.env`, admin seed or server files: root
+mediates a transient provider-only JSON export from the server identity, consumed
+through the renderer's private `--provider-input` path without changing user dotenv
+parsing or quote/backslash values. Native Codex
+consumes Omnigent's provider transport at runtime; provisioning never edits global
+`~/.codex` configuration. Root reloads systemd only for unit changes and restarts
+the worker only for runner tool/provider/unit changes, preserving endpoint, tokens
+and host ID. Unchanged provisioning avoids either service restarting.
 
-Operator acceptance must verify the printed fresh Codex readiness, the selected
-worker PATH and protected env-file reference, the same host ID/admin ownership
-in the UI, an idempotent rerun, and persistence across reboot. Live native model
-execution remains separate operator qualification, not an offline test claim.
+Operator acceptance must verify the printed fresh Codex readiness for each identity,
+the selected worker PATH and protected env-file reference, stable host ID and
+non-admin `omnigent-runner` application ownership, an idempotent rerun, and
+persistence across reboot. The host is not visible in the human admin's host list.
+Live native model execution remains separate operator qualification, not an offline
+test claim.
 
 The verified foreground entry point is `omni server --host HOST --port PORT`.
 Do not use `omni server --background`: the inspected upstream background helper
-did not forward the requested endpoint. Do not use a root system service, shell
-backgrounding or two servers sharing application state.
+did not forward the requested endpoint. Do not use shell backgrounding or two
+servers sharing application state.
 
 ## Endpoint Selection
 
@@ -142,17 +160,18 @@ Source restrictions, when required, are separate operator-applied policy.
    sudo ./init.sh 63-omnigent
    ```
 
-   Expected: bubblewrap and version-pinned user prerequisites are present, linger
-   is enabled, and the real deploy-user manager activates the marked unit.
-   After server readiness, automatic local worker enrollment enables the native
-   host user service and verifies its connection.
+   Expected: bubblewrap and per-identity version-pinned prerequisites are present,
+   both root-owned system units are enabled, and the server is active. After server
+   readiness, automatic non-admin runner enrollment starts the native host system
+   service and verifies its connection using runner credentials.
    Standalone never calls route or firewall registration CLIs.
 
-3. Expected result: an active marked unit listening on `127.0.0.1:6767`. Verify:
+3. Expected result: active system units with the server listening on
+   `127.0.0.1:6767`. Verify:
 
    ```bash
-   systemctl --user is-active omnigent.service
-   systemctl --user is-active omnigent-host.service
+   systemctl is-active omnigent.service
+   systemctl is-active omnigent-host.service
    ss -ltnp 'sport = :6767'
    curl --fail http://127.0.0.1:6767/
    ```
@@ -248,8 +267,8 @@ verified. A publicly delegated challenge name does not itself establish access.
    fresh host without central Caddy defers registry activation; integrated mode
    requires running central Caddy and its fresh sanitized topology.
 
-   Step 63 validates config, prerequisites, user manager, owned unit state,
-   active endpoint and current listeners before registration. It freshly inspects
+   Step 63 validates config, prerequisites, owned system-unit state, active
+   endpoint and current listeners before registration. It freshly inspects
    topology and compare-before-writes non-secret 0600 policies under root-owned
    `/var/lib/bootstrap-omnigent/`. The firewall policy has owner `bootstrap`,
    purpose `caddy_host_backend`, the selected TCP port and Caddy interface, and
@@ -277,13 +296,13 @@ verified. A publicly delegated challenge name does not itself establish access.
    refuses that identity, so operator review and staged migration to a new identity
    are required rather than another same-identity registration attempt.
 
-4. Only after that gate does the deploy-user phase install/upgrade Omnigent,
-   render providers and manage the unit. It repeats the complete gate before
-   tool/provider/unit mutation and immediately before start/restart; integrated
-   `ExecStartPre` retains the non-privileged app-firewall/route portion for systemd
-   recovery, login and boot. Root-only UFW inspection is intentionally not delegated
-   to the deploy user; a missing UFW allowance fails closed at the packet path.
-   Cached snapshots
+4. Only after that gate do the separate server and runner phases install/upgrade
+   Omnigent, render their own providers and let root manage their system units.
+   Root repeats the complete gate before tool/provider/unit mutation and immediately
+   before server restart; integrated `ExecStartPre` uses systemd's `+` prefix to
+   rerun the root-only app-firewall/route gate for recovery and boot. Root-only UFW
+   inspection is not delegated to either service account; a missing UFW allowance
+   fails closed at the packet path. Cached snapshots
    and CLI installation do not authorize activation. The listener must exactly
    match the selected numeric address before and after activation; wildcard, IPv6
    and additional sockets are refused.
@@ -293,7 +312,7 @@ verified. A publicly delegated challenge name does not itself establish access.
    ```bash
    firewall-rule inspect omnigent --json
    caddy-route list --json
-   systemctl --user is-active omnigent.service
+   systemctl is-active omnigent.service
    ss -ltnp 'sport = :6767'
    ```
 
@@ -313,9 +332,9 @@ Omnigent stops.
 For each migration:
 
 1. Operator applies terminal denial to the old route (`caddy-route deny OLD_APP`),
-   then stops Omnigent (`systemctl --user stop omnigent.service` as the deploy
-   user), closing upgraded sessions. To roll back exposure, deny the new route
-   before stopping its backend as well.
+   then stops Omnigent (`sudo systemctl stop omnigent.service`), closing upgraded
+   sessions. To roll back exposure, deny the new route before stopping its backend
+   as well.
 2. Update endpoint/FQDN and new app config.
 3. Run `sudo ./init.sh 63-omnigent` from the repository root. It registers the new
    root-owned protection and private route before activation, retaining old
@@ -328,12 +347,11 @@ not a lifecycle lease; there is no activation-state database.
 
 ## Persistence And Acceptance
 
-Root 63 enables linger and verifies the real per-user manager before activation;
-a missing/unusable manager is a hard failure, never a reason to create a system
-service. The deploy user can verify `loginctl show-user "$USER" -p Linger` and
-`systemctl --user status omnigent.service`. Boot persistence requires a separate
-operator reboot test. The unit intentionally has no `After=network-online.target`;
-`Restart=on-failure` provides retry, not a readiness claim.
+Root 63 enables both system units for `multi-user.target`; no lingering user
+manager is used. Non-privileged status checks are `systemctl status
+omnigent.service` and `systemctl status omnigent-host.service`. Boot persistence
+requires a separate operator reboot test. The units use `After=`/`Wants=` for
+`network-online.target`; `Restart=on-failure` provides retry, not readiness proof.
 
 Offline entry point (ordinary user, never sudo):
 
@@ -343,22 +361,25 @@ bash init.d/63-omnigent/tests/test-provisioning.sh
 
 Use the existing regression suite and syntax/lint checks for the worker change;
 they do not qualify a live service. From the repository root, the operator runs
-`sudo ./init.sh 63-omnigent`, then reruns the same command. As the deploy user,
-check `systemctl --user is-active omnigent-host.service`. In the Omnigent admin
-UI, confirm the local worker is connected under that admin account and remains
-the same host after the rerun, rather than a duplicate registration. Integrated
-enrollment must use the validated HTTPS endpoint; standalone uses its selected
-loopback endpoint. A running unit alone is not proof of a connected worker.
-Live step/rerun and UI confirmation remain unperformed operator acceptance.
+`sudo ./init.sh 63-omnigent`, then reruns the same command. Check
+`systemctl is-active omnigent.service` and `systemctl is-active
+omnigent-host.service`; the rerun must retain the same runner-owned host and
+create no duplicate registration or invite. The human admin UI does not list this
+host because it belongs exclusively to non-admin application user
+`omnigent-runner`. Provisioning verifies connection with that runner's JWT/refresh
+grant, not administrator credentials. Integrated enrollment uses the validated
+HTTPS endpoint; standalone uses its selected loopback endpoint. A running unit
+alone is not proof of a connected worker. Live step/rerun and ownership/connection
+confirmation remain unperformed operator acceptance.
 
 For native Claude/Pi acceptance, the operator runs the same step 63 command and
 reruns it from the repository root. Expected: `claude-native` readiness for
 credential-ready Azure_Claude, a compatible owned SDK target exposed at the
-selected-nvm `bin/claude`, the same selected-nvm PATH in server and worker, and
-the same connected worker after rerun. As the deploy user, inspect the link and
-unit PATH without printing credentials. In the UI, create new native Claude
-sessions explicitly selecting Azure_Claude/model and Pi sessions selecting the
-Kimi shortlist; confirm Pi does not fall back to Claude and the configured
+selected-nvm `bin/claude`, each service's own selected-nvm PATH, and the same
+connected runner-owned host after rerun. As root, inspect the per-identity links
+and unit PATHs without printing credentials. New runner-owned native Claude
+sessions explicitly select Azure_Claude/model and Pi sessions select the Kimi
+shortlist; confirm Pi does not fall back to Claude and the configured
 credential-ready path does not require first-party login. These checks are
 distinct from the SDK agent. Actual model calls must separately qualify Azure
 authentication headers and deployment-model compatibility; neither is proven.

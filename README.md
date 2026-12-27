@@ -32,46 +32,54 @@ After both tiers finish, individual apps (e.g. `apps/<app>/` in
 their own repository) take over and run their own `init.sh` as the
 deploy user.
 
-### Omnigent User Server
+### Omnigent System Services
 
 The independent `omnigent` capability selects root-tier `init.d/63-omnigent`.
 From the repository root, the operator runs `sudo ./init.sh 63-omnigent`. Root
-installs bubblewrap, resolves the deploy account, invokes the existing
-`20-python` and `35-node` user steps through a scrubbed `runuser` boundary,
-enables linger, and verifies the real per-user systemd manager. Omnigent, uv,
-providers, home-directory files, the marked user unit and server process always
-run as the deploy user, never as root.
+creates or strictly validates locked, nologin system accounts `omnigent` and
+`omnigent-runner`, installs bubblewrap, and invokes existing `20-python` and
+`35-node` steps separately for each identity through a scrubbed `runuser` boundary.
+Each account has its own uv, Python, Node, Omnigent tool and native harnesses.
 
-After server readiness, the same deploy-user boundary automatically authenticates
-the local worker using the existing `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
-`OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` in the pinned config's adjacent `.env`.
-These seed credentials must match the live Omnigent admin account; provisioning
-does not reset its password. It preserves existing tokens and host ID, enables
-the native `omnigent-host` user service against the validated integrated HTTPS
-endpoint or standalone endpoint, and verifies that the worker is connected.
-The worker belongs to the Omnigent admin identity but executes as the Linux
-deploy user. No new capability or configuration key is needed.
+Root enables `omnigent.service` as `User=omnigent` and `omnigent-host.service` as
+`User=omnigent-runner`. Their private `0700` homes are `/var/lib/omnigent` and
+`/var/lib/omnigent-runner`, each with `config`, `data` and protected `config/env`.
+The hardened system units use `ProtectHome=true`, `NoNewPrivileges=true`,
+`PrivateTmp=true`, `ProtectSystem=strict` and own-path-only `ReadWritePaths=`.
+No deploy-user units, shared `~/.omnigent` state or lingering user manager are used.
+Legacy deploy-user state or units refuse without migration or changes to old state.
 
-The deploy-user phase also provisions the owned selected-nvm native Codex CLI
-through Omnigent's installation API, retaining compatible versions and refusing
-foreign executable replacement. A fresh uncached Codex compatibility check is
-separate from server health and worker connectivity. The native worker reuses
-the provider renderer's protected env file, with no credentials inline or global
-`~/.codex` edits, and restarts on each successful enrollment to repair stale
-state after failed attempts. Unchanged server provisioning avoids a server restart. See
+After server readiness, the server-side helper uses the existing human admin seed
+from the pinned config's adjacent `.env` only to create a non-admin invite. The
+runner registers dedicated application account `omnigent-runner`, logs in with
+`issue_refresh: true`, discards its one-time password, and stores its JWT/refresh
+grant in its private `data/auth_tokens.json`. Valid credentials and host ID are
+reused. Root starts the host system service for the validated integrated HTTPS or
+standalone endpoint and verifies connection using only runner credentials. The
+human admin neither owns nor sees this host. No new capability or configuration
+key is needed.
+
+Each service phase also provisions its own selected-nvm native Codex CLI through
+Omnigent's installation API, retaining compatible versions and refusing foreign
+executable replacement. A fresh uncached Codex compatibility check is separate
+from server health and worker connectivity. The native worker uses only its
+renderer-owned protected env file, with no inline credentials, admin/unrelated
+secrets or global `~/.codex` edits. Root restarts only the service whose
+tool/provider/unit changed; unchanged reruns do not restart either service. See
 [`omnigent/linux-deployment.md`](omnigent/linux-deployment.md#native-codex-provisioning)
 for the contract and remaining operator acceptance.
 
-The step upgrades the unpinned PyPI tool with uv, copy link mode, managed
-CPython 3.12+, and no interpreter downloads or forced replacement. The unit uses
-the default nvm Node in its explicit PATH; changing that alias requires a rerun.
+The step upgrades each identity's unpinned PyPI tool with uv, copy link mode,
+managed CPython 3.12+, and no interpreter downloads or forced replacement. Each
+unit uses its own default nvm Node in its explicit PATH; changing either alias
+requires a rerun.
 Standalone mode binds `127.0.0.1:6767`; legacy wildcard/LAN binds are refused.
 Optional `omnigent.caddy` configuration selects a native-TCP backend on the
 freshly probed default-bridge gateway. Integrated execution validates and
 registers the exact Caddy-only firewall policy first, a narrow marked UFW
 Caddy-to-backend allowance and one private route without Caddy source-IP limiting
-second, then rechecks protection before installation and every start/restart. The
-non-privileged app-firewall/route portion of that gate remains in `ExecStartPre`.
+second, then rechecks protection before installation and server restart. The
+integrated unit's root-only `ExecStartPre` repeats the app-firewall/route gate.
 Integrated runs print the exact public DNS-01 CNAME and existing acme-dns target,
 then report whether a public resolver confirms it. Missing or unverifiable DNS
 produces an explicit certificate warning without stopping the private service;
@@ -87,8 +95,8 @@ central-Caddy startup, DNS/NetBird configuration, live acceptance and explicit
 migration denial remain operator actions. Run `sudo ./init.sh 62-firewall-rule`
 before `63-omnigent` when the shared foundation has not yet been provisioned. See
 [Linux deployment](omnigent/linux-deployment.md) for prerequisites, migration and
-rollback ordering. Missing prerequisites, user bus, discovery, protection,
-foreign unit or conflicting listener fails before activation. Native harness
+rollback ordering. Missing prerequisites, discovery, protection, foreign system
+unit/drop-in or conflicting listener fails before activation. Native harness
 readiness (tmux 3.3+, bubblewrap) is reported separately from service state.
 Offline tests: `bash init.d/63-omnigent/tests/test-provisioning.sh`.
 
@@ -100,8 +108,8 @@ The helper validates the owned Omnigent tool's Claude SDK bundle by explicit-pat
 version probe, then exposes its executable by symlink at owned selected-nvm
 `bin/claude`. Foreign managed-slot occupants, selected-executable shadowing and
 missing/incompatible bundles refuse; unrelated lower-priority CLIs are retained;
-no vendor/global Claude installer runs. Server and worker use the same PATH.
-Native generic anthropic providers use `base_url` and `apiKeyHelper` in protected
+no vendor/global Claude installer runs. Server and runner use separate selected-nvm
+PATHs and tool state. Native generic anthropic providers use `base_url` and `apiKeyHelper` in protected
 invocation settings, not global credential config. No first-party login is needed
 on the credential-ready configured path. Live Azure auth headers and model
 compatibility are not proven.
@@ -111,14 +119,14 @@ Approved scoped defaults keep `Azure_AI: default: true`, set Azure_Claude's
 Claude. The main native Claude picker is distinct from the `claude-sdk` agent.
 Create new sessions explicitly selecting `Azure_Claude` and its deployment model,
 or Pi and its Kimi shortlist. Required GPT and unconditional Codex provisioning
-are unchanged. Operator step 63 and an idempotent rerun must verify the owned
-link, shared PATH, same connected worker and these explicit new-session choices;
-actual Pi/Claude model calls remain separate operator acceptance. See
-`omnigent/provider-provisioning.md`.
+are unchanged. Operator step 63 and an idempotent rerun must verify the per-identity
+links/PATHs, same connected non-admin runner-owned worker and these explicit
+new-session choices; actual Pi/Claude model calls remain separate operator
+acceptance. See `omnigent/provider-provisioning.md`.
 Syntax/lint and this existing regression suite are offline checks only. Agents
 never run privileged provisioning; the operator must run step 63 and rerun it,
-then confirm the same connected local worker in the admin UI. Live acceptance
-has not been established by these checks.
+then verify runner-owned connection and that the human admin UI does not list the
+host. Live acceptance has not been established by these checks.
 
 ### Python tooling (20-python, 22-python-dev)
 
@@ -564,7 +572,7 @@ prerequisites fails before any step runs.
 | `dev` | 06-playwright-deps, user-tier 22-python-dev, 25-go, 39-playwright, 97-gh-auth-instructions, 98-npm-shared + 99-go-shared | `false` |
 | `public` | 54-crowdsec | `false` |
 | `cluster` | 65-bmcluster (preparation only; no Docker/Go dependency) | `false` |
-| `omnigent` | root-tier 63-omnigent (prerequisites, integrated registration, deploy-user uv tool + systemd user service) | `false` |
+| `omnigent` | root-tier 63-omnigent (prerequisites, integrated registration, isolated per-service uv tools + systemd system services) | `false` |
 | `woodpecker` | RETIRED — 45-woodpecker-local.disabled (local agent runs as deploy user via ci repo) | `false` |
 
 Always-run root-tier steps (no `.requires`): 01-hostname, 02-apt, 05-packages, 10-user,
@@ -891,7 +899,7 @@ bootstrap/
 │   ├── 59-gh-cli/                    # GitHub CLI from the official signed APT repository
 │   ├── 60-caddy/                     # single /opt/infra host Compose project, root:admins
 │   ├── 62-firewall-rule/             # root-owned app policy registry and owned inet nftables protection
-│   ├── 63-omnigent/                  # root orchestration + deploy-user Omnigent service (omnigent-gated)
+│   ├── 63-omnigent/                  # root orchestration + isolated Omnigent server/runner system services (omnigent-gated)
 │   └── 65-bmcluster/                 # signed prebuilt release, locked account, disabled unit (cluster-gated)
 ├── user/                   # USER-tier — runs as the deploy user, not as root
 │   ├── init.sh                       # user-tier runner — refuses root

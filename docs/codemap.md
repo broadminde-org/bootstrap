@@ -60,13 +60,13 @@ flowchart LR
         R6 --> R7["40 profile"] --> R9["50 Docker"]
         R9 --> R10["51 SSH hardening"] --> R11["52 ufw"] --> R12["53 fail2ban"]
         R12 --> R13["54 CrowdSec"] --> R14["55 lazydocker"] --> R15["56 SSH client"]
-        R15 --> R16["57 KVM"] --> R17["58 mDNS"] --> R18["59 gh cli"] --> RC["60 Caddy"] --> RF["62 firewall-rule"] --> R19["65 bmcluster (opt-in)"]
+        R15 --> R16["57 KVM"] --> R17["58 mDNS"] --> R18["59 gh cli"] --> RC["60 Caddy"] --> RF["62 firewall-rule"] --> RO["63 Omnigent isolated system services (opt-in)"] --> R19["65 bmcluster (opt-in)"]
     end
     subgraph User["User tier"]
         U1["10 llmdocs"] --> U2["12 bashrc"] --> U3["15 direnv"] --> U4["20 Python"]
         U4 --> U22["22 Python dev: Ruff (dev)"] --> U5["25 Go"] --> U6["30 scripts"] --> U7["35 Node"] --> U8["36 Kilo"]
         U8 --> U9["37 Kilo settings"] --> U10["38 Woodpecker CLI"] --> U11["39 Playwright"] --> U12["40 npx skills"]
-        U12 --> U45["45 Omnigent (opt-in)"] --> U13["60 Caddy context"] --> U14["97 gh auth instructions"] --> U15["98 npm shared"] --> U16["99 Go shared"]
+        U12 --> U13["60 Caddy context"] --> U14["97 gh auth instructions"] --> U15["98 npm shared"] --> U16["99 Go shared"]
     end
     Root -->|"log in as deploy user"| User
     User --> Apps["App repos / Woodpecker jobs"]
@@ -88,7 +88,7 @@ an exact signed-release tag whenever `cluster` is enabled.
 | `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
 | `public` | `init.d/54-crowdsec`; also enables CrowdSec integration in `60-caddy` when present |
 | `cluster` | `init.d/65-bmcluster` (no Docker/dev prerequisite; preparation only) |
-| `omnigent` | root `init.d/63-omnigent` (independent opt-in; prerequisite orchestration, integrated registration, deploy-user uv tool + user service) |
+| `omnigent` | root `init.d/63-omnigent` (independent opt-in; prerequisite orchestration, integrated registration, isolated per-service uv tools + system services) |
 | `woodpecker` | RETIRED — `init.d/45-woodpecker-local.disabled` (local agent runs as deploy user via ci repo) |
 
 Steps that act on the deploy account (`20-groups`, `30-passwordless-sudo`,
@@ -134,7 +134,7 @@ tools installed; unconditional `20-python` still ensures uv and managed CPython.
 | `59-gh-cli` | Installs GitHub CLI from the official signed Debian repository; authentication remains a separate per-user operation. |
 | `60-caddy` | Requires `docker` and `caddy`; owns the root:admins host project `infra` at `/opt/infra/compose.yaml`, Caddy files, assets and `/usr/local/bin/caddy-route`. Consumes edge from 50 and preserves Caddy's subnet-plus-two reservation. Never starts stopped Caddy; private-state recovery remains operator-only. |
 | `62-firewall-rule` | Always installs root-owned app policy tooling. With running central Caddy or an existing registry, derives/preserves caller identity, initializes only a fresh complete-absent registry, reconciles the dedicated inet nftables app table, enables the reconciliation timer/status socket and verifies convergence. Exact known NetBird `wt0` external-chain ACCEPTs are compatible under the operator-accepted NetBird-ACL trust model (including the broad INPUT bypass); other foreign drift refuses. Fresh non-Caddy hosts defer activation; existing identities and incomplete state refuse. Never owns Docker/UFW/NetBird tables. Convergence is not backend activation or packet-path proof. |
-| `63-omnigent` | Requires only `omnigent`; installs bubblewrap, invokes user 20/35 as the resolved deploy user with the pinned config and scrubbed environment, enables linger, and verifies the real user manager. Integrated mode validates/registers exact Caddy-only app-firewall protection plus a narrow marked UFW Caddy-to-backend allowance before one private route without Caddy source-IP limiting and a fresh root gate, prints and publicly verifies the required DNS-01 CNAME without exposing acme-dns credentials, and warns on missing/unverifiable delegation while Caddy retries issuance. Standalone performs no registration. The deploy-user phase upgrades unpinned PyPI Omnigent with managed CPython 3.12+, no downloads/force and copy link mode, renders providers, manages the marked user unit, repeats the gate before start/restart and in `ExecStartPre`, and verifies exact listeners. Partial registrations are preserved; tombstones, foreign units/listeners and active endpoint migration refuse. Same-endpoint no-op reruns do not restart. See `omnigent/linux-deployment.md`. |
+| `63-omnigent` | Requires only `omnigent`; creates/validates locked, nologin `omnigent` and `omnigent-runner` system accounts with private groups and separate `0700` `/var/lib/omnigent{,-runner}` homes. Invokes user 20/35 separately per identity with pinned config and scrubbed environment, installs bubblewrap, and provisions independent uv/Python/Node/Omnigent/harness state. Root owns hardened `omnigent.service` (`User=omnigent`) and `omnigent-host.service` (`User=omnigent-runner`) with private `config`/`data` paths. Legacy deploy-user state/user units and foreign system units/listeners refuse without migration or adoption. The server-only admin seed creates a non-admin invite; the runner registers application account `omnigent-runner`, stores its own JWT/refresh grant, and owns the host invisibly to the human admin. Integrated mode validates/registers exact Caddy-only app-firewall protection plus a narrow marked UFW allowance before one ungated private route and fresh root gates, and reports public DNS-01 delegation without exposing credentials. Standalone performs no registration. Partial registrations are preserved; tombstones and active endpoint migration refuse. Reruns preserve tokens/host ID and restart only an owning changed service. See `omnigent/linux-deployment.md`. |
 | `65-bmcluster` | Requires `cluster`; verifies a pinned amd64/arm64 prebuilt binary with an out-of-band Ed25519 key, signed manifest and SHA-256 checksum before preparing a locked account, private state parent, root-owned binary, disabled systemd service and operator socket, denied SSH command, and UFW deny. Never creates membership or activates admission. See `docs/cluster.md`. |
 
 Steps 53 and 54 also expose operator-only `--ban-policy-only` modes. Step 53
