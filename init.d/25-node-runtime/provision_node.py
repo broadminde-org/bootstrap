@@ -71,15 +71,25 @@ def select_version(index: object, request: str, arch: str) -> str:
         if not isinstance(entry, dict):
             raise TypeError("Invalid official Node index entry")
         version = entry.get("version")
-        if not isinstance(version, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", version):
-            raise ValueError("Invalid stable Node version in official index")
-        version = version[1:]
+        match = (
+            re.fullmatch(
+                r"v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+                version,
+            )
+            if isinstance(version, str)
+            else None
+        )
+        if match is None:
+            raise ValueError("Invalid Node version in official index")
         files = entry.get("files")
         lts = entry.get("lts")
         if not isinstance(files, list) or not (
             lts is False or isinstance(lts, str) and bool(lts)
         ):
             raise ValueError("Invalid Node platform/LTS metadata")
+        if match[2] is not None:
+            continue
+        version = match[1]
         if f"linux-{arch}" not in files:
             continue
         if request == "latest" and lts is False:

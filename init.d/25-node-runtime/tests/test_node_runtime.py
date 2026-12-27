@@ -158,6 +158,34 @@ class NodeRuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             node.select_version(self.index, "999", "x64")
 
+    def test_official_prereleases_are_skipped_in_mixed_index(self):
+        self.index.insert(0, index_entry("27.0.0-alpha.0.5.0", False))
+        self.index.insert(1, index_entry("22.10.0-rc.1", "Test"))
+        for request, expected in (("latest", "22.9.1"), ("22", "22.9.1")):
+            with self.subTest(request=request):
+                self.assertEqual(
+                    node.select_version(self.index, request, "x64"), expected
+                )
+        for request in ("27", "22.10", "27.0.0", "27.0.0-alpha.0.5.0"):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                node.select_version(self.index, request, "x64")
+        selected = node.provision("latest", self.root)
+        self.assertEqual(selected["version"], "22.9.1")
+        self.assertFalse(any("alpha" in url or "rc.1" in url for url in self.downloads))
+
+    def test_malformed_versions_and_prerelease_metadata_still_refuse(self):
+        invalid = [
+            index_entry("garbage", False),
+            index_entry("27.0.0-", False),
+            index_entry("27.0.0-alpha..1", False),
+            index_entry("27.0.0-alpha.1", True),
+            index_entry("27.0.0-alpha.1", False, files="linux-x64"),
+            {"version": None, "lts": False, "files": ["linux-x64"]},
+        ]
+        for entry in invalid:
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                node.select_version([entry, *self.index], "latest", "x64")
+
     def test_invalid_index_and_requests(self):
         for index in (
             {},
