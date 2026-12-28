@@ -93,18 +93,22 @@ uses root-owned `0600` `server.environment`/`runner.environment` under
 `/var/lib/bootstrap-omnigent`, projected from the same trusted root inputs rather
 than service-writable files. Integrated root `+ExecStartPre` uses isolated system
 Python (`-I`), never a service-controlled environment file.
-Input snapshots and invite handoffs use identity-bound exit cleanup; unexpected
+Input snapshots and enrollment credential handoffs use identity-bound exit cleanup; unexpected
 leftovers require operator review, not automatic overwrite. Root environment
 files and application config/token state persist independently.
-After server readiness, the server-side helper uses its private admin-seed input
-only to create a non-admin invite. The
-runner registers dedicated application account `omnigent-runner`, logs in with
-`issue_refresh: true`, discards its one-time password, and stores its JWT/refresh
-grant in its private `data/auth_tokens.json`. Valid credentials and host ID are
-reused. Root starts the host system service for the validated integrated HTTPS or
-standalone endpoint and verifies connection using only runner credentials. The
-human admin neither owns nor sees this host. No new capability or configuration
-key is needed.
+After server readiness, root separately projects only the existing admin-seed
+username/password into a runner-owned `0600` transient enrollment handoff. The
+helper logs in to the intended existing human application account (`luke` when
+configured) with `issue_refresh: true`, without creating invites or accounts.
+The password is never persisted in runner configuration or passed in argv/logs;
+the handoff is removed before host startup. The human JWT/refresh grant and its
+admin authority persist in private `data/auth_tokens.json`, expressly approved
+by the user. Native children receive no enrollment password or admin seed env.
+Matching grants and host ID are reused; existing cross-owner state refuses and
+requires reviewed operator migration, never automatic reset/deletion. The Linux
+service/session/child identity remains `omnigent-runner`. Connection verification
+uses the human grant but does not prove normal web UI visibility/selectability;
+see `omnigent/host-model.md#host-access-contract` for manual acceptance.
 
 Each service phase also provisions its own private-prefix native Codex CLI through
 Omnigent's installation API, retaining compatible versions and refusing foreign
@@ -175,19 +179,30 @@ invocation settings, not global credential config. No first-party login is neede
 on the credential-ready configured path. Live Azure auth headers and model
 compatibility are not proven.
 
+Step 63 also enforces a fixed server-wide `enforce_sandbox` baseline:
+`linux_bwrap`, `allow_network: true`, persistent `write_paths: ['.']`, and empty
+extra `read_paths`/`env_passthrough`. It preserves unrelated config/providers and
+policies and explicitly passes the rendered file to `omni server --config`.
+The upstream merge retains other sandbox options; native internal grants,
+default read visibility and supervisor/in-process MCP execution are separate
+limits. No egress restrictions are added, but direct adapter network access is
+not guaranteed. See [sandbox semantics and operator acceptance](omnigent/linux-deployment.md#mandatory-server-sandbox-baseline).
+
 Approved scoped defaults keep `Azure_AI: default: true`, set Azure_Claude's
 `default: anthropic` and Azure_Kimi's `default: pi`; Pi must not fall back to
 Claude. The main native Claude picker is distinct from the `claude-sdk` agent.
 Create new sessions explicitly selecting `Azure_Claude` and its deployment model,
 or Pi and its Kimi shortlist. Required GPT and unconditional Codex provisioning
 are unchanged. Operator step 63 and an idempotent rerun must verify the per-identity
-links/PATHs, same connected non-admin runner-owned worker and these explicit
+links/PATHs, same connected human-owned local worker and these explicit
 new-session choices; actual Pi/Claude model calls remain separate operator
 acceptance. See `omnigent/provider-provisioning.md`.
 Syntax/lint and this existing regression suite are offline checks only. Agents
 never run privileged provisioning; the operator must run step 63 and rerun it,
-then verify runner-owned connection and that the human admin UI does not list the
-host. Live acceptance has not been established by these checks.
+then verify connection, visibility/selectability in the intended human account's
+UI, and a session on the local host as Linux user `omnigent-runner`. Current
+runner-only enrollment does not meet that acceptance; rerunning it will not repair
+UI access. Live acceptance has not been established by these checks.
 
 ### Python tooling (20-python, 22-python-dev)
 

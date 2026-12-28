@@ -12,6 +12,17 @@ bootstrap init.d system, starting with the Azure `gpt-6.1-sol` provider and
 extending to Ollama and other local/network OpenAI-compatible endpoints.
 Kilo-as-harness is deferred (needs its own session).
 
+## Server Sandbox Baseline (0.27.0)
+
+The production renderer now also reconciles a mandatory server-wide
+`policies.admin__bootstrap_sandbox` function entry independently of provider
+selection. The system unit explicitly supplies the rendered `--config` file:
+provider config-home discovery alone does not load server default policies.
+Provider/inference ownership and private environment projection are unchanged;
+runner snapshots do not acquire a local policy. No new bootstrap deployment keys
+are introduced. See [the exact baseline, merge limits and operator checks](linux-deployment.md#mandatory-server-sandbox-baseline).
+Installed parser/transform tests are not live native enforcement qualification.
+
 ## Verified Ground Truth (0.26.0)
 
 - **File**: `$OMNIGENT_CONFIG_HOME/config.yaml`, else `~/.omnigent/config.yaml`.
@@ -281,9 +292,13 @@ transient `config/.bootstrap-input.json` snapshots. The server snapshot alone ma
 the paired existing admin seeds; the runner snapshot contains provider values
 only and rejects direct/aliased admin references. Neither service receives the
 host config path, full `.env` or ambient unrelated secrets. The runner never reads
-the adjacent `.env`, admin seed or server files.
+the adjacent `.env` or server files. A separate root-projected `0600` transient
+handoff exposes only the configured existing human username/password to the
+enrollment helper, never provider renderers or native-child environments. The
+human JWT/refresh grant and admin authority intentionally persist in runner
+`data/auth_tokens.json`, expressly approved by the user; the password does not.
 
-Snapshots and invite handoffs use inode-bound exit cleanup. Unexpected existing
+Snapshots and enrollment credential handoffs use inode-bound exit cleanup. Unexpected existing
 handoffs after an interruption require operator review, not automatic overwrite.
 Root environment files and application config/token state persist independently.
 
@@ -349,8 +364,8 @@ root 63 invokes it separately as each service identity through a scrubbed bounda
    restart even without current-run installation changes. An unchanged
    health-qualified rerun preserves runner tokens/host ID, creates no invite and
    restarts neither service.
-   Server-side invite enrollment consumes only private `--server-input`, never a
-   human-home `.env`; runner registration/connection use only runner credentials.
+    Human-account login consumes only a protected root-projected credential handoff,
+    never a human-home `.env`; connection uses the approved human refresh grant.
 
 No new runtime capability or version key is introduced: existing `omnigent` and
 `versions.uv/python/node` select this work. Host confs and `.env` are operator-owned
@@ -366,7 +381,7 @@ sudo ./init.sh 63-omnigent
 ```
 
 Expected: validated selections precede application provisioning; the unchanged
-rerun retains both services and the same connected non-admin runner-owned host
+rerun retains both services and the same connected human-owned local host
 without restarts/invites. A full root run orders 15 before 25 before 63; resume
 `--from 25` omits 15, and single 63 installs neither prerequisite. No automatic
 cleanup, account reset, database move or route deregistration is allowed. See

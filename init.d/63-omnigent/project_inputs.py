@@ -377,6 +377,9 @@ def main() -> None:
     parser.add_argument("--runner-output")
     parser.add_argument("--server-env-output")
     parser.add_argument("--runner-env-output")
+    parser.add_argument("--enrollment-output")
+    parser.add_argument("--enrollment-inode")
+    parser.add_argument("--enrollment-username", action="store_true")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     if args.check:
@@ -397,6 +400,18 @@ def main() -> None:
             contextlib.redirect_stderr(io.StringIO()),
         ):
             server, runner = project(args.bootstrap_conf)
+            credentials = server["environment"]
+            username = credentials.get("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME", "").strip().lower()
+            password = credentials.get("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", "")
+            if (args.enrollment_output or args.enrollment_username) and (not username or not password):
+                raise InputError("Existing human account credentials are required.")
+            if args.enrollment_output:
+                descriptor = open_private(args.enrollment_output, write=True)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    metadata = os.fstat(handle.fileno())
+                    if args.enrollment_inode != f"{metadata.st_dev}:{metadata.st_ino}":
+                        raise InputError("Enrollment handoff inode changed.")
+                    json.dump({"username": username, "password": password}, handle)
             if not args.check:
                 write_snapshots(
                     server,
@@ -410,6 +425,8 @@ def main() -> None:
         parser.exit(1, "ERROR: Private service input projection failed validation.\n")
     except SystemExit:
         parser.exit(1, "ERROR: Private service input projection failed validation.\n")
+    if args.enrollment_username:
+        print(username)
 
 
 if __name__ == "__main__":

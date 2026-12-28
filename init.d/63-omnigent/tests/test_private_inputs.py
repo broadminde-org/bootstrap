@@ -18,7 +18,6 @@ import yaml
 STEP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(STEP))
 
-import enroll_host as enrollment
 import project_inputs as inputs
 import render_config as renderer
 
@@ -332,32 +331,57 @@ class PrivateInputTests(unittest.TestCase):
         self.assertEqual(
             rendered["providers"], runner["configuration"]["omnigent"]["providers"]
         )
+        self.assertNotIn("policies", rendered)
 
-    def test_invite_validates_snapshot_before_service_import_or_http(self):
-        _, runner = self.write()
-        with self.assertRaises(inputs.InputError):
-            enrollment.create_invite("https://example.invalid", str(self.paths[1]))
-        self.paths[0].write_text(json.dumps({**runner, "role": "server"}))
-        with self.assertRaises(enrollment.EnrollmentError):
-            enrollment.create_invite("https://example.invalid", str(self.paths[0]))
-
-    def test_invite_uses_server_snapshot_without_host_inputs(self):
+    def test_server_snapshot_enforces_sandbox_even_without_admin_seed(self):
         self.write()
-        self.conf.rename(self.root / "unavailable.yml")
-        (self.root / ".env").rename(self.root / "unavailable.env")
-        # Stop at the HTTP boundary: no client or real request is created.
-        with (
-            patch.object(
-                enrollment.httpx,
-                "Client",
-                side_effect=RuntimeError("offline HTTP boundary"),
-            ) as client,
-            self.assertRaisesRegex(RuntimeError, "offline HTTP boundary"),
-        ):
-            enrollment.create_invite("https://example.invalid", str(self.paths[0]))
-        client.assert_called_once_with(
-            base_url="https://example.invalid", timeout=5, trust_env=False
-        )
+        directory = self.paths[0].parent
+        argv = ["render_config.py", "--service-input", str(self.paths[0]),
+                "--config", str(directory / "config.yaml"),
+                "--env-file", str(directory / "env"),
+                "--state", str(directory / "state"), "--no-admin-seed"]
+        with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            renderer.main()
+        rendered = yaml.safe_load((directory / "config.yaml").read_text())
+        self.assertEqual(rendered["policies"][renderer.SANDBOX_POLICY_NAME],
+                         renderer.SANDBOX_POLICY)
+        self.assertNotIn("ADMIN", (directory / "env").read_text())
+
+    def test_human_credentials_projected_only_to_separate_protected_handoff(self):
+        handoff = self.paths[1].parent / ".runner-invite"
+        handoff.touch(mode=0o600)
+        metadata = handoff.stat()
+        inode = f"{metadata.st_dev}:{metadata.st_ino}"
+        result = subprocess.run([
+            "/usr/bin/python3", str(STEP / "project_inputs.py"), "--check",
+            "--bootstrap-conf", str(self.conf), "--enrollment-output", str(handoff),
+            "--enrollment-inode", inode,
+        ], capture_output=True, text=True, env={}, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(json.loads(handoff.read_text()), {
+            "username": "synthetic-admin", "password": "synthetic-password",
+        })
+        original = handoff.read_bytes()
+        mismatch = subprocess.run([
+            "/usr/bin/python3", str(STEP / "project_inputs.py"), "--check",
+            "--bootstrap-conf", str(self.conf), "--enrollment-output", str(handoff),
+            "--enrollment-inode", "0:0",
+        ], capture_output=True, text=True, env={}, check=False)
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertEqual(handoff.read_bytes(), original)
+        self.assertNotIn("synthetic-password", mismatch.stdout + mismatch.stderr)
+        _, runner = self.write_environments()
+        self.assertNotIn("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", runner["environment"])
+        self.assertNotIn("synthetic-password", self.env_paths[1].read_text())
+        handoff.chmod(0o644)
+        refused = subprocess.run([
+            "/usr/bin/python3", str(STEP / "project_inputs.py"), "--check",
+            "--bootstrap-conf", str(self.conf), "--enrollment-output", str(handoff),
+            "--enrollment-inode", inode,
+        ], capture_output=True, text=True, env={}, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertNotIn("synthetic-password", refused.stdout + refused.stderr)
 
     def test_cli_silent_check_and_screened_invalid_conf(self):
         result = subprocess.run(

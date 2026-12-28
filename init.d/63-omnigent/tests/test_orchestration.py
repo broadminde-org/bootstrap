@@ -129,7 +129,7 @@ def boundary(command, args):
                 / "omnigent/bin/python"
             )
             assert invocation[1] == str(root / "helpers/enroll_host.py")
-            assert invocation[2] in ("wait", "reuse", "invite", "enroll", "verify")
+            assert invocation[2] in ("wait", "reuse", "enroll", "verify")
             mode = invocation[2]
             server = (
                 "https://omni.example.invalid"
@@ -147,8 +147,14 @@ def boundary(command, args):
                 assert account == "omnigent"
             else:
                 assert account == "omnigent-runner"
+                expected += ["--username", "test-admin"]
                 if mode == "enroll":
-                    expected += ["--invite-file", str(home / "config/.runner-invite")]
+                    expected += ["--credentials-file", str(home / "config/.runner-invite")]
+                    if data.get("replace_invite"):
+                        target = home / "config/.runner-invite"
+                        target.unlink()
+                        target.symlink_to(root / "foreign-invite-target")
+                        log("replace-invite", [])
             assert invocation == expected
         os.execv(
             "/usr/bin/env",
@@ -498,18 +504,19 @@ def enrollment_fixtures(module, stack, home):
             result = {"status": "ok"}
         elif path == "/auth/me":
             result = {
-                "id": "test-admin" if home.name == "omnigent" else "omnigent-runner",
-                "is_admin": home.name == "omnigent",
+                "id": "test-admin",
+                "is_admin": True,
             }
         elif path == "/auth/login":
             assert body["issue_refresh"] is True
-            expected = "test-admin" if home.name == "omnigent" else "omnigent-runner"
+            expected = "test-admin"
             assert body["username"] == expected
             result = {
-                "user": {"id": expected, "is_admin": home.name == "omnigent"},
+                "user": {"id": expected, "is_admin": True},
                 "token": "synthetic-jwt",
                 "refresh_token": "synthetic-refresh",
             }
+            log("login", [])
         elif path == "/auth/invite":
             assert home.name == "omnigent" and body == {"is_admin": False}
             data = fixture()
@@ -839,8 +846,9 @@ else:
 
     def test_two_identities_real_helpers_units_and_unchanged_rerun(self):
         self.run_root()
-        self.assertEqual(len(self.events("invite")), 1)
-        self.assertEqual(len(self.events("register")), 1)
+        self.assertEqual(self.events("invite"), [])
+        self.assertEqual(self.events("register"), [])
+        self.assertEqual(len(self.events("login")), 1)
         self.assertEqual(
             {row["role"] for row in self.events("helper")},
             {"omnigent", "omnigent-runner"},
@@ -944,7 +952,8 @@ else:
         self.assertEqual(self.events("invite"), [])
         self.env.pop("INSTALL_FAIL")
         self.run_root()
-        self.assertEqual(len(self.events("invite")), 1)
+        self.assertEqual(self.events("invite"), [])
+        self.assertEqual(len(self.events("login")), 1)
 
     def test_interrupted_active_runtime_switch_retains_restart_intent(self):
         self.run_root()
@@ -1126,6 +1135,7 @@ else:
         self.assertIn("ExecStartPre=+/usr/bin/python3", unit)
         self.assertIn(str(self.scratch / "helpers/caddy_preflight.py"), unit)
         self.assertIn("server --host 172.17.0.1 --port 6767", unit)
+        self.assertIn("--config /var/lib/omnigent/config/config.yaml", unit)
         self.assertEqual(len(self.events("systemd-analyze")), 2)
         self.logfile.write_text("")
         self.run_root()

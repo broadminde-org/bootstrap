@@ -97,8 +97,8 @@ fi
     host="$gateway"
   fi
   if [[ "$active" == true ]]; then
-    exec_line="$(grep -E '^ExecStart=.*/omni server --host [^ ]+ --port [0-9]+$' "$unit_root/omnigent.service")" || die 'Active owned unit has an unrecognized ExecStart endpoint.'
-    [[ "$exec_line" =~ ^ExecStart=.*/omni\ server\ --host\ ([^\ ]+)\ --port\ ([0-9]+)$ ]] || die 'Cannot parse active Omnigent endpoint.'
+    exec_line="$(grep -E '^ExecStart=.*/omni server --host [^ ]+ --port [0-9]+( --config /var/lib/omnigent/config/config.yaml)?$' "$unit_root/omnigent.service")" || die 'Active owned unit has an unrecognized ExecStart endpoint.'
+    [[ "$exec_line" =~ ^ExecStart=.*/omni\ server\ --host\ ([^\ ]+)\ --port\ ([0-9]+)(\ --config\ /var/lib/omnigent/config/config.yaml)?$ ]] || die 'Cannot parse active Omnigent endpoint.'
     [[ "${BASH_REMATCH[1]}" == "$host" && "${BASH_REMATCH[2]}" == "$port" ]] || die "Active Omnigent endpoint differs from selected $host:$port; staged migration requires new identities."
   fi
   listeners="$(ss -H -ltnp "sport = :$port")" || die 'Cannot inspect listeners.'

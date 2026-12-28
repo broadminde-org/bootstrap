@@ -317,10 +317,11 @@ from the pinned config and adjacent `.env` into private `0600`
 `config/.bootstrap-input.json` snapshots. Server input alone may contain the two
 existing admin-seed keys; runner input contains only provider values and rejects
 direct/aliased admin references. Neither service receives the host config path,
-ambient secrets or full `.env`. The runner never reads the adjacent `.env`, admin
-seed or server files. Dropping a provider removes the owned entry on the next run;
+ambient secrets or full `.env`. The runner never reads the adjacent `.env` or server
+files. Its enrollment helper alone may read a separate root-projected human
+username/password handoff, not its provider snapshot. Dropping a provider removes the owned entry on the next run;
 kinds are `key|gateway|local` and `api_key_ref` must be `env:VAR`.
-Snapshots and invite handoffs are transient with inode-bound exit cleanup;
+Snapshots and enrollment credential handoffs are transient with inode-bound exit cleanup;
 unexpected leftover handoffs require operator review, not overwrite/adoption.
 Root environment files and application config/token state persist separately.
 System-unit `EnvironmentFile=` uses root-owned `0600`
@@ -328,16 +329,22 @@ System-unit `EnvironmentFile=` uses root-owned `0600`
 from the same trusted root inputs, never from service-writable snapshots or
 `config/env`. The integrated root `+ExecStartPre` uses isolated system Python
 (`-I`) and must not inherit service-controlled environment files.
-After server readiness, the server-side helper uses existing
+After server readiness, root projects only existing
 `OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`
-only to create a non-admin invite. The runner registers dedicated application user
-`omnigent-runner`, logs in with `issue_refresh: true`, discards its one-time
-password, and stores its JWT/refresh grant in private `data/auth_tokens.json`.
-Valid runner credentials are reused. Root enables `omnigent-host.service` for the
-validated integrated HTTPS or standalone endpoint; connection verification uses
-only runner credentials. The human admin neither owns nor sees this host, and no
-password/account reset or admin-auth fallback is permitted. This adds no capability
-or configuration key.
+into a separate runner-owned non-linked `0600` enrollment handoff. The intended
+human application account (operator-selected `luke`) logs in through `/auth/login`
+with `issue_refresh: true`; no invite or account registration occurs. The password
+is transient, never argv/logs, provider configuration or native-child environment.
+The runner persistently retains that human account's JWT/refresh grant and admin
+authority in private `data/auth_tokens.json`, expressly approved by the user.
+This supersedes the previous blanket prohibition on human admin grants in runner
+state; it is intentional human authentication, not an admin fallback. Linux
+service/session/child identity remains `omnigent-runner`. Matching grants and host
+ID are reused; cross-account grants and inaccessible existing host registrations
+refuse pending reviewed operator migration. Never automatically reset/delete
+passwords, accounts, tokens, host IDs or registrations. Follow
+`omnigent/host-model.md#host-access-contract` for human UI acceptance, which remains
+operator-only and unproven by offline tests or helper connection checks.
 Each service phase provisions its own private-prefix Codex CLI through Omnigent's
 `harness_cli_installed('openai')` / `try_install_harness_cli('openai')` APIs,
 retaining compatible installs and freshly rechecking version constraints. Foreign
@@ -368,8 +375,25 @@ Agents run only offline tests; live service, native harness, cloud firewall and
 reboot acceptance remain operator work. See `omnigent/linux-deployment.md` and
 `omnigent/provider-provisioning.md`. Agents must never execute privileged
 provisioning. Worker validation uses the existing regression suite plus syntax/lint
-offline; live step 63, an idempotent rerun, stable non-admin runner ownership and
-connection are operator checks, not proven acceptance.
+offline; live step 63, an idempotent rerun, stable host identity, connection and
+visibility/selectability for the intended human UI account are operator checks,
+not proven acceptance. Runner-only verification cannot qualify human UI access.
+
+### Mandatory Omnigent Sandbox
+
+Step 63's fixed server-wide baseline is owned by `render_config.py`:
+`policies.admin__bootstrap_sandbox` calls built-in `enforce_sandbox` with
+`linux_bwrap`, `allow_network: true`, persistent `write_paths: ['.']`, and explicit
+empty `read_paths`/`env_passthrough`. Preserve unrelated config/providers/policies;
+write server config even without providers. The server unit explicitly passes
+the rendered `--config` file. Never move this to agent-only or runner-local policy.
+The upstream merge retains other options (including `write_files`/egress rules);
+adapters add internal grants. Supervisor/in-process MCP execution is not
+automatically contained, and network allowance does not promise direct access in
+every adapter. Installed 0.27.0 semantics are offline-verified only; recheck after
+upgrades. See `omnigent/linux-deployment.md#mandatory-server-sandbox-baseline` for
+operator-only native Claude/Codex/Pi and failure-path acceptance. Never claim live
+enforcement from offline tests or execute privileged/live harness checks.
 
 ## SSH Server Policy
 

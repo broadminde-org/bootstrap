@@ -570,17 +570,17 @@ systemctl is-active --quiet omnigent.service || die 'Omnigent server is not acti
 run_as_service "$server_user" "$server_home" "${SERVER_OMNIGENT_TOOL_PYTHON}" "$helper_dir/enroll_host.py" wait --server "$server_url" || die 'Omnigent server health check failed.'
 save_applied "$server_receipt" "$server_desired"
 
+enrollment_username="$(/usr/bin/python3 "$helper_dir/project_inputs.py" --bootstrap-conf "$BOOTSTRAP_CONFIG_FILE" --check --enrollment-username)" || die 'Configured human enrollment credentials required.'
 set +e
-run_as_service "$runner_user" "$runner_home" "${RUNNER_OMNIGENT_TOOL_PYTHON}" "$helper_dir/enroll_host.py" reuse --server "$server_url"
+run_as_service "$runner_user" "$runner_home" "${RUNNER_OMNIGENT_TOOL_PYTHON}" "$helper_dir/enroll_host.py" reuse --server "$server_url" --username "$enrollment_username"
 reuse_status=$?
 set -e
 if [[ "$reuse_status" == 3 ]]; then
   invite_input_inode="$(private_handoff create "$invite_input" "$runner_user" '')" || die 'Runner invite creation failed.'
-  run_as_service "$server_user" "$server_home" "${SERVER_OMNIGENT_TOOL_PYTHON}" "$helper_dir/enroll_host.py" invite \
-    --server "$server_url" --server-input "$server_input" | \
-    private_handoff write "$invite_input" "$runner_user" "$invite_input_inode" || die 'Non-admin runner invite creation failed.'
+  /usr/bin/python3 "$helper_dir/project_inputs.py" --bootstrap-conf "$BOOTSTRAP_CONFIG_FILE" \
+    --check --enrollment-output "$invite_input" --enrollment-inode "$invite_input_inode" || die 'Protected human enrollment projection failed.'
   run_as_service "$runner_user" "$runner_home" "${RUNNER_OMNIGENT_TOOL_PYTHON}" "$helper_dir/enroll_host.py" enroll \
-    --server "$server_url" --invite-file "$invite_input" || die 'Non-admin runner enrollment failed; do not reset the account.'
+    --server "$server_url" --username "$enrollment_username" --credentials-file "$invite_input" || die 'Human account enrollment failed; do not reset accounts or host ID.'
   private_handoff delete "$invite_input" "$runner_user" "$invite_input_inode"
 elif [[ "$reuse_status" != 0 ]]; then die 'Stored runner authentication is invalid; operator review required.'
 fi
@@ -589,7 +589,7 @@ if [[ "$runner_was_active" != true ]]; then systemctl start omnigent-host.servic
 elif [[ "$runner_unit_changed" == true || "$RUNNER_OMNIGENT_CHANGED" == true || "$runner_applied" != "$runner_desired" ]]; then systemctl restart omnigent-host.service
 fi
 systemctl is-active --quiet omnigent-host.service || die 'Omnigent host is not active.'
-run_as_service "$runner_user" "$runner_home" "${RUNNER_OMNIGENT_TOOL_PYTHON}" "$helper_dir/enroll_host.py" verify --server "$server_url" || die 'Runner-owned host did not connect.'
+run_as_service "$runner_user" "$runner_home" "${RUNNER_OMNIGENT_TOOL_PYTHON}" "$helper_dir/enroll_host.py" verify --server "$server_url" --username "$enrollment_username" || die 'Human-owned host did not connect; review ownership migration without resetting host ID.'
 save_applied "$runner_receipt" "$runner_desired"
 if [[ "$integrated" == true ]]; then python3 "$acme_dns" "${dns_report[@]}" || die 'Cannot recheck public DNS-01 delegation after activation.'; fi
-echo '63-omnigent: isolated server and non-admin runner system services provisioned; live HTTPS, model calls and reboot acceptance remain operator milestones.'
+echo '63-omnigent: isolated server and human-authenticated runner system services provisioned; live UI access, HTTPS, model calls and reboot acceptance remain operator milestones.'

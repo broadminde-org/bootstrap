@@ -18,18 +18,48 @@ logged into separately.
 ## Host registration
 
 The server bind address alone does not register a worker. Root step 63 now
-provisions the local worker automatically after server readiness. The server-side
-helper uses the existing human admin seed only to create a non-admin invite. The
-seed comes only from the server's protected root-projected input, not a service
-read of the host config or adjacent `.env`. The
-`omnigent-runner` service identity registers the dedicated non-admin application
-account of the same name, logs in with a refresh grant, and stores its tokens in
+provisions the local worker automatically after server readiness. Root projects
+only the configured existing admin-seed username/password into a separate protected
+transient handoff. The `omnigent-runner` Linux service identity logs in to that
+existing human application account (`luke` when configured) through `/auth/login`
+with `issue_refresh: true`, without invites or account registration, and stores tokens in
 `/var/lib/omnigent-runner/data/auth_tokens.json`. Root enables the native
 `omnigent-host` system service for the validated integrated HTTPS endpoint or
 standalone endpoint, and the helper verifies connection using only runner
-credentials. Existing runner tokens and host ID are reused. The human admin does
-not own or see this host. This contract is not live acceptance evidence; see
+credentials for the intended human account. Matching tokens and host ID are reused;
+cross-account grants or inaccessible existing registrations refuse pending reviewed
+operator migration. The transient password is not persisted in runner config,
+argv/logs or native-child env; the human refresh grant/admin authority intentionally
+persist with explicit user approval. This is not live acceptance evidence; see
 `linux-deployment.md` for operator step/rerun and ownership/connection checks.
+
+## Host Access Contract
+
+The local host must connect to the selected server and be visible and selectable
+for a new session by the intended human application account in the web UI.
+Registration under an inaccessible runner application account is insufficient,
+even when runner-authenticated verification reports the host online.
+
+- Preserve Linux isolation: the host service, session runners and coding children
+  run as system user `omnigent-runner`, with existing private state and service
+  hardening. Application ownership and Linux process identity are independent.
+- Enrollment uses supported existing-account login and human application ownership.
+  The user expressly accepts the runner retaining that human application's refresh
+  grant and admin authority. This supersedes the former blanket prohibition on
+  human admin grants in runner state, not Linux isolation or secret projection.
+- Identify the intended human application account before migration. Preserve
+  existing accounts, tokens and host ID pending explicitly reviewed operator
+  migration. Never automatically reset passwords/accounts/host IDs, delete host
+  registrations, move databases or use administrator-auth fallback.
+- Acceptance requires an online host, visibility in that account's normal UI host
+  list, selection for a new session, and confirmation that the session runs on the
+  local host as Linux user `omnigent-runner`. An unchanged rerun and reboot must
+  preserve identity and access without duplicate hosts. Runner-only API checks,
+  active units and offline tests cannot qualify human UI access.
+
+Status: human-account enrollment implemented and offline-tested; reviewed migration
+and human UI/live acceptance remain operator work. This contract does not authorize
+live migration by an agent.
 
 Root `15-python-runtime` and `25-node-runtime` (both `omnigent`-gated) publish
 immutable root-owned selections under `/opt/bootstrap/runtimes`; step 63 requires
@@ -103,12 +133,13 @@ harness install/login, secret storage, workspace RPC, MCP config.
   account the CLI logged in as; other accounts cannot see it, and
   cross-owner re-registration is refused (HTTP 409) until an admin
   removes the registration or the host id is reset.
-- Step 63's local worker belongs to the dedicated **non-admin Omnigent
-  `omnigent-runner` application account**. Its service, session runners and coding
+- Step 63's local worker belongs to the configured **existing human application
+  account**, retaining its approved admin refresh grant. Its service, session runners and coding
   children run as Linux system account **`omnigent-runner`**, with private state
   under `/var/lib/omnigent-runner`; the server separately runs as `omnigent` under
-  `/var/lib/omnigent`. Neither runs as root or the deploy user, and the human admin
-  cannot see or administer the runner-owned host through ordinary host ownership.
+  `/var/lib/omnigent`. Neither runs as root or the deploy user. Ordinary host
+  ownership is the intended human UI access mechanism; it still requires operator
+  visibility, selectability and session acceptance.
 
 ## Multiple servers
 
@@ -135,6 +166,6 @@ designing cluster-manager auto-enrollment around it.
   without reading or migrating its contents and requires a separately reviewed
   migration plan rather than an in-place rerun.
 - Local host registration was not done in this historical snapshot. Current step
-  63's non-admin runner enrollment applies only to new/rebuilt installations and
+  63's human-account enrollment applies only to new/rebuilt installations and
   does not adopt this legacy deployment; current runtime connection has not been
   reverified.

@@ -77,22 +77,26 @@ contract below does not establish live acceptance.
   full `.env` or ambient unrelated secrets. Missing system `python3-yaml` currently
   fails root config/input preflight before account/application mutation, with
   guidance to install it manually, never through a user/service phase.
-- After server readiness, the server-side helper alone uses the existing human
-  admin seed from its protected private input to create a non-admin
-  invite. The runner consumes it through a protected handoff as application user
-  `omnigent-runner`, registers and logs in with `issue_refresh: true`, discards
-  its generated one-time password, and stores its ordinary JWT/refresh grant
-  in `/var/lib/omnigent-runner/data/auth_tokens.json`. Valid runner credentials
-  are reused on reruns. The human admin neither owns nor sees this host; runner
-  workflows authenticate as the runner application identity. No new capabilities
-  or configuration keys are added.
+- After server readiness, root projects only the existing human admin-seed
+  username/password into a separate runner-owned non-linked `0600` handoff
+  (`config/.runner-invite`, a retained internal pathname, no longer an invite).
+  The helper uses `/auth/login` with `issue_refresh: true` for the configured
+  existing human account, not `/auth/register` or `/auth/invite`. The password
+  is transient, never argv/logs, provider snapshots or native-child env; cleanup
+  removes the handoff before starting the host. The human JWT/refresh grant and
+  admin authority persist in `/var/lib/omnigent-runner/data/auth_tokens.json`,
+  expressly approved by the user. Matching grants/host ID are reused; cross-owner
+  state refuses pending reviewed operator migration, without reset/deletion.
+  Linux service/session/child identity remains `omnigent-runner`. Human UI access
+  and unchanged rerun/reboot acceptance remain operator work; see
+  `host-model.md#host-access-contract`.
 
 Root `05-packages` owns the trusted `python3-yaml` dependency; step-63 failure
 guidance names `sudo ./init.sh 05-packages` from repository root. The explicit apt
 command in the rollout examples is an independent manual alternative, not an
 implicit service installation.
 
-Private input snapshots and invite handoffs are removed by identity-bound exit
+Private input snapshots and enrollment handoffs are removed by identity-bound exit
 cleanup, not retained configuration. Interrupted runs may leave them behind;
 unexpected existing handoff paths refuse with operator-review guidance rather
 than being overwritten or automatically adopted. Persistent root environment
@@ -189,6 +193,64 @@ New sessions explicitly select Azure_Claude and its deployment model, or Pi and
 its Kimi shortlist. Offline probes do not qualify native execution, model calls
 or live worker behavior. See `provider-provisioning.md`.
 
+### Mandatory Server Sandbox Baseline
+
+Step 63 always renders server-wide `policies.admin__bootstrap_sandbox` into the
+server identity's `config/config.yaml`, even without selected providers. The
+system service explicitly passes `--config /var/lib/omnigent/config/config.yaml`;
+config-home alone does not supply server default policies. This is not an
+agent-only guardrail or runner-local policy. Existing providers, inference,
+unrelated config and policies are preserved; the owned policy is reconciled last
+in the server mapping and parsed before publication. Config changes participate
+in existing changed-only activation. There are no new deployment keys or opt-out.
+
+```yaml
+policies:
+  admin__bootstrap_sandbox:
+    type: function
+    function:
+      path: omnigent.policies.builtins.safety.enforce_sandbox
+      arguments:
+        sandbox_type: linux_bwrap
+        allow_network: true
+        write_paths: ['.']
+        read_paths: []
+        env_passthrough: []
+```
+
+Verified against locally installed **Omnigent 0.27.0** source and offline
+parser/transform tests, not just the adjacent `0.28.0.dev0` checkout. The function
+transforms `sys_agent_start` and merges existing sandbox options. Explicit empty
+read/env lists clear inherited agent grants; omission would retain them.
+`write_paths: ['.']` replaces directory grants with a persistent workspace bind,
+not copy-on-write. Empty `read_paths` adds no extra roots but does not remove
+default system/toolchain, executable or workspace visibility. Other options,
+including `write_files`, hidden-file allowances and `egress_rules`, remain
+inherited. Bootstrap adds no egress restrictions; `allow_network: true` neither
+clears existing egress rules nor guarantees direct access in every adapter.
+
+Native Claude Code (`claude-native`, not the SDK agent), Codex and Pi use the
+runner's native terminal launch path and active sandbox launcher. Runtime,
+bridge and credential setup can add internal grants independently of the policy;
+Pi's inner adapter also grants npm resources and `.pi` state. This is not an exact
+filesystem/env ceiling. Unsupported harness features can refuse startup.
+Supervisor processes and in-process MCP tools are not automatically contained
+by the child sandbox; systemd identity hardening is separate. Other policies can
+further transform launch data. Recheck semantics after unpinned upgrades.
+
+Operator-only acceptance on a disposable host, repository-root working directory:
+run `sudo ./init.sh 63-omnigent`, then repeat it. Expect changed server config/unit
+activation followed by no restart on an unchanged health-qualified rerun.
+Non-privileged checks: `systemctl show omnigent.service -p ExecStart -p ActiveState`
+and `systemctl is-active omnigent.service omnigent-host.service`. Through the
+intended human UI account, create fresh native Claude, Codex and Pi sessions;
+inspect effective sandbox launches, verify workspace writes persist and
+ungranted paths remain unavailable, and exercise the selected providers. Check
+startup refusal with unavailable bubblewrap/user namespaces rather than an
+unsandboxed fallback. Review inherited options, internal grants and MCP execution
+separately. Offline tests do not qualify live enforcement, model connectivity,
+human UI access or reboot behavior. Agents never run these operator tests.
+
 Each service-account phase uses its own installed Omnigent tool interpreter and its
 `harness_cli_installed("openai")` compatibility gate. Compatible private-prefix
 Codex installations are retained; otherwise `try_install_harness_cli("openai")`
@@ -204,10 +266,12 @@ private CLI/tool bins, then immutable Node/uv and system bins;
 `npm_config_prefix` selects the runner's private CLI tree.
 `EnvironmentFile=/var/lib/bootstrap-omnigent/runner.environment` uses
 only root-projected runner provider credentials, with no secrets inline.
-The runner never reads the adjacent `.env`, admin seed or server files: root
+The runner never reads the adjacent `.env` or server files: root
 projects provider-only JSON into runner-owned private `config/.bootstrap-input.json`,
 consumed through the renderer's `--service-input` path without changing user dotenv
-parsing or quote/backslash values. Native Codex
+parsing or quote/backslash values. Only the enrollment helper receives a separate
+transient human credential handoff; native children never receive its password.
+Native Codex
 consumes Omnigent's provider transport at runtime; provisioning never edits global
 `~/.codex` configuration. Root reloads systemd only for unit changes and restarts
 the worker for runner selected runtime/tool/provider/unit/helper or root-projected
@@ -217,8 +281,10 @@ either service restarting.
 
 Operator acceptance must verify the printed fresh Codex readiness for each identity,
 the selected worker PATH and protected env-file reference, stable host ID and
-non-admin `omnigent-runner` application ownership, an idempotent rerun, and
-persistence across reboot. The host is not visible in the human admin's host list.
+visibility/selectability for the intended human application account, a session on
+the local host as Linux user `omnigent-runner`, an idempotent rerun, and identity
+and access persistence across reboot. Current exclusive runner application
+ownership does not meet this acceptance.
 Live native model execution remains separate operator qualification, not an offline
 test claim.
 
@@ -325,8 +391,8 @@ Do not publish backups, env/input snapshots, token files or logs containing secr
 
    Expected: validated immutable root runtime selections and bubblewrap are present,
    both root-owned system units are enabled, and the server is active. After server
-   readiness, automatic non-admin runner enrollment starts the native host system
-   service and verifies its connection using runner credentials.
+   readiness, existing-human-account login starts the native host system
+   service and verifies its connection using the approved human grant.
    Standalone never calls route or firewall registration CLIs.
 
 3. Expected result: active system units with the server listening on
@@ -547,11 +613,13 @@ records exact test/lint receipts and retained baseline diagnostics; none qualify
 a live service. From the repository root, the operator runs
 `sudo ./init.sh 63-omnigent`, then reruns the same command. Check
 `systemctl is-active omnigent.service` and `systemctl is-active
-omnigent-host.service`; the rerun must retain the same runner-owned host and
-create no duplicate registration or invite. The human admin UI does not list this
-host because it belongs exclusively to non-admin application user
-`omnigent-runner`. Provisioning verifies connection with that runner's JWT/refresh
-grant, not administrator credentials. Integrated enrollment uses the validated
+omnigent-host.service`; the rerun must retain the same human-owned host and
+create no duplicate registration or invite. Acceptance also requires visibility
+and selectability in the intended human account's normal UI and a session on the
+local host as Linux user `omnigent-runner`. Provisioning checks only the
+human JWT/refresh grant and connection, not human UI access. Resolve any existing
+cross-owner state through reviewed migration under `host-model.md#host-access-contract` before
+rollout. Integrated enrollment uses the validated
 HTTPS endpoint; standalone uses its selected loopback endpoint. A running unit
 alone is not proof of a connected worker. Live step/rerun and ownership/connection
 confirmation remain unperformed operator acceptance.
@@ -560,7 +628,7 @@ For native Claude/Pi acceptance, the operator runs the same step 63 command and
 reruns it from the repository root. Expected: `claude-native` readiness for
 credential-ready Azure_Claude, a compatible owned SDK target exposed at the
 private CLI `bin/claude`, each service's own private CLI/tool PATH, and the same
-connected runner-owned host after rerun. As root, inspect the per-identity links
+connected human-owned local host after rerun. As root, inspect the per-identity links
 and unit PATHs without printing credentials. New runner-owned native Claude
 sessions explicitly select Azure_Claude/model and Pi sessions select the Kimi
 shortlist; confirm Pi does not fall back to Claude and the configured

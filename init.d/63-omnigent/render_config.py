@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render bootstrap-managed Omnigent provider configuration.
+"""Render bootstrap-managed Omnigent providers and server sandbox policy.
 
 Part of init.d/63-omnigent's deploy-user phase. Runs with the omnigent uv
 tool's own interpreter (PyYAML and the omnigent package are guaranteed present
@@ -68,6 +68,21 @@ ADMIN_ENV_NAMES = (
     "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME",
     "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD",
 )
+SANDBOX_POLICY_NAME = "admin__bootstrap_sandbox"
+SANDBOX_POLICY = {
+    "type": "function",
+    "function": {
+        "path": "omnigent.policies.builtins.safety.enforce_sandbox",
+        "arguments": {
+            "sandbox_type": "linux_bwrap",
+            "allow_network": True,
+            "write_paths": ["."],
+            # Omission inherits agent grants rather than clearing them.
+            "read_paths": [],
+            "env_passthrough": [],
+        },
+    },
+}
 
 
 def die(message: str) -> "SystemExit":
@@ -410,9 +425,13 @@ def validate_with_omnigent(config_home: str, merged: dict) -> None:
         try:
             from omnigent.inference_config import parse_inference_config
             from omnigent.onboarding import provider_config
+            from omnigent.policies.builtins.safety import enforce_sandbox
+            from omnigent.spec import parse_default_policies
             loaded = provider_config.load_config()
             provider_config.load_providers(loaded)
             parse_inference_config(loaded)
+            parse_default_policies(loaded.get("policies"))
+            enforce_sandbox(**SANDBOX_POLICY["function"]["arguments"])
             for family in sorted(VALID_FAMILIES):
                 provider_config.get_default_provider(loaded, family)
         except Exception as exc:  # parser failure: destination must stay unchanged
@@ -534,6 +553,18 @@ def main() -> None:
                     "or unsupported environment reference")
 
     merged = dict(existing)
+    enforce_server_sandbox = (
+        snapshot["role"] == "server" if snapshot is not None
+        else not args.no_admin_seed
+    )
+    if enforce_server_sandbox:
+        policies = copy.deepcopy(existing.get("policies", {}))
+        if not isinstance(policies, dict):
+            die("existing policies must be a mapping")
+        # Keep unrelated policies and put the owned transform last on every run.
+        policies.pop(SANDBOX_POLICY_NAME, None)
+        policies[SANDBOX_POLICY_NAME] = copy.deepcopy(SANDBOX_POLICY)
+        merged["policies"] = policies
     current_providers = dict(existing.get("providers") or {})
     for name in sorted(previously_owned - set(providers)):
         current_providers.pop(name, None)
@@ -578,7 +609,8 @@ def main() -> None:
     )
     rendered_state = "".join(f"{name}\n" for name in sorted(providers))
 
-    if providers or previously_owned or bindings or previously_owned_bindings:
+    if (enforce_server_sandbox or providers or previously_owned
+            or bindings or previously_owned_bindings):
         write_if_changed(args.config, rendered_config, 0o600, changed)
     for path, content in (
         (args.env_file, rendered_env), (args.state, rendered_state),
