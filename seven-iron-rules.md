@@ -1,3 +1,8 @@
+# TRY THIS SKILL
+
+https://github.com/DeadInternetStudios/100x-engineer-skill.git
+
+
 https://www.youtube.com/watch?v=J9Mto-SW6VA
 
 Plan changes and pay attention to blast radius!
