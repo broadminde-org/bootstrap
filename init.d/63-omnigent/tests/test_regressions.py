@@ -6,13 +6,13 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import stat
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import yaml
 
@@ -28,6 +28,14 @@ def load_module(name):
 
 
 renderer = load_module("render_config")
+EXPECTED_SANDBOX_POLICY = {
+    "type": "function",
+    "function": {
+        "path": "omnigent.policies.builtins.safety.enforce_sandbox",
+        "arguments": {"sandbox_type": "linux_bwrap", "allow_network": True,
+                      "write_paths": ["."], "read_paths": [], "env_passthrough": []},
+    },
+}
 preflight = load_module("caddy_preflight")
 acme_dns = load_module("acme_dns")
 enrollment = load_module("enroll_host")
@@ -48,10 +56,11 @@ class RegressionTests(unittest.TestCase):
         rendered = yaml.safe_load(config.read_text())
         self.assertEqual(rendered["unrelated"], "preserve")
         self.assertEqual(rendered["providers"], {"user": self.entry})
+        self.assertEqual(rendered["policies"]["user_guard"], extra)
         self.assertEqual(list(rendered["policies"]),
                          ["user_guard", renderer.SANDBOX_POLICY_NAME])
         self.assertEqual(rendered["policies"][renderer.SANDBOX_POLICY_NAME],
-                         renderer.SANDBOX_POLICY)
+                          EXPECTED_SANDBOX_POLICY)
         before = (config.read_bytes(), config.stat().st_mtime_ns)
         self.assertIn("RESULT: unchanged", self.render_bindings({}))
         self.assertEqual(before, (config.read_bytes(), config.stat().st_mtime_ns))
@@ -60,10 +69,11 @@ class RegressionTests(unittest.TestCase):
         from omnigent.policies.builtins.safety import enforce_sandbox
         from omnigent.spec import parse_default_policies
 
-        parsed = parse_default_policies({renderer.SANDBOX_POLICY_NAME:
-                                         renderer.SANDBOX_POLICY})
+        baseline = renderer.load_server_policy()
+        self.assertEqual(baseline, EXPECTED_SANDBOX_POLICY)
+        parsed = parse_default_policies({renderer.SANDBOX_POLICY_NAME: baseline})
         self.assertEqual(len(parsed), 1)
-        policy = enforce_sandbox(**renderer.SANDBOX_POLICY["function"]["arguments"])
+        policy = enforce_sandbox(**baseline["function"]["arguments"])
         sandbox = {"type": "none", "allow_network": False,
                    "write_paths": ["/foreign"], "read_paths": ["/home/foreign"],
                    "env_passthrough": ["SECRET"], "write_files": ["extra"],
@@ -89,6 +99,49 @@ class RegressionTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.render_bindings({})
             self.assertEqual(config.read_bytes(), before)
+
+    def test_invalid_server_fragment_preserves_all_outputs(self):
+        sibling = self.root / "renderer"
+        sibling.mkdir()
+        fragment = sibling / "server-config.yaml"
+        outputs = [self.root / name for name in
+                   ("config.yaml", "env", "state", "state.inference")]
+        self.render_bindings({})
+        for path in outputs:
+            if not path.exists():
+                path.write_text("existing\n")
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in outputs]
+        invalid = [None, "[", "", "policies: {}", "extra: true",
+                   "policies:\n  admin__bootstrap_sandbox: {}"]
+        for key, value in (("read_paths", None), ("env_passthrough", None),
+                           ("allow_network", "true"), ("write_paths", "."),
+                           ("unknown", True)):
+            policy = copy.deepcopy(EXPECTED_SANDBOX_POLICY)
+            arguments = policy["function"]["arguments"]
+            if value is None:
+                arguments.pop(key)
+            else:
+                arguments[key] = value
+            invalid.append(yaml.safe_dump({"policies": {
+                renderer.SANDBOX_POLICY_NAME: policy}}))
+        for text in invalid:
+            with self.subTest(fragment=text):
+                if text is not None:
+                    fragment.write_text(text)
+                with patch.object(renderer, "__file__", str(sibling / "render_config.py")), \
+                        contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    self.render_bindings({})
+                self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns)
+                                          for p in outputs])
+
+    def test_missing_server_fragment_creates_no_outputs(self):
+        with patch.object(renderer, "__file__", str(self.root / "render_config.py")), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            self.render_bindings({})
+        for name in ("config.yaml", "env", "state", "state.inference"):
+            self.assertFalse((self.root / name).exists())
 
     def render_bindings(self, section):
         conf = self.root / "bootstrap.yaml"
@@ -333,9 +386,10 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(before, after)
 
     def test_native_claude_gateway_selection_and_scoped_defaults(self):
-        from omnigent.onboarding import provider_config
-        from omnigent.harnesses.claude_native.main import _provider_config_for_native_claude
-        from omnigent.onboarding import harness_readiness
+        from omnigent.harnesses.claude_native.main import (
+            _provider_config_for_native_claude,
+        )
+        from omnigent.onboarding import harness_readiness, provider_config
 
         config = {"providers": {
             "Azure_AI": self.entry,
@@ -924,9 +978,9 @@ class RegressionTests(unittest.TestCase):
         link.symlink_to(self.root / "missing", target_is_directory=True)
         with self.assertRaises(OSError):
             preflight.discovery(link / "central.json")
-        with patch.object(preflight.os, "access", return_value=False):
-            with self.assertRaises(preflight.PreflightError):
-                preflight.discovery(self.root / "missing" / "central.json")
+        with patch.object(preflight.os, "access", return_value=False), \
+                self.assertRaises(preflight.PreflightError):
+            preflight.discovery(self.root / "missing" / "central.json")
 
     def test_unchanged_files_repair_permissions_and_then_noop(self):
         for name in ("config.yaml", "env", "state"):
@@ -956,9 +1010,9 @@ class RegressionTests(unittest.TestCase):
         parent = self.root / "parent"
         parent.symlink_to(directory, target_is_directory=True)
         for path in (link, dangling, directory, fifo, parent / "env"):
-            with self.subTest(path=path), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit):
-                    renderer.write_if_changed(str(path), "new\n", 0o600, [])
+            with self.subTest(path=path), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                renderer.write_if_changed(str(path), "new\n", 0o600, [])
         self.assertEqual(original.read_text(), "preserve\n")
         self.assertFalse((directory / "env").exists())
 
@@ -971,9 +1025,9 @@ class RegressionTests(unittest.TestCase):
                     entry["openai"].pop("api_key_ref")
                     entry["openai"]["api_key"] = value
                     if kind != "local" and "$" not in value:
-                        with contextlib.redirect_stderr(io.StringIO()):
-                            with self.assertRaises(SystemExit):
-                                renderer.validate_providers({"managed": entry})
+                        with contextlib.redirect_stderr(io.StringIO()), \
+                                self.assertRaises(SystemExit):
+                            renderer.validate_providers({"managed": entry})
                     else:
                         needed = renderer.validate_providers({"managed": entry})
                         self.assertEqual(needed, {"TEST_KEY"} if "$" in value else set())
@@ -1106,9 +1160,9 @@ class RegressionTests(unittest.TestCase):
         error = io.StringIO()
         with patch("sys.argv", argv), patch.dict(os.environ, {
             "TEST_OMNIGENT_KEY": "synthetic-placeholder",
-        }), contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                renderer.main()
+        }), contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            renderer.main()
         self.assertIn("multiple providers", error.getvalue())
         self.assertEqual(before, {path: path.read_bytes() for path in before})
 

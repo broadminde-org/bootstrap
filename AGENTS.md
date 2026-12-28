@@ -381,7 +381,8 @@ not proven acceptance. Runner-only verification cannot qualify human UI access.
 
 ### Mandatory Omnigent Sandbox
 
-Step 63's fixed server-wide baseline is owned by `render_config.py`:
+Step 63's fixed server-wide baseline is owned by `init.d/63-omnigent/server-config.yaml`
+and loaded/merged by its sibling `render_config.py`:
 `policies.admin__bootstrap_sandbox` calls built-in `enforce_sandbox` with
 `linux_bwrap`, `allow_network: true`, persistent `write_paths: ['.']`, and explicit
 empty `read_paths`/`env_passthrough`. Preserve unrelated config/providers/policies;

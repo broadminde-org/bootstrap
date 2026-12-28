@@ -202,7 +202,12 @@ config-home alone does not supply server default policies. This is not an
 agent-only guardrail or runner-local policy. Existing providers, inference,
 unrelated config and policies are preserved; the owned policy is reconciled last
 in the server mapping and parsed before publication. Config changes participate
-in existing changed-only activation. There are no new deployment keys or opt-out.
+in existing changed-only activation. The static policy body is owned by tracked
+`init.d/63-omnigent/server-config.yaml`, installed beside `render_config.py` as
+root-owned `0644` data. The renderer loads this sibling only for the server and
+refuses missing, malformed or unsupported fragments before publishing outputs.
+Fragment bytes/mode participate only in server activation intent, not runner
+restart detection. There are no new deployment keys, fallback policy or opt-out.
 
 ```yaml
 policies:

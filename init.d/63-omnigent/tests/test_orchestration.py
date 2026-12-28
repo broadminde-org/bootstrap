@@ -855,6 +855,10 @@ else:
         )
         self.assertEqual(len(self.events("systemd-analyze")), 2)
         helpers = self.scratch / "helpers"
+        fragment = helpers / "server-config.yaml"
+        self.assertEqual(fragment.read_bytes(),
+                         (self.repo / "init.d/63-omnigent/server-config.yaml").read_bytes())
+        self.assertEqual(fragment.stat().st_mode & 0o777, 0o644)
         self.assertEqual(
             (helpers / "user-run.sh").read_bytes(),
             (self.repo / "init.d/63-omnigent/user-run.sh").read_bytes(),
@@ -920,6 +924,38 @@ else:
         self.assertFalse(
             (self.scratch / "omnigent-runner/config/.runner-invite").exists()
         )
+
+    def test_fragment_change_restarts_only_server_and_converges(self):
+        self.run_root()
+        fragment = self.repo / "init.d/63-omnigent/server-config.yaml"
+        server = self.scratch / "omnigent/config/config.yaml"
+        runner = self.scratch / "state/runner.applied.sha256"
+        before = runner.read_bytes()
+        for change in (lambda text: text.replace("write_paths: ['.']",
+                                                "write_paths: ['.', 'workspace']"),
+                       lambda text: text + "\n# fingerprint-only change\n"):
+            fragment.write_text(change(fragment.read_text()))
+            self.logfile.write_text("")
+            self.run_root()
+            self.assertIn("workspace", server.read_text())
+            self.assertEqual(before, runner.read_bytes())
+            self.assertEqual([row["args"] for row in self.events("systemctl")
+                              if row["args"][0] in ("restart", "start", "daemon-reload")],
+                             [["restart", "omnigent.service"]])
+            self.logfile.write_text("")
+            self.run_root()
+            self.assertFalse(any(row["args"][0] in ("restart", "start", "daemon-reload")
+                                 for row in self.events("systemctl")))
+
+    def test_unsafe_installed_fragment_refuses(self):
+        helpers = self.scratch / "helpers"
+        helpers.mkdir()
+        fragment = helpers / "server-config.yaml"
+        fragment.symlink_to(self.scratch / "absent-fragment")
+        result = self.run_root(success=False)
+        self.assertIn("Unsafe installed helper", result.stderr)
+        self.assertTrue(fragment.is_symlink())
+        self.assertFalse(self.events("helper"))
 
     def test_runtime_switch_retains_old_trees_and_restarts_both(self):
         self.run_root()

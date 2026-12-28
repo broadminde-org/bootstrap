@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Render bootstrap-managed Omnigent providers and server sandbox policy.
 
 Part of init.d/63-omnigent's deploy-user phase. Runs with the omnigent uv
@@ -69,23 +68,9 @@ ADMIN_ENV_NAMES = (
     "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD",
 )
 SANDBOX_POLICY_NAME = "admin__bootstrap_sandbox"
-SANDBOX_POLICY = {
-    "type": "function",
-    "function": {
-        "path": "omnigent.policies.builtins.safety.enforce_sandbox",
-        "arguments": {
-            "sandbox_type": "linux_bwrap",
-            "allow_network": True,
-            "write_paths": ["."],
-            # Omission inherits agent grants rather than clearing them.
-            "read_paths": [],
-            "env_passthrough": [],
-        },
-    },
-}
 
 
-def die(message: str) -> "SystemExit":
+def die(message: str) -> SystemExit:
     print(f"ERROR: {message}", file=sys.stderr)
     raise SystemExit(1)
 
@@ -103,6 +88,38 @@ def load_yaml_file(path: str, what: str) -> dict:
     if not isinstance(data, dict):
         die(f"{what} {path} must be a YAML mapping")
     return data
+
+
+def load_server_policy() -> dict:
+    fragment = load_yaml_file(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "server-config.yaml"),
+        "server config fragment",
+    )
+    policies = fragment.get("policies")
+    if (set(fragment) != {"policies"} or not isinstance(policies, dict)
+            or set(policies) != {SANDBOX_POLICY_NAME}):
+        die("server config fragment must contain only the owned sandbox policy")
+    policy = policies[SANDBOX_POLICY_NAME]
+    if (not isinstance(policy, dict) or set(policy) != {"type", "function"}
+            or policy["type"] != "function"):
+        die("server config fragment sandbox policy must be a function")
+    function = policy["function"]
+    if (not isinstance(function, dict) or set(function) != {"path", "arguments"}
+            or function["path"] != "omnigent.policies.builtins.safety.enforce_sandbox"
+            or not isinstance(function["arguments"], dict)
+            or not function["arguments"]):
+        die("server config fragment must configure the built-in sandbox function")
+    arguments = function["arguments"]
+    if (set(arguments) != {"sandbox_type", "allow_network", "write_paths",
+                          "read_paths", "env_passthrough"}
+            or not isinstance(arguments["sandbox_type"], str)
+            or not arguments["sandbox_type"]
+            or not isinstance(arguments["allow_network"], bool)
+            or any(not isinstance(arguments[name], list)
+                   or not all(isinstance(value, str) for value in arguments[name])
+                   for name in ("write_paths", "read_paths", "env_passthrough"))):
+        die("server config fragment must explicitly configure all sandbox grants")
+    return policy
 
 
 def parse_dotenv(path: str) -> dict:
@@ -255,21 +272,19 @@ def validate_providers(providers: object) -> dict:
             if wire_api is not None and wire_api not in VALID_WIRE_API:
                 die(f"provider {name}.{family}: wire_api must be one of {sorted(VALID_WIRE_API)}")
             models = block.get("models")
-            if models is not None:
-                if not isinstance(models, dict) or not all(
+            if models is not None and (not isinstance(models, dict) or not all(
                     isinstance(k, str) and isinstance(v, str) for k, v in models.items()
-                ):
-                    die(f"provider {name}.{family}: models must map tier names to model ids")
+                )):
+                die(f"provider {name}.{family}: models must map tier names to model ids")
             for int_field in ("context_window", "max_output_tokens"):
                 value = block.get(int_field)
                 if value is not None and (not isinstance(value, int) or value <= 0):
                     die(f"provider {name}.{family}: {int_field} must be a positive integer")
             pricing = block.get("pricing")
-            if pricing is not None:
-                if not isinstance(pricing, dict) or not all(
+            if pricing is not None and (not isinstance(pricing, dict) or not all(
                     isinstance(v, (int, float)) and v >= 0 for v in pricing.values()
-                ):
-                    die(f"provider {name}.{family}: pricing values must be non-negative numbers")
+                )):
+                die(f"provider {name}.{family}: pricing values must be non-negative numbers")
     return needed_env
 
 
@@ -318,7 +333,7 @@ def ready_providers(providers: object, dotenv: dict, *,
         for family in VALID_FAMILIES.intersection(entry):
             base = entry[family]["base_url"]
             expanded = VAR_RE.sub(
-                lambda m: values.get(m.group(1) or m.group(2), ""), base
+                lambda m, values=values: values.get(m.group(1) or m.group(2), ""), base
             )
             if "$" in expanded:
                 die(f"provider {name}.{family}: unsupported endpoint reference")
@@ -328,7 +343,7 @@ def ready_providers(providers: object, dotenv: dict, *,
                 try:
                     url = urlsplit(expanded)
                     valid = url.scheme in {"http", "https"} and url.hostname
-                    url.port
+                    _ = url.port  # Access validates malformed and out-of-range ports.
                 except ValueError:
                     valid = False
                 if not valid or any(c.isspace() for c in expanded):
@@ -431,10 +446,13 @@ def validate_with_omnigent(config_home: str, merged: dict) -> None:
             provider_config.load_providers(loaded)
             parse_inference_config(loaded)
             parse_default_policies(loaded.get("policies"))
-            enforce_sandbox(**SANDBOX_POLICY["function"]["arguments"])
+            policy = merged.get("policies", {}).get(SANDBOX_POLICY_NAME)
+            if policy is not None:
+                enforce_sandbox(**policy["function"]["arguments"])
             for family in sorted(VALID_FAMILIES):
                 provider_config.get_default_provider(loaded, family)
-        except Exception as exc:  # parser failure: destination must stay unchanged
+        # Fail closed on arbitrary upstream parser failures before publishing outputs.
+        except Exception as exc:  # noqa: BLE001
             die(f"omnigent parser rejected the rendered config: {exc}")
     finally:
         if previous_home is None:
@@ -563,7 +581,7 @@ def main() -> None:
             die("existing policies must be a mapping")
         # Keep unrelated policies and put the owned transform last on every run.
         policies.pop(SANDBOX_POLICY_NAME, None)
-        policies[SANDBOX_POLICY_NAME] = copy.deepcopy(SANDBOX_POLICY)
+        policies[SANDBOX_POLICY_NAME] = load_server_policy()
         merged["policies"] = policies
     current_providers = dict(existing.get("providers") or {})
     for name in sorted(previously_owned - set(providers)):

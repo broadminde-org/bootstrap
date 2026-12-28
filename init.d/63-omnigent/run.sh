@@ -311,7 +311,7 @@ for pair in "$server_user:$server_home" "$runner_user:$runner_home"; do
 done
 apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" bubblewrap
 
-# Root publishes only immutable helper code; service execution never traverses
+# Root publishes only immutable helper code and data; service execution never traverses
 # the operator's home or imports root provisioning libraries.
 current=/
 IFS=/ read -ra helper_parts <<< "${helper_dir#/}"
@@ -326,7 +326,7 @@ for part in "${helper_parts[@]}"; do
     fi
   else install -d -m 0755 "$current"; fi
 done
-for helper in user-run.sh caddy_preflight.py acme_dns.py render_config.py project_inputs.py \
+for helper in user-run.sh caddy_preflight.py acme_dns.py render_config.py server-config.yaml project_inputs.py \
   provision_codex.py provision_optional.py provision_picker.py enroll_host.py; do
   destination="$helper_dir/$helper"
   [[ ! -L "$destination" && ( ! -e "$destination" || -f "$destination" ) ]] || die "Unsafe installed helper: $destination"
@@ -497,6 +497,7 @@ for name in ("user-run.sh", "render_config.py", "project_inputs.py", "provision_
              "provision_optional.py", "provision_picker.py", "enroll_host.py"):
     include(os.path.join(helpers, name), "helper/" + name)
 if role == "server":
+    include(os.path.join(helpers, "server-config.yaml"), "helper/server-config.yaml")
     include(os.path.join(helpers, "caddy_preflight.py"), "helper/caddy_preflight.py")
 print(digest.hexdigest())
 PY

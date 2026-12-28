@@ -1,0 +1,12 @@
+policies:
+  admin__bootstrap_sandbox:
+    type: function
+    function:
+      path: omnigent.policies.builtins.safety.enforce_sandbox
+      arguments:
+        sandbox_type: linux_bwrap
+        allow_network: true
+        write_paths: ['.']
+        # Omission inherits agent grants rather than clearing them.
+        read_paths: []
+        env_passthrough: []

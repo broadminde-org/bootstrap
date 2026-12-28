@@ -314,6 +314,8 @@ class PrivateInputTests(unittest.TestCase):
         ]
         with (
             patch("sys.argv", argv),
+            patch.object(renderer, "load_server_policy",
+                         side_effect=AssertionError("runner loaded server fragment")),
             patch.dict(
                 os.environ,
                 {
@@ -343,8 +345,11 @@ class PrivateInputTests(unittest.TestCase):
         with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
             renderer.main()
         rendered = yaml.safe_load((directory / "config.yaml").read_text())
-        self.assertEqual(rendered["policies"][renderer.SANDBOX_POLICY_NAME],
-                         renderer.SANDBOX_POLICY)
+        self.assertEqual(
+            rendered["policies"][renderer.SANDBOX_POLICY_NAME]["function"]["arguments"],
+            {"sandbox_type": "linux_bwrap", "allow_network": True,
+             "write_paths": ["."], "read_paths": [], "env_passthrough": []},
+        )
         self.assertNotIn("ADMIN", (directory / "env").read_text())
 
     def test_human_credentials_projected_only_to_separate_protected_handoff(self):
