@@ -141,6 +141,7 @@ validate_capabilities() {
 # being selected comes last (e.g. docker then caddy).
 validate_step_requirements() {
   local path file cap feature required line
+  validate_node_consumers || return 1
   for path in "$@"; do
     [[ "$path" == *.disabled ]] && continue
     [[ -d "$path" && -f "$path/run.sh" ]] || continue
@@ -168,6 +169,44 @@ validate_step_requirements() {
       done
     fi
   done
+}
+
+# Step 25 has independent consumers, unlike conjunctive .requires files.
+validate_node_consumers() {
+  if cap_enabled omnigent && ! cap_enabled docker; then
+    echo "ERROR: omnigent enables shared Node but requires 'docker: true'." >&2
+    return 1
+  fi
+}
+
+# Validate exact Playwright pins before the general reader can normalize them.
+# Other tools retain their existing version policies.
+validate_playwright_versions() {
+  cap_enabled playwright || return 0
+  awk '
+    /^versions:/ {
+      if (found++) { print "ERROR: duplicate versions block" > "/dev/stderr"; bad=1 }
+      if ($0 !~ /^versions:[[:space:]]*(#.*)?$/) {
+        print "ERROR: malformed versions block" > "/dev/stderr"; bad=1
+      }
+      inside=1; next
+    }
+    inside && /^[^[:space:]#]/ { inside=0 }
+    inside && /^[[:space:]]*playwright(_mcp)?[[:space:]]*:/ {
+      line=$0; sub(/^[[:space:]]*/, "", line)
+      key=line; sub(/[[:space:]]*:.*/, "", key)
+      if (seen[key]++) { print "ERROR: duplicate versions." key > "/dev/stderr"; bad=1 }
+      if ($0 !~ /^  playwright(_mcp)?:[[:space:]]*("[0-9]+\.[0-9]+\.[0-9]+"|[0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*(#.*)?$/) {
+        print "ERROR: versions." key " requires an exact numeric release" > "/dev/stderr"; bad=1
+      }
+    }
+    END {
+      if (!seen["playwright"] || !seen["playwright_mcp"]) {
+        print "ERROR: playwright requires versions.playwright and versions.playwright_mcp exact pins" > "/dev/stderr"; bad=1
+      }
+      exit bad
+    }
+  ' "${1:-$_DEFAULT_CONF}"
 }
 
 # resolve_conf_file — print the active config file path:
@@ -202,7 +241,7 @@ _parse_section() {
   local file="$1" section="$2"
   awk -v section="$section" '
     $0 ~ "^" section ":"            { in_section=1; next }
-    in_section && /^[a-z_]/         { in_section=0 }
+    in_section && /^[^[:space:]#]/  { in_section=0 }
     in_section && /^[[:space:]]+[a-z_]+:/ {
       sub(/^[[:space:]]+/, "")
       key = substr($0, 1, index($0, ":") - 1)
@@ -210,6 +249,7 @@ _parse_section() {
       sub(/^[[:space:]]+/, "", val)
       sub(/[[:space:]]*#.*$/, "", val)
       gsub(/"/, "", val)
+      if (section == "versions") sub(/[[:space:]]+$/, "", val)
       if (key != "" && val != "") print key "=" val
     }
   ' "$file"

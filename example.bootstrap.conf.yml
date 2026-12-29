@@ -34,10 +34,9 @@ host:
 #   kvm     KVM virtualization: qemu-kvm, libvirt, virtinst, bridge-utils.
 #           Required for hosts that run VMs.
 #
-#   dev     Development-node tooling. Gates 06-playwright-deps (browser
-#           system libraries), user/22-python-dev (Ruff only, unpinned upgrades
+#   dev     Development-node tooling. Gates user/22-python-dev (Ruff only,
+#           unpinned upgrades
 #           via uv using existing managed Python), user/25-go (Go toolchain),
-#           user/39-playwright (per-user Node package and browser binaries),
 #           user/97-gh-auth-instructions, and user/98-npm-shared +
 #           user/99-go-shared (read-only access to Broadminde shared
 #           repositories and packages — Go modules, frontend source/package
@@ -77,8 +76,15 @@ host:
 #           native runner account and private application environment, with an
 #           official coordinator-only container. Requires docker; Caddy is optional.
 #           No numbered step invokes another; deploy-user tooling stays unchanged.
+#
+#   playwright Shared test CLI, official MCP and Chromium/Firefox/WebKit browsers
+#           in root 38-playwright. Independent of dev, docker and omnigent.
+#           Root 25-node-runtime runs for playwright OR omnigent; Docker remains
+#           required whenever omnigent is enabled. Retired root 06/user 39 never
+#           run. Exact package pins below are required on opted-in hosts.
 
 capabilities:
+  playwright: false  # Independent shared Node + root/38-playwright; no removal on disable
   docker: true
   caddy: true
   kvm: false
@@ -118,7 +124,8 @@ capabilities:
 # bmcluster requires an exact vMAJOR.MINOR.PATCH release tag (never latest).
 # bmcluster has no latest fallback: cluster: true requires its exact pin.
 #
-# Supported tools: uv, python, kilo, go, node, caddy, bmcluster, omnigent
+# Supported tools: uv, python, kilo, go, node, caddy, bmcluster, omnigent,
+# playwright, playwright_mcp (the latter two require exact versions, never latest).
 
 versions:
   uv: "latest"
@@ -129,6 +136,8 @@ versions:
   caddy: "2.11.7"
   bmcluster: ""  # Required only when cluster: true; set a published signed tag
   omnigent: "0.27.0"  # Exact coordinator/native runner release, never latest
+  playwright: "1.66.1"  # Exact test CLI; required only when playwright enabled
+  playwright_mcp: "0.0.88"  # Exact official MCP; keeps its separate engine/browser tree
 
 # Cluster release trust and host binding. All fields are required for an
 # opted-in installation, except discovery (off by default). Keep these empty
@@ -294,6 +303,11 @@ ufw:
 # credential config or first-party login on the credential-ready configured path.
 # Live Azure auth headers/model compatibility and step63 rerun remain unproven.
 omnigent:
+  # When both capabilities.omnigent and capabilities.playwright are true, step 63
+  # publishes the selectable "playwright" MCP registry service. Step 38 must have
+  # installed its selection first. No automatic attachment to agent sessions.
+  # Native confined HTTP on a dedicated internal Docker network, no public listener.
+  # Continuity/isolation require operator testing; use synthetic content initially.
   # Optional override: official immutable image matching versions.omnigent and
   # the host architecture. Omit to resolve and verify the official release image.
   # Format: ghcr.io/omnigent-ai/omnigent-server@sha256:<64 lowercase hex digits>

@@ -6,9 +6,11 @@ STEP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$STEP_DIR/../lib/common.sh"
 # shellcheck source=../lib/conf.sh
 . "$STEP_DIR/../lib/conf.sh"
+validate_capabilities "$_DEFAULT_CONF"
 load_conf
-if ! step_requires_caps "$STEP_DIR"; then
-  echo "Skipping shared Node runtime (omnigent disabled)."
+validate_node_consumers
+if ! cap_enabled playwright && ! cap_enabled omnigent; then
+  echo "Skipping shared Node runtime (playwright and omnigent disabled)."
   exit 0
 fi
 node_request="${EE_NODE_VERSION:-$(get_pinned_version node latest)}"

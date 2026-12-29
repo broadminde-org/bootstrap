@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 39-playwright — Install per-user Playwright CLI and browser binaries.
+# Retired owner: root 38-playwright now owns shared CLI/browser binaries.
 # System libraries belong to root-tier 06-playwright-deps (also dev-gated).
 # shellcheck disable=SC1091
 set -euo pipefail

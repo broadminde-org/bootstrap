@@ -525,7 +525,37 @@ source "$1"
             check=True,
         )
         self.assertIn("--request latest", result.stdout)
-        self.assertEqual((STEP / ".requires").read_text(), "docker\nomnigent\n")
+        self.assertFalse((STEP / ".requires").exists())
+        for capabilities, success, invoked in (
+            ("  playwright: true\n", True, True),
+            ("  playwright: true\n  omnigent: true\n", False, False),
+            ("  omnigent: true\n", False, False),
+            ("  playwright: true\n  omnigent: true\n  docker: true\n", True, True),
+            ("  playwright: false\n", True, False),
+            ("  playwright: yes\n", False, False),
+            ("  unknown: true\n", False, False),
+            ("  playwright: true\n  playwright: false\n", False, False),
+        ):
+            config.write_text("capabilities:\n" + capabilities)
+            result = ORIGINAL_RUN(
+                ["bash", "-c", harness, "bash", str(STEP / "run.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            with self.subTest(capabilities=capabilities):
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual("INVOKED" in result.stdout, invoked)
+        config.unlink()
+        result = ORIGINAL_RUN(
+            ["bash", "-c", harness, "bash", str(STEP / "run.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
 
 
 ORIGINAL_RUN = subprocess.run

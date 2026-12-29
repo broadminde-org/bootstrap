@@ -122,6 +122,7 @@ fi
 
 validate_capabilities "$CAPS_CONFIG"
 load_conf "$CAPS_CONFIG"
+validate_playwright_versions "$CAPS_CONFIG"
 
 # ---------------------------------------------------------------------------
 # Collect steps: flat files + directory scripts, sorted by numeric prefix

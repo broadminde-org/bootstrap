@@ -2,7 +2,7 @@
 # shellcheck disable=SC1091
 . "$(dirname "$0")/../lib/common.sh"
 
-# 06-playwright-deps — OS libraries required to launch Playwright browsers.
+# Retired owner: root 38-playwright now owns shared browser dependencies.
 #
 # The user tier (user/init.d/39-playwright) installs @playwright/test and downloads
 # chromium/firefox/webkit into ~/.cache/ms-playwright, but the browsers only
