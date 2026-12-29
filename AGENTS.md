@@ -70,10 +70,11 @@ capabilities:
   docker: true      # 50-docker, 55-lazydocker
   caddy: true       # root 60-caddy + user 60-caddy-context (both also require docker)
   kvm: false        # 57-kvm
-  dev: false        # 06-playwright-deps + user/22-python-dev, user/25-go, user/39-playwright,
+  dev: false        # user/22-python-dev, user/25-go,
                     # user/97-gh-auth-instructions, user/98-npm-shared, user/99-go-shared
   public: false     # 54-crowdsec (internet-facing hosts only)
   cluster: false    # 65-bmcluster (signed prebuilt release; no auto-activation)
+  playwright: false # root 25-node-runtime + 38-playwright; independent of dev/docker/omnigent
 ```
 
 - **Unlisted capabilities are disabled** (allowlist gating). Host confs may
@@ -90,10 +91,11 @@ Current capability map (verify against `*/.requires` files before editing):
 
 | Capability | Gated steps |
 |---|---|
-| `docker` | `init.d/15-python-runtime`, `init.d/25-node-runtime`, `init.d/50-docker`, `init.d/55-lazydocker`, `init.d/60-caddy`, `init.d/63-omnigent`, `user/init.d/60-caddy-context` |
+| `docker` | `init.d/15-python-runtime`, Omnigent use of `init.d/25-node-runtime`, `init.d/50-docker`, `init.d/55-lazydocker`, `init.d/60-caddy`, `init.d/63-omnigent`, `user/init.d/60-caddy-context` |
 | `caddy` | `init.d/60-caddy`, `user/init.d/60-caddy-context` (with `docker`) |
 | `kvm` | `init.d/57-kvm` |
-| `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
+| `dev` | `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
+| `playwright` | root `init.d/25-node-runtime` (OR `omnigent`), `init.d/38-playwright`; independent of `dev`, `docker`, `omnigent` |
 | `public` | `init.d/54-crowdsec` |
 | `cluster` | `init.d/65-bmcluster` (independent of `docker` and `dev`) |
 | `omnigent` | root `init.d/15-python-runtime`, `init.d/25-node-runtime`, `init.d/63-omnigent` (all also require `docker`; immutable runner runtimes, official coordinator container and native runner) |
@@ -209,7 +211,9 @@ secret values; do not capture or publish it in result artifacts.
 
 ## Omnigent Runtime Policy
 
-Root `15-python-runtime` and `25-node-runtime` each require `docker`, then `omnigent`, and
+Root `15-python-runtime` requires `docker`, then `omnigent`; `25-node-runtime`
+runs for `playwright OR omnigent` and still requires Docker whenever Omnigent is
+enabled, including direct entry and when both consumers are enabled. They
 install immutable, root-owned uv/managed CPython and official Node distributions
 under `/opt/bootstrap/runtimes`. They atomically publish root-owned `0644`
 `python.json` and `node.json` selection records after validation; records are
@@ -233,7 +237,8 @@ These runtime steps never control services. Step 63 requires an existing validat
 selection, independently enforces CPython 3.12+, and never installs runtimes or
 executes another numbered step, directly or through a runner. Deploy-user steps
 20/35, Ruff, nvm, developer npm tools, profiles, projects and lockfiles are unchanged.
-The full root run orders 15 before 25 before 63. A resume from 25 does not run 15;
+The full root run orders 15 before 25 before 63, with optional 38 between 25 and 63.
+A resume from 25 does not run 15;
 a single 63 selector does not run either prerequisite.
 
 All commands below are manual operator actions, working directory repository root:
@@ -254,6 +259,49 @@ ownership, listeners and backups before rollout; see `omnigent/linux-deployment.
 Runtime-only changes leave active services untouched until explicit step 63.
 Keep old runtimes, private environments and CLI trees for reviewed rollback;
 no automatic cleanup, account reset, database move or route deregistration.
+
+### Shared Playwright Ownership
+
+Root `38-playwright` is the sole active owner of shared Playwright OS dependencies,
+test CLI/MCP packages and matching Chromium/Firefox/WebKit browsers under
+`/opt/bootstrap/playwright`. Root `06-playwright-deps.disabled` and user
+`39-playwright.disabled` are retired; their old selectors must error. Existing
+user caches/packages are retained; project-local packages and browsers remain
+project-owned. User cache maintenance must never touch shared trees.
+
+Explicit operator opt-in uses `capabilities.playwright: true`,
+`versions.playwright: "1.66.1"` and `versions.playwright_mcp: "0.0.88"` in the
+selected host config. Agents never edit human configs to enable this feature.
+Order root `25 -> 38 -> 63` when both consumers are selected; independent 38 needs
+the existing validated shared Node record, not Python, Docker or Omnigent, and
+never installs a runtime or activates services. Disabling skips provisioning,
+never uninstalls. Shared wrappers do not replace project revision selection.
+Native `bootstrap-playwright test [args]` uses the selected test CLI with a scrubbed
+environment/private HOME/tmp scratch and caller project access; it is not MCP
+confinement. MCP remains fixed-selector-only without caller workspace grants;
+install/uninstall/general CLI command passthrough is refused.
+
+Official MCP deliberately retains `browser_run_code_unsafe`: arbitrary server
+JavaScript can read admitted mounts, spawn executables, modify disposable state
+and use available loopback/private/internet networking. Agent instructions are
+defense in depth, not a security boundary. Bubblewrap must protect excluded host
+state even under that assumption; no unconfined fallback or browser-only claim.
+See [operator rollout, smoke and caller gate](omnigent/linux-deployment.md#shared-playwright)
+for exact commands and recommended agent denial text. Existing Kilo callers and
+agent definitions remain unchanged and require separate migration approval.
+When both `playwright` and `omnigent` are enabled, explicit step 63 provisions the
+confined official HTTP service, dedicated internal Docker network, endpoint-specific
+nftables ingress guard, narrow UFW INPUT allowance and read-only `playwright` MCP
+registry catalog. Service receipts require MCP initialization/catalog readiness,
+not just systemd active state; interrupted file targets retain protected admission
+evidence. Actual nftables readback, packet paths and reboot remain operator checks. Step 38
+only publishes the additional fixed private HTTP launcher; it never starts services.
+Registry selection is per session, never automatic attachment. The user approved
+deferring continuity/isolation qualification until operator deployment: Omnigent
+0.27.0 still uses operation-scoped upstream sessions. Do not claim continuity,
+isolation, packet-path or live confinement from source/offline tests; initially use
+synthetic content, not real credentials/private authenticated browser state.
+No upstream patch, custom lifecycle bridge or built-in browser enablement is included.
 
 ## Omnigent Service Policy
 
@@ -426,8 +474,9 @@ a missing/non-numeric `--from` operand.
    `require_deploy_user` from `init.d/lib/user.sh`, never raw `SUDO_USER`.
 6. Add `.requires` only if the step depends on an optional capability; add
    the capability flag to `example.bootstrap.conf.yml`, this file's table,
-   **and every host conf** — an unlisted capability is disabled, so a new
-   capability activates nowhere until each host opts in.
+   and document operator opt-in for host confs — an unlisted capability is
+   disabled, so a new capability activates nowhere until each host opts in.
+   Never edit human host configs to enable a feature without explicit authority.
 
 ## Testing
 

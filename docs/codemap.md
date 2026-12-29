@@ -43,7 +43,7 @@ flowchart TD
 | Runs as | root, normally via `sudo` | deploy user, never root |
 | Install target | `/etc`, `/usr`, system services, root-owned `/opt/bootstrap/runtimes`, service accounts, shared root:admins `/opt/infra/` | `$HOME/.local/`, `$HOME/.config/`, `$HOME/.kilo/` |
 | Shared config | `init.d/lib/conf.sh` | sources `../init.d/lib/conf.sh` through user `lib/common.sh` |
-| Tool/dependency ownership | apt, system accounts, Docker, sshd, ufw, fail2ban, CrowdSec; immutable uv/CPython/Node for Omnigent | nvm/Node, uv/Python, Go, npm, Kilo, deploy-user config (unchanged) |
+| Tool/dependency ownership | apt, system accounts, Docker, sshd, ufw, fail2ban, CrowdSec; immutable uv/CPython/Node for Omnigent; shared Node and Playwright CLI/MCP/browsers | nvm/Node, uv/Python, Go, npm, Kilo, deploy-user config (unchanged) |
 
 This table describes provisioning ownership, not authority granted to an LLM.
 Chat LLM sessions do not execute privilege escalation. Root-tier commands are
@@ -55,9 +55,9 @@ when elevated work is required.
 ```mermaid
 flowchart LR
     subgraph Root["Root tier"]
-        RH["01 hostname"] --> R1["02 apt"] --> R2["05 packages"] --> R3["06 Playwright deps"]
-        R3 --> R4["10 deploy user"] --> RP["15 Python runtime (omnigent)"] --> R5["20 groups"] --> RN["25 Node runtime (omnigent)"] --> R6["30 sudo"]
-        R6 --> R7["40 profile"] --> R9["50 Docker"]
+        RH["01 hostname"] --> R1["02 apt"] --> R2["05 packages"]
+        R2 --> R4["10 deploy user"] --> RP["15 Python runtime (omnigent)"] --> R5["20 groups"] --> RN["25 Node runtime (playwright OR omnigent)"] --> R6["30 sudo"]
+        R6 --> R38["38 shared Playwright (playwright)"] --> R7["40 profile"] --> R9["50 Docker"]
         R9 --> R10["51 SSH hardening"] --> R11["52 ufw"] --> R12["53 fail2ban"]
         R12 --> R13["54 CrowdSec"] --> R14["55 lazydocker"] --> R15["56 SSH client"]
         R15 --> R16["57 KVM"] --> R17["58 mDNS"] --> R18["59 gh cli"] --> RC["60 Caddy"] --> RF["62 firewall-rule"] --> RO["63 Omnigent coordinator container + native runner"] --> R19["65 bmcluster (opt-in)"]
@@ -65,7 +65,7 @@ flowchart LR
     subgraph User["User tier"]
         U1["10 llmdocs"] --> U2["12 bashrc"] --> U3["15 direnv"] --> U4["20 Python"]
         U4 --> U22["22 Python dev: Ruff (dev)"] --> U5["25 Go"] --> U6["30 scripts"] --> U7["35 Node"] --> U8["36 Kilo"]
-        U8 --> U9["37 Kilo settings"] --> U10["38 Woodpecker CLI"] --> U11["39 Playwright"] --> U12["40 npx skills"]
+        U8 --> U9["37 Kilo settings"] --> U10["38 Woodpecker CLI"] --> U12["40 npx skills"]
         U12 --> U13["60 Caddy context"] --> U14["97 gh auth instructions"] --> U15["98 npm shared"] --> U16["99 Go shared"]
     end
     Root -->|"log in as deploy user"| User
@@ -78,14 +78,16 @@ Capabilities are parsed by `init.d/lib/conf.sh`. A capability is enabled only
 when listed and set to `true` — unlisted capabilities are disabled. Both runners
 fail preflight if the config file or `capabilities:` block is missing. Omitted
 user-tool and Caddy version pins default to `latest`; bmcluster instead requires
-an exact signed-release tag whenever `cluster` is enabled.
+an exact signed-release tag whenever `cluster` is enabled. Playwright requires
+exact `playwright` and `playwright_mcp` pins when enabled.
 
 | Capability | Gated steps |
 |---|---|
-| `docker` | `init.d/15-python-runtime`, `init.d/25-node-runtime`, `init.d/50-docker`, `init.d/55-lazydocker`, `init.d/60-caddy`, `init.d/63-omnigent`, `user/init.d/60-caddy-context` |
+| `docker` | `init.d/15-python-runtime`, Omnigent use of `init.d/25-node-runtime`, `init.d/50-docker`, `init.d/55-lazydocker`, `init.d/60-caddy`, `init.d/63-omnigent`, `user/init.d/60-caddy-context` |
 | `caddy` | `init.d/60-caddy`, `user/init.d/60-caddy-context` (also requires `docker`) |
 | `kvm` | `init.d/57-kvm` |
-| `dev` | `init.d/06-playwright-deps`, `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/39-playwright`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
+| `dev` | `user/init.d/22-python-dev`, `user/init.d/25-go`, `user/init.d/97-gh-auth-instructions`, `user/init.d/98-npm-shared`, `user/init.d/99-go-shared` |
+| `playwright` | root `init.d/25-node-runtime` (OR `omnigent`), `init.d/38-playwright`; no `dev`/Docker/Omnigent prerequisite |
 | `public` | `init.d/54-crowdsec`; also enables CrowdSec integration in `60-caddy` when present |
 | `cluster` | `init.d/65-bmcluster` (no Docker/dev prerequisite; preparation only) |
 | `omnigent` | root `init.d/15-python-runtime`, `init.d/25-node-runtime`, `init.d/63-omnigent` (all require `docker`; immutable runner runtimes, official coordinator container, native runner) |
@@ -99,7 +101,8 @@ name, or a nonexistent user is a hard error.
 
 The example configuration also contains `versions:` pins for `uv`, `python`,
 `kilo`, `go`, `node`, `caddy`, exact signed-release `bmcluster`, and exact-release
-`omnigent`; `skills.agents` for explicit `npx skills` targets;
+`omnigent`, exact `playwright: "1.66.1"` and `playwright_mcp: "0.0.88"`;
+`skills.agents` for explicit `npx skills` targets;
 and `caddy.base_domain` plus `caddy.wildcards` for wildcard zone rendering.
 Optional `caddy.host_wildcard: true` includes `<host.hostname>.<base_domain>`
 and `*.<host.hostname>.<base_domain>` for certificate coverage.
@@ -112,17 +115,24 @@ tools installed; unconditional `20-python` still ensures uv and managed CPython.
 
 ## Root-Tier Step Ownership
 
+Shared native `bootstrap-playwright test [args]`/`--help` use the selected test CLI
+with scrubbed environment/private HOME/tmp scratch and caller project workspace;
+they are not MCP-confined. Install/uninstall/general command passthrough is refused.
+Confined smoke and fixed-selector MCP remain separate. Rollback restores matched
+selection/dispatcher/wrappers while retaining Node/release/launcher trees.
+
 | Step | What it installs or configures |
 |---|---|
 | `01-hostname` | Reads optional `host.hostname` from the selected config; validates a short DNS label, sets static/runtime hostname, reconciles `127.0.1.1` in `/etc/hosts`, and preserves it through cloud-init. Empty/omitted leaves the host unchanged. Renaming affects hostname-specific config discovery on the next run. |
 | `02-apt-update-upgrade` | Refreshes apt indexes and applies pending upgrades. |
 | `05-packages` | Installs baseline packages from `packages.txt`, including curl, git, sudo, jq, openssl, gettext-base, direnv, build tools and trusted system `python3-yaml` for root nested-config preflight. |
-| `06-playwright-deps` | Installs distro-specific shared libraries required by Chromium, Firefox, and WebKit. Unknown distros are skipped with instructions. Requires `dev`. |
+| `06-playwright-deps.disabled` | RETIRED; root 38 is the sole shared browser-dependency owner. Old selectors error; no user-cache cleanup. |
 | `10-create-deploy-user` | Creates the configured non-root deploy user, home, shell, and sudo membership; applies the bootstrap password and/or enrolls `BOOTSTRAP_SSH_PUBKEY` into `authorized_keys`. Parameters come from the environment or a parsed repo-root `.env`. |
 | `15-python-runtime` | Requires `docker`, then `omnigent`; installs immutable root-owned versioned uv/managed CPython under `/opt/bootstrap/runtimes`, validates then atomically publishes root-owned `0644` `python.json`. Numeric major/minor/exact requests reuse matching managed CPython; `latest` resolves from selected uv's stable catalog without fallback. Never controls services or replaces OS Python. |
 | `20-groups` | Adds the resolved deploy user to groups listed in `groups.txt`: `adm`, `docker`, `sudo`, and `systemd-journal`. |
-| `25-node-runtime` | Requires `docker`, then `omnigent`; installs immutable root-owned official Node distributions under `/opt/bootstrap/runtimes`, validates then atomically publishes root-owned `0644` `node.json`. Supports exact/partial requests; `latest` selects the newest stable release actually marked LTS in the official index. Never controls services or changes user nvm/global PATH. |
+| `25-node-runtime` | Internal `playwright OR omnigent` guard; Docker required whenever Omnigent is enabled, including direct entry/both consumers. Installs immutable root-owned official Node distributions under `/opt/bootstrap/runtimes`, validates then atomically publishes root-owned `0644` `node.json`. Supports exact/partial requests; `latest` selects the newest stable release actually marked LTS in the official index. Never controls services or changes user nvm/global PATH; general `.requires` remains AND. |
 | `30-passwordless-sudo` | Manages a validated (temp-file + `visudo -cf` before install) sudoers drop-in with verb-scoped systemctl entries, the exact cscli bouncer commands, and the root-owned maintenance wrappers it installs to `/usr/local/sbin/`. |
+| `38-playwright` | Sole shared owner of pinned test CLI/MCP packages, matching Chromium/Firefox/WebKit and OS dependencies under `/opt/bootstrap/playwright`. Requires only `playwright` and an existing validated shared Node selection. Publishes `bootstrap-playwright`/`bootstrap-playwright-mcp` and the fixed private `bootstrap-playwright-mcp-http` service launcher; no runtime installation, service activation or project/user revision replacement. Step 63 owns optional Omnigent registry integration. Retains immutable old trees; native MCP uses disposable bubblewrap confinement, with unsafe server-code/network exposure expressly accepted. See [rollout and caller gate](../omnigent/linux-deployment.md#shared-playwright). |
 | `40-profile` | Adds the marker-guarded PATH block for `~/.local/bin` and `~/.kilo/bin` to the deploy user’s `~/.profile`. |
 | `45-woodpecker-local.disabled` | RETIRED — formerly provisioned a dedicated `woodpecker` service account for the local backend. Canonical architecture: the local agent runs as the deploy user via a user systemd unit from the ci repo's `init.d/20-agent-local`. Kept for reference only; never re-enable without an ADR. |
 | `50-docker` | Installs Docker CE, Compose/buildx plugins, and merges dual-stack IPv4/IPv6 daemon settings into `daemon.json` (app-added keys survive re-runs; fingerprint-pinned GPG key). After the daemon is running, owns edge creation/validation using the former step 60 random non-overlapping `/16` allocator within `172.16.0.0/12`; validates rather than replaces existing edge. Requires `docker`. |
@@ -212,7 +222,8 @@ sudo ./init.sh 63-omnigent
 ```
 
 Expected: validated immutable selections before application provisioning. A full
-`sudo ./init.sh` orders 15 before 25 before 63; `sudo ./init.sh --from 25` skips 15;
+`sudo ./init.sh` orders 15 before 25 before 63, with optional 38 between 25 and 63;
+`sudo ./init.sh --from 25` skips 15;
 a single 63 selector installs no prerequisites. Runtime-only changes never touch
 active services until explicit step 63. Keep old runtimes/private tools/CLI trees
 for application/schema-reviewed rollback; no automatic cleanup or account/database
@@ -235,7 +246,7 @@ listener checks are in `omnigent/linux-deployment.md`.
 | `36-kilo` | Installs `@kilocode/cli` from npm and removes stale legacy Kilo installations. |
 | `37-kilo-settings` | Deploys canonical agents/commands/rules and default/selected optional skills with private per-file receipts, preserving destination-only extras and retaining deselected optionals without refresh. Retires explicit unchanged receipt-owned files only. Preflights roots/manifests/selection/state. Seeds absent JSON/ignore files; reports local differences without live values. Migrates ordered managed Bash/seeded-MCP denials with JSONC-only rollback. No scratch/timer provisioning. Source edits require separately approved rollout and fresh-session discovery; full rollout remains nontransactional. |
 | `38-woodpecker-cli` | Installs the pinned Woodpecker CLI into `~/.local/bin/`. |
-| `39-playwright` | Requires `dev`; installs global `@playwright/test` into the deploy user's default nvm Node tree and browser binaries into `~/.cache/ms-playwright`. Re-running restores a cleared cache; disabling `dev` does not uninstall prior browsers. |
+| `39-playwright.disabled` | RETIRED; existing user packages/cache remain, but root 38 owns shared provisioning. Old selectors error; project-owned revisions remain independent. |
 | `40-npx-skills` | Installs the configured general and UI engineering skills through `npx skills` for explicit agents. |
 | `60-caddy-context` | Requires `docker` and `caddy`; installs user skills and context only. Root `init.d/60-caddy` owns the stack and CLI. |
 | `97-gh-auth-instructions` | Requires `dev`; points operators to the interactive `~/scripts/bootstrap-access` walk (and the underlying `github-access` helper); does not authenticate or modify credentials. |

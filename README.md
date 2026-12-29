@@ -48,6 +48,8 @@ replacing its inode, and resolves managed minor-version aliases to canonical tre
 Foreign lock state and unsafe runtime contents still refuse.
 Step 25 skips valid prerelease entries in the official Node index, selecting only
 stable releases and requiring LTS for `latest`; malformed index entries still fail.
+Step 25 also runs for independent `playwright` use without Docker or Python;
+enabling Omnigent always requires Docker, even when Playwright is enabled too.
 
 After reviewing fresh or partial new-layout state and taking backups, the operator
 runs these commands **from the repository root**, never through an agent:
@@ -64,7 +66,8 @@ System Python/PyYAML is required for root configuration/input preflight; absent
 mutation, not install it from a service or user phase. Root `05-packages` also owns
 this system dependency; the apt command above is an independent manual alternative.
 A full `sudo ./init.sh`
-orders 15 before 25 before 63. `sudo ./init.sh --from 25` omits step 15; a single
+orders 15 before 25 before 63 (with 38 between 25 and 63 when Playwright is enabled).
+`sudo ./init.sh --from 25` omits step 15; a single
 63 selector installs neither prerequisite. Missing selections require the explicit
 15/25 commands above. Root 63 creates or strictly validates only the locked, nologin
 native `omnigent-runner` account, installs bubblewrap, and snapshots the
@@ -661,9 +664,10 @@ prerequisites fails before any step runs.
 | Capability | Steps gated | Default |
 |---|---|---|
 | `caddy` | root-tier 60-caddy + user-tier 60-caddy-context | `true` |
-| `docker` | root-tier 15-python-runtime, 25-node-runtime, 50-docker, 55-lazydocker, 60-caddy, 63-omnigent + user-tier 60-caddy-context | `true` |
+| `docker` | root-tier 15-python-runtime, Omnigent use of 25-node-runtime, 50-docker, 55-lazydocker, 60-caddy, 63-omnigent + user-tier 60-caddy-context | `true` |
 | `kvm` | 57-kvm | `false` |
-| `dev` | 06-playwright-deps, user-tier 22-python-dev, 25-go, 39-playwright, 97-gh-auth-instructions, 98-npm-shared + 99-go-shared | `false` |
+| `dev` | user-tier 22-python-dev, 25-go, 97-gh-auth-instructions, 98-npm-shared + 99-go-shared | `false` |
+| `playwright` | root-tier 25-node-runtime (OR omnigent), 38-playwright; independent of dev/docker/omnigent | `false` |
 | `public` | 54-crowdsec | `false` |
 | `cluster` | 65-bmcluster (preparation only; no Docker/Go dependency) | `false` |
 | `omnigent` | root-tier 15-python-runtime, 25-node-runtime, 63-omnigent (all require docker; immutable runner runtimes, official coordinator container, native runner) | `false` |
@@ -671,7 +675,9 @@ prerequisites fails before any step runs.
 
 Always-run root-tier steps (no `.requires`): 01-hostname, 02-apt, 05-packages, 10-user,
 20-groups, 30-sudo, 40-profile, 51-ssh-hardening, 52-ufw,
-53-fail2ban, 56-ssh-client, 58-mdns, 59-gh-cli, 62-firewall-rule. Step 62 installs
+53-fail2ban, 56-ssh-client, 58-mdns, 59-gh-cli, 62-firewall-rule. Step 25 has an
+internal `playwright OR omnigent` guard, not an unconditional install or a change
+to general `.requires` AND semantics. Step 62 installs
 root-owned app policy tooling and, with running central Caddy or an existing
 registry, initializes/reconciles the registry and enables its reconciliation and
 inspection units. Fresh non-Caddy hosts defer registry activation rather than
@@ -869,6 +875,8 @@ supported. This does not change the user-tier nvm installer's version policy.
 | `node` | `EE_NODE_VERSION` | User Node.js via nvm; immutable official Node for root shared runtimes |
 | `caddy` | `CADDY_VERSION` | Central Caddy builder, binary, and runtime (exact version or `"latest"`) |
 | `bmcluster` | None | YAML `versions.bmcluster`: exact signed prebuilt release tag (required only when `cluster: true`; no latest fallback) |
+| `playwright` | None | YAML `versions.playwright: "1.66.1"`: shared test CLI/browser pin, required when `playwright: true` |
+| `playwright_mcp` | None | YAML `versions.playwright_mcp: "0.0.88"`: official shared MCP/engine pin, required when `playwright: true` |
 
 ### Cluster host preparation
 
@@ -914,7 +922,7 @@ helper).
 
 ### Example configurations
 
-**Full public app server** (Docker + Central Caddy + CrowdSec + Playwright browser deps):
+**Full public app server** (Docker + Central Caddy + CrowdSec + shared Playwright):
 ```yaml
 capabilities:
   docker: true
@@ -922,6 +930,11 @@ capabilities:
   kvm: false
   dev: true
   public: true
+  playwright: true
+
+versions:
+  playwright: "1.66.1"
+  playwright_mcp: "0.0.88"
 ```
 
 **Public app server** (Docker + CrowdSec, no VMs, no browser-test deps):
@@ -934,7 +947,7 @@ capabilities:
   public: true
 ```
 
-**Internal build server** (Docker + KVM + Playwright deps, pinned versions, no edge proxy):
+**Internal build server** (Docker + KVM + shared Playwright, pinned versions, no edge proxy):
 ```yaml
 capabilities:
   docker: true
@@ -942,6 +955,7 @@ capabilities:
   kvm: true
   dev: true
   public: false
+  playwright: true
 
 versions:
   uv: "latest"
@@ -949,6 +963,8 @@ versions:
   kilo: "latest"
   go: "1.26.4"
   node: "24.5.0"
+  playwright: "1.66.1"
+  playwright_mcp: "0.0.88"
 ```
 
 **Minimal private host** (bare baseline, no Docker, no extras):
@@ -980,15 +996,16 @@ bootstrap/
 │   ├── 02-apt-update-upgrade/        # apt-get update + upgrade -y
 │   ├── 05-packages/                  # git, curl, wget, vim, htop, unzip, ca-certificates, sudo,
 │   │   └── packages.txt              #   gnupg, gettext-base, jq, openssl, direnv, build-essential
-│   ├── 06-playwright-deps/           # browser shared libs (Chromium/Firefox/WebKit; dev-gated)
+│   ├── 06-playwright-deps.disabled/  # RETIRED: root 38 owns shared browser dependencies
 │   ├── 10-create-deploy-user/        # useradd + chpasswd + sudo group + SSH key enrollment (idempotent)
 │   ├── 15-python-runtime/            # immutable root uv/managed CPython + python.json (docker + omnigent)
 │   ├── 20-groups/                    # DEPLOY_USER → groups from groups.txt
 │   │   └── groups.txt                # adm, docker, sudo, systemd-journal, kvm, libvirt
-│   ├── 25-node-runtime/              # immutable official Node + node.json (docker + omnigent)
+│   ├── 25-node-runtime/              # immutable official Node + node.json (playwright OR omnigent)
 │   ├── 30-passwordless-sudo/         # writes /etc/sudoers.d/99-<user>-passwordless (visudo-checked first)
 │   │   ├── commands.txt              # verb-scoped systemctl, exact cscli bouncer cmds, maintenance wrappers
 │   │   └── wrappers/                 # root-owned /usr/local/sbin helpers (drop-caches, prune-text-logs)
+│   ├── 38-playwright/                # shared pinned test CLI/MCP + browsers (playwright only)
 │   ├── 40-profile/                   # writes bootstrap-managed PATH block to the deploy user's .profile
 │   │   └── profile.snippet           # idempotent ~/.local/bin + ~/.kilo/bin PATH block
 │   ├── 45-woodpecker-local.disabled/ # RETIRED: local agent runs as deploy user via ci/init.d/20-agent-local
@@ -1023,7 +1040,7 @@ bootstrap/
 │   │   ├── 36-kilo/                  # installs Kilo CLI via npm (after Node)
 │   │   ├── 37-kilo-settings/         # deploys Kilo context, permissions, and global LLM safety rules
 │   │   ├── 38-woodpecker-cli/        # installs pinned Woodpecker CLI into ~/.local/bin/
-│   │   ├── 39-playwright/            # installs Playwright into nvm + browsers into user cache (dev-gated)
+│   │   ├── 39-playwright.disabled/   # RETIRED: retained user packages/caches are not shared ownership
 │   │   ├── 40-npx-skills/            # installs agent skills via npx skills CLI
 │   │   ├── 60-caddy-context/         # per-user skills/docs only; no stack provisioning
 │   │   ├── 97-gh-auth-instructions/  # points operators to the interactive ~/scripts/github-access helper (dev-gated)
@@ -1093,7 +1110,13 @@ Every step in both tiers is designed to be safe to re-run:
 - `36-kilo` — resolves `@kilocode/cli@latest` through npm, removes legacy native and nvm-local Kilo installs, and verifies the installed package version.
 - `37-kilo-settings` — deploys canonical agents, commands, rules, default skills and explicitly selected optional skills, preserving destination-only extras. Managed destination edits are overwritten on an approved deployment. Deselected installed optionals are reported and retained without refresh, not uninstalled. Per-file deployment receipts live outside loaded context at `~/.local/state/bootstrap/kilo-context/` (directory `0700`, files `0600`), advancing after each successful write/comparison. Roots, paths, manifests, selections and receipts are preflighted before deployment. Explicit retired files are deleted only when authentic deployment receipts identify unchanged content; modified files, unknown legacy ownership and nested extras are preserved. The step does not provision scratch directories or timers. Existing `kilo.json` and bootstrap `.kilocodeignore` remain user-maintained, with filename-only manual-merge notices, never raw diffs. Recognized JSONC receives managed instructions and ordered Bash/named seeded-MCP denials through offline structural checks only; the step never invokes the client, and effective-configuration validation is a separate operator action. Tool permissions, visibility and server connections are distinct; no startup or sandbox guarantee follows. Rollout is nontransactional: earlier file writes/receipts/retirement survive a later JSONC failure. Source edits are not live until separately approved rollout and operator-chosen reload; review the complete destination/receipt recovery set and verify fresh-session discovery.
 
-- `39-playwright` — requires `dev`; installs `@playwright/test` into the deploy user's default nvm Node version if absent and restores missing browser binaries in `~/.cache/ms-playwright` without privilege escalation. Disabling `dev` does not remove prior installs.
+- Root `38-playwright` is the sole shared owner: exact `versions.playwright: "1.66.1"` and `versions.playwright_mcp: "0.0.88"`, matching browsers and OS dependencies. `capabilities.playwright` is independent of `dev`, Docker and Omnigent; disabled/omitted skips provisioning without uninstalling. Root 25 supplies Node; 38 never installs runtimes or activates services. Retired root 06/user 39 selectors error; prior user installs remain. `bootstrap-playwright` and `bootstrap-playwright-mcp` do not override project-owned revisions or user `playwright`. Shared browsers are not restored by user-cache maintenance. With both Playwright and Omnigent enabled, explicit step 63 provisions the confined native HTTP service, dedicated internal Docker network, ingress guard and selectable `playwright` registry catalog; existing callers are unchanged. See [operator rollout and smoke](omnigent/linux-deployment.md#shared-playwright) for opt-in, `25 -> 38 -> 63`, rollback limits, accepted unsafe server-code/network exposure and recommended agent restrictions. Continuity/isolation remain operator tests after deployment, not demonstrated capability.
+
+Shared `bootstrap-playwright test [args]` and `--help` run the exact selected native
+test CLI with scrubbed environment/private HOME/tmp scratch and caller project
+access, explicitly not MCP confinement. Install/uninstall/general command passthrough
+is refused. Confined smoke and selector-only MCP do not admit the caller workspace.
+See the linked rollout guidance for matched selection/dispatcher/wrapper checkpoints.
 
 ### Official-client role permissions (step 37)
 

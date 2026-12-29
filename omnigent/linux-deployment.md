@@ -10,8 +10,9 @@ reboot or rollback scenario.
 
 ## Release And Ownership
 
-Enable both `docker` and `omnigent`. Root steps 15/25/63 require `docker` first,
-then `omnigent`; Caddy is conditional, not a standalone prerequisite. Disabling a
+Enable both `docker` and `omnigent`. Root steps 15/63 require `docker` first,
+then `omnigent`; 25 runs for `playwright OR omnigent`, requiring Docker whenever
+Omnigent is enabled. Caddy is conditional, not a standalone prerequisite. Disabling a
 capability skips provisioning, never uninstalls or stops existing components.
 
 `versions.omnigent` is one exact release for the coordinator and native runner
@@ -341,7 +342,8 @@ sudo ./init.sh 63-omnigent
 
 The apt command is an alternative to root 05's parser dependency. Integrated mode
 also requires already qualified central Caddy; standalone does not run step 60.
-Full root runs order 15 before 25 before 63; `--from 25` omits 15, single 63 runs
+Full root runs order 15 before 25 before 63, with optional 38 between 25 and 63;
+`--from 25` omits 15, single 63 runs
 neither prerequisite. Expected after qualified activation: healthy pinned
 coordinator, persistent fresh data, active native runner with intended human grant.
 No native server unit or native Omnigent INPUT/UFW gates are installed.
@@ -422,6 +424,318 @@ Offline checks must cover both modes, disabled inputs, effective Compose admissi
 runner-only providers/harnesses, pinned release matching, policy loading,
 health-qualified recovery and stable enrollment. They do not prove live readiness,
 UI access, sandbox enforcement, packet paths, idempotent rerun, reboot or rollback.
+
+## Shared Playwright
+
+Root `38-playwright` is the sole active shared owner of OS dependencies, exact
+`@playwright/test@1.66.1`, official `@playwright/mcp@0.0.88` and their matching
+Chromium, Firefox and WebKit revisions under `/opt/bootstrap/playwright`. The MCP
+package uses a different engine/revision set from the test CLI; do not deduplicate
+them or substitute project browsers. Root `06-playwright-deps.disabled` and user
+`39-playwright.disabled` are retired and their old selectors must error, not run
+all steps or silently succeed. Existing user packages/caches remain installed;
+project-local packages/browsers remain project-owned. User cache maintenance must
+not touch the shared trees or restore them through a user install.
+
+### Offline Source Checks
+
+From `/home/luke/bootstrap`, as non-root with an existing `$HOME/.tmpdir`:
+
+```bash
+/usr/bin/python3 -B -m unittest discover -s init.d/38-playwright/tests -v
+/usr/bin/python3 -B tests/test_omnigent_capabilities.py
+/usr/bin/python3 -B tests/test_playwright_runners.py
+bash user/init.d/30-scripts/tests/playwright-cache.sh
+bash init.d/63-omnigent/tests/test-provisioning.sh
+```
+
+The aggregate requires the existing
+`$HOME/.local/share/uv/tools/omnigent/bin/python` and `/usr/bin/systemd-analyze`;
+do not install prerequisites from an agent session. The new-step fixtures require
+system Python's Linux memfd support and stub provisioning/launch commands. Cache
+tests stub deletion and retain synthetic scratch. These checks qualify source
+orchestration, not real installation, browsers, kernel confinement or live callers.
+
+### Operator Opt-In And Ordering
+
+Operators, not agents, merge these exact entries into the runner-selected host
+config (`<hostname>.conf.yml` takes precedence over `bootstrap.conf.yml`), preserving
+all unrelated values and extras. Do not copy over an existing human config:
+
+```yaml
+capabilities:
+  playwright: true
+versions:
+  playwright: "1.66.1"
+  playwright_mcp: "0.0.88"
+```
+
+Omitted/false `playwright` skips provisioning, never uninstalls. It requires neither
+`dev`, Docker nor Omnigent. Root 25 runs for `playwright OR omnigent`; Omnigent still
+requires Docker, including direct 25 invocation and when both consumers are enabled.
+General `.requires` semantics remain AND. Independent 38 requires an existing
+validated shared Node record (Node >=20), not Python or step 15; it never executes
+25, falls back to system Node/nvm, downloads on launcher invocation or activates
+services. Admit only supported Debian/Ubuntu platforms and usable unprivileged
+namespaces; no platform override or unconfined fallback.
+
+DNS admission binds only the resolved `/etc/resolv.conf` file read-only, never
+`/run` or a resolver runtime directory. The exact systemd-resolved targets
+`/run/systemd/resolve/{resolv.conf,stub-resolv.conf}` and their immediate directory
+may be owned by root or the `systemd-resolve` system account. Their no-follow
+metadata must remain consumer-readable, non-group/world-writable and free of
+special modes; the file must be regular and single-link, the directory real,
+and `/run/systemd` and its ancestors still root-owned and safe. Other targets
+retain strict root-owned admission. This DNS-data exception does not relax
+shared runtime ownership or admit resolver sockets/state. Live DNS/browser
+compatibility remains part of operator acceptance.
+
+Manual operator commands, working directory `/home/luke/bootstrap`, after reviewing
+existing ownership, compatible retained runtimes and a protected rollback checkpoint:
+
+```bash
+sudo ./init.sh 25-node-runtime
+sudo ./init.sh 38-playwright
+```
+
+Expected: validated root-owned shared Node, pinned immutable CLI/MCP/browser trees,
+then a validated published selection and shared wrappers. No Omnigent activation.
+Missing Node must fail with step-25 guidance. A failed installation/publication must
+retain the previous valid selection and old trees. OS package changes are not
+transactional. After synthetic non-root acceptance, repeat these single-step
+commands separately to qualify unchanged reruns. On a disposable host, separately
+exercise `sudo ./init.sh --from 25` only after reviewing every later enabled step:
+resume is not a Playwright-only command and may activate 63.
+
+When both consumers are enabled, the explicit sequence is root `25 -> 38 -> 63`
+(after Omnigent's separate Python/Docker prerequisites). Run
+`sudo ./init.sh 63-omnigent` only under its separate deployment gate; 38 itself
+does not register an MCP, install a transport/service or change runner/coordinator
+configuration. Shared wrappers do not replace user `playwright` or project-selected
+revisions. Disabling/re-enabling, controlled Node/package changes, interrupted
+publication, reboot and retained-selection rollback need separate operator checks.
+Never delete old releases to force a rerun or claim automatic OS dependency rollback.
+
+`bootstrap-playwright test [args]` and `bootstrap-playwright --help` invoke the
+exact selected native test CLI as the non-root caller, with a scrubbed environment,
+private HOME/tmp scratch under the caller's provisioned `HOME/.tmpdir`, and the
+selected browser cache. Native project tests can access the caller's project
+workspace and are **not MCP-confined**; do not run untrusted project code or infer
+MCP isolation from their success. Only the `test` subcommand accepts test arguments;
+install, uninstall and general command passthrough are refused. Confined CLI smoke
+and selector-only MCP remain separate entrypoints without caller workspace grants.
+
+### Matched Checkpoint And Rollback
+
+These are manual root operator actions only, working directory
+`/home/luke/bootstrap`. Before upgrade, qualify the current selection through
+non-root inventory, all three smoke/client runs below, and its ownership/link
+admission. Review the retained Node/release/launcher identities, verify all four
+checkpoint sources are root-owned regular single-link files with safe parents,
+and verify `/var/lib/bootstrap-playwright-checkpoints` is absent or a safe
+root-owned directory. No live clients, installer or other state writer may run
+during checkpoint/restore. Stop clients gracefully; 38 has no service to stop.
+
+For an existing qualified installation, preserve the matched set in a new protected
+checkpoint, not a user-writable location (fresh installation has no old checkpoint):
+
+```bash
+sudo install -d -o root -g root -m 0700 /var/lib/bootstrap-playwright-checkpoints
+checkpoint="/var/lib/bootstrap-playwright-checkpoints/$(date -u +%Y%m%dT%H%M%SZ)"
+sudo mkdir -m 0700 -- "$checkpoint"
+sudo cp --preserve=mode,ownership,timestamps --no-dereference -- /opt/bootstrap/playwright/selection.json /opt/bootstrap/playwright/dispatch.py /usr/local/bin/bootstrap-playwright /usr/local/bin/bootstrap-playwright-mcp "$checkpoint/"
+```
+
+Expected: a new root-only checkpoint containing `selection.json`, `dispatch.py`
+and both wrappers, with their original safe metadata. If mkdir fails, stop; do
+not reuse/overwrite a checkpoint. Retain its exact path outside chat/log artifacts.
+Immutable launcher bundles are
+`/opt/bootstrap/playwright/launchers/SHA256/{playwright.py,runtime.py,smoke.cjs}`;
+retain these and every referenced Node/release/browser tree in place. Never restore
+selection alone across a dispatcher/wrapper change or replace immutable trees.
+
+For rollback, set `checkpoint` to the exact reviewed protected checkpoint path.
+Verify the complete matched set, referenced trees and destination parent ownership
+again; refuse links/foreign files, incompatible OS dependencies, missing retained
+trees or leftover `.rollback` staging files. Do not proceed with active consumers
+or provisioning. Stage each regular file in its protected destination directory;
+restore dispatch/wrappers first and publish selection last:
+
+```bash
+sudo install -o root -g root -m 0644 "$checkpoint/dispatch.py" /opt/bootstrap/playwright/.dispatch.rollback
+sudo mv -T -- /opt/bootstrap/playwright/.dispatch.rollback /opt/bootstrap/playwright/dispatch.py
+sudo install -o root -g root -m 0755 "$checkpoint/bootstrap-playwright" /usr/local/bin/.bootstrap-playwright.rollback
+sudo mv -T -- /usr/local/bin/.bootstrap-playwright.rollback /usr/local/bin/bootstrap-playwright
+sudo install -o root -g root -m 0755 "$checkpoint/bootstrap-playwright-mcp" /usr/local/bin/.bootstrap-playwright-mcp.rollback
+sudo mv -T -- /usr/local/bin/.bootstrap-playwright-mcp.rollback /usr/local/bin/bootstrap-playwright-mcp
+sudo install -o root -g root -m 0644 "$checkpoint/selection.json" /opt/bootstrap/playwright/.selection.rollback
+sudo mv -T -- /opt/bootstrap/playwright/.selection.rollback /opt/bootstrap/playwright/selection.json
+```
+
+Stop on any failed command and keep consumers stopped; this matched multi-file
+restore is not crash-transactional. Expected after all commands: old selected
+identities with the matched dispatcher/wrappers. As non-root, rerun inventory,
+all three CLI smoke/client checks and compare to the qualified checkpoint before
+resuming callers. No runtime selection, Omnigent service/config, user package or
+project lockfile is changed. No automatic old-tree, checkpoint or OS package
+cleanup/downgrade occurs. A fresh failed install without a valid checkpoint must
+remain unavailable rather than adopt foreign state or enable a retired owner.
+
+### Synthetic Non-Root Acceptance
+
+Run as an ordinary non-root operator from `/home/luke/bootstrap`, never as root
+or through a live agent/provider session. Use only synthetic fixtures, not real
+credentials, existing private files or production pages. These are native stdio
+acceptance callers, not Kilo/Omnigent integration:
+
+```bash
+id -u
+bootstrap-playwright inventory
+bootstrap-playwright --version
+bootstrap-playwright smoke chromium
+bootstrap-playwright smoke firefox
+bootstrap-playwright smoke webkit
+python3 -B init.d/38-playwright/acceptance.py --browser chromium
+python3 -B init.d/38-playwright/acceptance.py --browser firefox
+python3 -B init.d/38-playwright/acceptance.py --browser webkit
+```
+
+Expected: nonzero UID; exact package/engine/browser inventory from the retained
+selection; CLI smoke success for all three browsers. The source-owned client uses
+`/usr/local/bin/bootstrap-playwright-mcp` by default (`--launcher` accepts an
+explicit wrapper path), selects only the fixed browser enum and exercises two
+independent stdio clients. Require initialize/catalog, synthetic navigation,
+snapshot, normal click/form interaction, inline screenshot and close; second-client
+state must remain independent and child processes must exit. It deliberately uses
+`browser_run_code_unsafe` only against its synthetic workspace/private sentinels
+and shared/runtime write probes to qualify confinement despite accepted server
+code. All excluded reads and admitted-tree writes must refuse; a catalog or normal
+navigation alone is not containment evidence. Require environment/FD non-exposure
+and launcher EOF cleanup, not merely a successful process exit. The client emits
+`PASS chromium`, `PASS firefox` or `PASS webkit` with a check summary and a retained
+synthetic scratch path; require zero exit status too, since EOF cleanup follows the
+summary. It closes browsers and stdio and requires launcher exit. Synthetic scratch
+is deliberately retained under `HOME/.tmpdir` for the provisioned tmpfiles policy;
+do not shell-delete it or confuse that retained fixture with MCP disposable state.
+
+Check shared inventory again after acceptance. Separately qualify missing
+bubblewrap/namespace refusal on a disposable VM without weakening host protection,
+Chromium's own sandbox, and Firefox/WebKit behavior. Accessible admitted mounts and
+loopback/private/internet networking are accepted exposure, not denial claims.
+Source/offline fixtures do not establish these kernel/browser results; installation,
+rerun, reboot, recovery and containment remain operator-pending until recorded.
+
+### Accepted Exposure And Agent Restrictions
+
+The official MCP catalog retains `browser_run_code_unsafe`. It executes arbitrary
+JavaScript in the **server process**, not just the browser page: assume it can read
+every admitted mount, spawn available executables, modify disposable state, download
+code, create listeners and reach available loopback, private-network and internet
+endpoints. Normal fixed browser startup options do not constrain arbitrary server
+code or its children. Origin filters are not network isolation; stronger network
+isolation is outside this milestone. No credential-bearing Unix sockets are admitted.
+
+Bubblewrap must protect excluded caller workspace/home and runner config/data/auth,
+keep admitted runtime/browser/system trees read-only, clear caller environment and
+extra file descriptors, and give each client disposable HOME/temp/output. Chromium's
+own sandbox must also be explicitly enabled, with nested user namespaces retained;
+Firefox/WebKit require separate qualification without Chromium-specific guarantees.
+Missing bubblewrap or unusable namespaces must refuse, never retry unconfined or
+with `--no-sandbox`. Inline screenshots are supported; persistent profiles and
+workspace download/upload integration are deferred.
+
+Recommended exact agent instruction for a separately approved caller migration:
+
+```text
+Do not call browser_run_code_unsafe. Use normal Playwright browser tools for
+navigation, snapshots, clicks, forms and inline screenshots. Do not use another
+tool, script, subprocess or downloaded code to bypass this restriction. Do not
+read or transmit credentials/private host state, probe loopback or private-network
+services, create listeners, attach external browsers, or request persistent
+profiles or broader filesystem access. If the task needs any of these operations,
+stop that operation and report the required separate approval.
+```
+
+These instructions are defense in depth, not an enforced security boundary.
+Verified client-side call denial may supplement them; hidden catalogs and unverified
+permissions do not remove unsafe server-code capability. The synthetic operator
+acceptance below deliberately invokes that tool to test confinement; it is not
+permission for ordinary agents to bypass the recommended restriction.
+
+### Caller And Integration Gate
+
+Existing Kilo MCP callers, agent definitions and human configs remain unchanged.
+The approved Omnigent integration uses official HTTP transport, not a protocol
+bridge or upstream patch. With both `capabilities.playwright` and
+`capabilities.omnigent` enabled, explicit root step 63 provisions the native
+`bootstrap-playwright-mcp.service`, a dedicated internal `bootstrap_playwright`
+Docker network, an endpoint-specific nftables INPUT guard and a read-only
+`/opt/infra/omnigent/mcp-registry.yaml` catalog. Only the coordinator joins the
+additional network; Caddy's networks and unrelated firewall tables are unchanged.
+The service binds only that network's discovered host gateway on fixed TCP 8931.
+The dedicated nftables guard admits its bridge and host loopback and drops other
+ingress to this endpoint. A narrow UFW allowance additionally admits TCP 8931 from
+the dedicated subnet/interface to its gateway; an early nftables `accept` alone
+does not bypass UFW's later default-deny INPUT processing.
+Trusted root/Docker operators can join that network. This is not authentication.
+
+`bootstrap-playwright-mcp-http PRIVATE_GATEWAY 8931` is the fixed Chromium service
+entrypoint. It retains the stdio launcher's clean environment, sealed configuration,
+read-only mounts and bubblewrap confinement, but runs a long-lived official HTTP
+server. No service/runtime download occurs at invocation. The registry allowlist
+excludes server-process `browser_run_code_unsafe` and workspace file uploads;
+the upstream tool still exists and confinement must withstand arbitrary server code.
+
+The `playwright` service is selectable per session in the composer, or through
+Omnigent's documented `--mcp-service playwright`; it is not automatically attached.
+The registry receives no tokens (`auth: none`) on its private transport. The existing
+mandatory coordinator sandbox is unchanged. Built-in Omnigent browser enablement
+is not part of this integration.
+
+### Operator Integration Rollout
+
+Run only as a human operator, from the repository root, after reviewing protected
+backups and explicitly enabling both capabilities in the selected host config:
+
+```bash
+sudo ./init.sh 25-node-runtime
+sudo ./init.sh 38-playwright
+sudo ./init.sh 63-omnigent
+sudo systemctl status bootstrap-playwright-mcp.service
+sudo nft list table inet bootstrap_playwright_mcp
+```
+
+Expected: the service completes an MCP initialization/catalog readiness probe on
+the dedicated gateway, the ingress guard and narrow UFW allowance are present,
+and the composer offers `playwright`. An active systemd unit alone is not MCP
+readiness. Do not publish Compose configuration,
+service journals or browser output containing sensitive data. As a non-root human,
+check `bootstrap-playwright inventory` and select `playwright` in a new session.
+Use synthetic browser content to exercise catalog, navigation, snapshot, click/form,
+inline screenshot and close through actual separate Omnigent tool calls. Verify
+unsafe server-code tool calls are refused by the registry, not merely hidden.
+
+**Known limitation:** Omnigent 0.27.0 creates a fresh upstream MCP session per registry
+operation and does not forward Omnigent session identity. Official isolated HTTP
+clients do not prove continuity across those calls. User approval defers this
+qualification until deployment; it does not establish successful browser behavior.
+Test two concurrent Omnigent sessions, state separation, cleanup/reconnection and
+failure behavior. Do not use real credentials or private authenticated browser
+state before qualification. Do not switch to shared/persistent profiles to conceal
+failed continuity, or claim isolation from separate tabs/catalog selection.
+
+The prior shared-launcher containment/namespace acceptance remains required. Also
+verify the endpoint is unreachable from non-admitted interfaces, ordinary reruns
+do not restart an unchanged MCP service, and reboot restores the guard before
+the MCP listener. Inspect actual `nft -j` output on the deployed nftables version;
+mocked echo-back fixtures do not qualify the guard's structural readback admission.
+Exercise interrupted enable/disable recreation and service-file upgrades, including
+superseding an interrupted target with a new target or reviewed rollback.
+Offline tests do not establish these packet paths, reboot or namespace behavior.
+Disabling a capability removes registry attachment on explicit 63 but
+does not uninstall or automatically stop the retained service/network. To retire
+the service, the operator explicitly stops/disables it; retain files and packages
+for reviewed rollback. Runtime-only step 25/38 never activates this service.
 
 ## References
 

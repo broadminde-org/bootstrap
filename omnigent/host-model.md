@@ -61,7 +61,8 @@ Status: human-account enrollment implemented and offline-tested; reviewed migrat
 and human UI/live acceptance remain operator work. This contract does not authorize
 live migration by an agent.
 
-Root `15-python-runtime` and `25-node-runtime` (both `omnigent`-gated) publish
+Root `15-python-runtime` (`docker` + `omnigent`) and `25-node-runtime`
+(`playwright OR omnigent`; Docker required whenever Omnigent is enabled) publish
 immutable root-owned selections under `/opt/bootstrap/runtimes`; step 63 requires
 existing validated records and never installs runtimes or executes user steps 20/35.
 Each service owns private `HOME/tools/python-FULL` and `HOME/cli/node-vFULL` trees;
@@ -82,7 +83,8 @@ sudo ./init.sh 63-omnigent
 ```
 
 System Python/PyYAML is a root input-preflight prerequisite, never a service-phase
-install. Full root runs order 15 before 25 before 63; resume from 25 skips 15 and
+install. Full root runs order 15 before 25 before 63, with optional 38 between
+25 and 63; resume from 25 skips 15 and
 single 63 installs no prerequisites. Runtime-only changes do not control services;
 explicit 63 switches the application environment. Unchanged reruns must retain
 host ID/tokens and create no invites or restarts. Old runtimes/private trees remain
@@ -90,6 +92,25 @@ for application/schema-reviewed rollback, never automatic cleanup or host/accoun
 reset. Offline completion evidence is in the
 [shared-runtime plan](../.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md);
 these operator requirements are not live qualification.
+
+Root `38-playwright` independently owns shared pinned CLI/MCP and browsers;
+`capabilities.playwright` requires neither `dev`, Docker nor Omnigent. With both
+consumers selected, run root `25 -> 38 -> 63`; 38 needs only an existing validated
+shared Node record and never integrates services. Project revisions and retained
+user packages/caches remain separate. See [shared Playwright rollout](linux-deployment.md#shared-playwright)
+for exact pins, synthetic non-root acceptance and accepted unsafe server-code and
+network exposure. With both capabilities enabled, explicit step 63 provisions the
+confined native HTTP service, dedicated internal Docker network, endpoint guard and
+read-only `playwright` registry catalog. Existing callers, human configs and agent
+definitions are unchanged; registry selection is per session, never automatic.
+The user approved testing continuity/isolation after operator deployment. Omnigent
+0.27.0's operation-scoped upstream sessions remain a known limitation; catalog
+success is not a qualified browser workflow. Built-in browser enablement is excluded.
+Native shared `bootstrap-playwright test [args]`/`--help` run the selected test CLI
+with scrubbed environment/private HOME/tmp scratch and caller project access,
+not MCP confinement; install/uninstall/general command passthrough is refused.
+Rollback requires the matched selection/dispatcher/wrappers and retained immutable
+Node/release/launcher trees, not selection alone or OS dependency cleanup.
 
 For other machines, registration still requires the host-side CLI:
 
