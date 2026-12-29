@@ -1,3 +1,10 @@
+tools:
+  builtins:
+    - name: web_search
+      search_provider: duckduckgo
+    - name: web_read
+      read_provider: jina
+    - name: web_fetch
 policies:
   admin__bootstrap_sandbox:
     type: function

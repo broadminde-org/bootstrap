@@ -197,6 +197,13 @@ coordinator-wide baseline. Render it even without providers, explicitly load it
 through `OMNIGENT_CONFIG`, and preserve reviewed unrelated non-provider settings
 and policies. Never replace it with runner-only or agent-only policy.
 
+Step 63 also merges `web_search` (`search_provider: duckduckgo`), `web_read`
+(`read_provider: jina`), and `web_fetch` into the coordinator configuration's
+`tools.builtins`, preserving unrelated tools and replacing same-name entries.
+No API keys are added. DuckDuckGo receives queries and Jina receives URLs;
+keyless services may rate-limit, and `web_fetch` may incur child-model usage.
+This verifies configuration output, not tool exposure in existing agent sessions.
+
 ```yaml
 policies:
   admin__bootstrap_sandbox:

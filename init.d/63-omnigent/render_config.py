@@ -96,9 +96,9 @@ def load_server_policy() -> dict:
         "server config fragment",
     )
     policies = fragment.get("policies")
-    if (set(fragment) != {"policies"} or not isinstance(policies, dict)
+    if (set(fragment) != {"policies", "tools"} or not isinstance(policies, dict)
             or set(policies) != {SANDBOX_POLICY_NAME}):
-        die("server config fragment must contain only the owned sandbox policy")
+        die("server config fragment must contain tools and the owned sandbox policy")
     policy = policies[SANDBOX_POLICY_NAME]
     if (not isinstance(policy, dict) or set(policy) != {"type", "function"}
             or policy["type"] != "function"):

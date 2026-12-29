@@ -190,6 +190,54 @@ class CoordinatorInputsTests(unittest.TestCase):
                     STEP / "server-config.yaml",
                 )
 
+    def test_web_builtins_merge_and_unchanged_rerun(self):
+        extra = {
+            "tools": {
+                "custom": ["retained"],
+                "builtins": [
+                    {"name": "other"},
+                    {"name": "web_search", "search_provider": "old"},
+                    {"name": "web_search", "search_provider": "duplicate"},
+                ],
+            }
+        }
+        config = {"omnigent": {"coordinator_config": extra}}
+        content = MODULE.rendered_configuration(config, STEP / "server-config.yaml")
+        rendered = yaml.safe_load(content)
+        self.assertEqual(
+            rendered["tools"],
+            {
+                "custom": ["retained"],
+                "builtins": [
+                    {"name": "other"},
+                    {"name": "web_search", "search_provider": "duckduckgo"},
+                    {"name": "web_read", "read_provider": "jina"},
+                    {"name": "web_fetch"},
+                ],
+            },
+        )
+        self.assertEqual(
+            MODULE.rendered_configuration(
+                {"omnigent": {"coordinator_config": rendered}},
+                STEP / "server-config.yaml",
+            ),
+            content,
+        )
+        for builtins in ({}, ["web_search"], [{"name": None}]):
+            with self.subTest(builtins=builtins), self.assertRaises(ValueError):
+                MODULE.rendered_configuration(
+                    {
+                        "omnigent": {
+                            "coordinator_config": {
+                                "tools": {
+                                    "builtins": builtins,
+                                }
+                            }
+                        }
+                    },
+                    STEP / "server-config.yaml",
+                )
+
     def test_standalone_provision_health_receipt_and_interrupted_intent(self):
         self.scratch.chmod(0o2700)
         calls = []

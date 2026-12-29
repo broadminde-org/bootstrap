@@ -339,6 +339,17 @@ def rendered_configuration(configuration: dict, fragment: Path) -> bytes:
     policies = dict(values.get("policies", {}))
     policies.update(baseline["policies"])
     values["policies"] = policies
+    tools = dict(values.get("tools", {}))
+    builtins = tools.get("builtins", [])
+    if not isinstance(builtins, list) or any(
+        not isinstance(tool, dict) or not isinstance(tool.get("name"), str)
+        for tool in builtins
+    ):
+        raise ValueError("Coordinator tools.builtins must be a list of named mappings")
+    by_name = {tool["name"]: tool for tool in builtins}
+    by_name.update({tool["name"]: tool for tool in baseline["tools"]["builtins"]})
+    tools["builtins"] = list(by_name.values())
+    values["tools"] = tools
     return yaml.safe_dump(values, sort_keys=True).encode()
 
 
