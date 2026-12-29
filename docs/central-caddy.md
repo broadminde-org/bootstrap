@@ -154,6 +154,7 @@ caddy-route register <app> <file.caddy>   # validate → verified load → manif
 caddy-route deregister <app>              # public removal; private deny tombstone
 caddy-route list --json                   # desired/effective inspection (JSON)
 caddy-route reconcile                     # manual replay (root run.sh does this when running)
+caddy-route rebind-private APP --expected-upstream old.json --upstream new.json
 ```
 
 - **Zero-downtime**: config changes are pushed via `POST /load` (Admin API over
@@ -183,6 +184,119 @@ hostname and upstream reservation as a terminal-403 deny tombstone, as does
 `deny APP`. Public conversion requires a separate successful `deny`, then explicit
 `convert-public APP snippet.caddy`. On failure, inspect pending recovery and effective
 state before further teardown; journal compensation is not proof of live recovery.
+
+### Explicit Private Rebind
+
+`rebind-private` changes only the upstream of an existing private or deny entry.
+Both files are bounded, no-symlink JSON objects with exactly `transport`, `host`,
+and integer `port`, using the existing private-policy upstream rules. The expected
+old upstream must match the canonical registry identity; stale requests fail,
+including repeating the original request after success. Hostname, intent (including
+deny), source policy, TLS automation and certificate storage are preserved. A deny
+entry remains 403 until separately admitted with `register-private`.
+
+Pending route/provision journals refuse without automatic recovery. Foreign files,
+manifest corruption, duplicate ownership, invalid replacement or live/disk drift
+also refuse. Review drift before deliberately running `reconcile`; do not blindly
+overwrite a foreign live configuration. The full candidate is compiled and gated
+before activation, then uses the existing fsynced journal, verified Admin API load
+and manifest commit. Failure/interruption compensates to the old endpoint and
+intent, not the new endpoint. Failed compensation retains the journal; inspect
+`list --json`, then operator `reconcile` retries recorded recovery. Recovery restores
+configuration, not a stopped backend, existing WebSockets or backend data.
+
+**Reservation contract:** rebind never releases a previous native host port. The
+entry's optional canonical `reserved_host_ports` list retains those ports across
+further rebinds, deny/deregister and ordinary private registration. Public alias
+admission and recovery consult them just like current host_tcp ports. No release or
+broad cleanup operation is introduced. This extends sealed version-1 private entry
+metadata; older tools reject it, so retain/install the new tool for recovery and
+do not downgrade after rebind. Explicit `convert-public` remains the existing
+separate downgrade operation and removes private reservations with private intent;
+it is not part of this migration. edge_tcp still carries no native-port reservation
+or promise of isolation from other edge peers.
+
+#### Omnigent Operator Procedure
+
+Manual only, working directory `/home/luke/bootstrap`. Prerequisites: protected
+route/Caddy configuration backup, existing certificate-volume backup under the
+normal volume-preserving procedure, reviewed native-state/unit backups and retired
+backend handling from `omnigent/linux-deployment.md`; settled managed registry,
+running central Caddy with valid DNS-01 configuration, and trusted operator
+membership in both admins and docker (`id -nG`). Confirm intended route and current
+source policy. Do not assume any previous native cleanup happened. Confirm the
+replacement topology and step-63 inputs, image and runtimes before cutover. Rebind
+does not test backend readiness; there can be 502 downtime until step 63 is ready.
+For the step-63 sequence below, the captured route must have `intent: private`.
+If it is a deny tombstone, rebind preserves denial; stop before step 63 and obtain
+separate authorization to reactivate with `register-private` using the identical
+hostname/sources and new upstream policy. Step 63 deliberately refuses deny state.
+
+Install the new tool through ordinary step 60 after reviewing that step's changes
+and prerequisites. This is privileged operator deployment, not an agent action;
+it must not activate Omnigent or tear down the Compose project:
+
+```bash
+sudo ./init.sh 60-caddy
+caddy-route rebind-private --help
+caddy-route list --json
+```
+
+Expected: new CLI installed, existing managed state effective, no pending journals.
+If the old installation needs a legacy migration, resolve it through its reviewed
+procedure first. Capture the *actual* identity, never guess its old address/port or
+route app. The following non-secret scratch capture fails unless exactly one
+private/deny route owns the canonical hostname:
+
+```bash
+work=$(mktemp -d "$HOME/.tmpdir/omni-rebind.XXXXXXXX")
+caddy-route list --json > "$work/before.json"
+python3 - "$work" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+report = json.loads((p / 'before.json').read_text())
+assert report['status'] == 'effective'
+assert not report['pending_provision'] and not report['pending_recovery']
+rows = [r for r in report['routes'] if r.get('hostname') == 'omni.broadminde.org']
+assert len(rows) == 1 and rows[0]['intent'] in ('private', 'deny')
+(p / 'app').write_text(rows[0]['app'])
+(p / 'old.json').write_text(json.dumps(rows[0]['upstream']))
+(p / 'new.json').write_text(json.dumps({'transport': 'edge_tcp', 'host': 'omnigent', 'port': 8000}))
+PY
+app=$(< "$work/app")
+caddy-route rebind-private "$app" --expected-upstream "$work/old.json" --upstream "$work/new.json"
+caddy-route list --json > "$work/after.json"
+sudo ./init.sh 63-omnigent
+caddy-route list --json
+curl --fail --silent --show-error https://omni.broadminde.org/ -o /dev/null
+openssl s_client -connect omni.broadminde.org:443 -servername omni.broadminde.org </dev/null
+```
+
+Inspect before/after: same app, hostname, intent, sources and unrelated routes;
+new upstream `edge_tcp/omnigent/8000`, old native port retained, effective status
+and no pending journal. Step 63 must select this same route app/URL/source policy;
+it still refuses mismatches, never authorizes rebind itself. HTTPS checks run from
+an allowed source and must establish valid TLS and coordinator readiness, not just
+a 403 page. Compare certificate fingerprint/expiry with the protected pre-cutover
+record and separately test denied sources, UI/WebSocket behavior and live recovery.
+No certificate deletion, DNS change or forced issuance is required.
+
+On failed/interrupted rebind, stop dependent rollout, inspect `list --json`, and
+use `caddy-route reconcile` only after journal/state review; verify the old identity
+and effective state. Do not delete journals to force success. After a committed
+rebind, rollback is another explicit operation, only when the old backend has been
+safely restored and its exposure reviewed:
+
+```bash
+caddy-route rebind-private "$app" --expected-upstream "$work/new.json" --upstream "$work/old.json"
+caddy-route list --json
+```
+
+Rebind does not restore units, enrollment, SQLite, firewall rules or a retired
+listener. Retained port reservations remain after rollback. Use matched backups
+and the Omnigent rollback contract, never direct manifest/tombstone edits, project
+teardown or certificate-volume deletion. Offline fixtures do not qualify these
+live operator actions.
 
 ## Backend reachability
 

@@ -14,7 +14,8 @@ Provision hooks require CADDY_ROUTE_LOCK_FD inherited from the caller holding
 ordinary CLI calls in between. First installation without Caddyfile cannot begin.
 Private host_tcp ports (including deny tombstones) cannot be targeted by any
 public proxy alias. Unresolved public upstreams require migration while such
-reservations exist. Private upstream identities are immutable; this registry
+reservations exist. Only explicit rebind may change private upstream identities,
+retaining old host port reservations; this registry
 does not prove edge_tcp isolation or native-backend firewall enforcement.
 Persisted manifests carry a checksum. Once the durable initialization marker
 exists, loss of the manifest is an error, never permission to reimport legacy
@@ -201,7 +202,9 @@ def walk(value):
 
 
 def host_tcp_ports(state: dict) -> set[int]:
-    return {entry["policy"]["upstream"]["port"]
+    return {port for entry in state["entries"].values()
+            if entry["intent"] != "public"
+            for port in entry.get("reserved_host_ports", [])} | {entry["policy"]["upstream"]["port"]
             for entry in state["entries"].values()
             if entry["intent"] != "public"
             and entry["policy"]["upstream"]["transport"] == "host_tcp"}
@@ -766,8 +769,14 @@ class Registry:
             if not isinstance(entry, dict):
                 fail("corrupt entry")
             if entry.get("intent") in ("private", "deny"):
-                if set(entry) != {"intent", "policy"}:
+                if set(entry) not in ({"intent", "policy"},
+                                      {"intent", "policy", "reserved_host_ports"}):
                     fail("corrupt private metadata")
+                ports = entry.get("reserved_host_ports", [])
+                if (not isinstance(ports, list)
+                        or any(type(p) is not int or not 1 <= p <= 65535 for p in ports)
+                        or ports != sorted(set(ports))):
+                    fail("corrupt retained host port reservations")
                 if policy(entry["policy"]) != entry["policy"]:
                     fail("private metadata must be canonical")
             elif entry.get("intent") == "public":
@@ -1023,19 +1032,37 @@ class Registry:
         self.write(".route-state.json", journal["recovery"])
         self.write(".route-journal.json", {})
 
-    def transact(self, prior: dict, candidate: dict) -> None:
+    def transact(self, prior: dict, candidate: dict, rebind: str | None = None) -> None:
         self.validate_state(prior)
         self.validate_state(candidate)
         for app, entry in prior["entries"].items():
             replacement = candidate["entries"].get(app)
+            if (entry["intent"] != "public" and replacement
+                    and replacement["intent"] != "public"
+                    and not set(entry.get("reserved_host_ports", [])).issubset(
+                        replacement.get("reserved_host_ports", []))):
+                fail("retained host port reservations cannot be removed")
             if entry["intent"] != "public" and replacement is None:
                 fail("private removal must retain deny identity and backend reservation")
             if (entry["intent"] != "public" and replacement
                     and replacement["intent"] != "public"
                     and (replacement["policy"]["upstream"] != entry["policy"]["upstream"]
-                         or replacement["policy"]["hostname"] != entry["policy"]["hostname"])):
-                fail("private upstream identity immutable; retain endpoint reservation and use operator backend-retirement procedure")
+                         or replacement["policy"]["hostname"] != entry["policy"]["hostname"])
+                    and (app != rebind or replacement["intent"] != entry["intent"]
+                        or replacement["policy"]["hostname"] != entry["policy"]["hostname"]
+                        or replacement["policy"]["allowed_sources"] != entry["policy"]["allowed_sources"]
+                        or (entry["policy"]["upstream"]["transport"] == "host_tcp"
+                            and entry["policy"]["upstream"]["port"] not in
+                            replacement.get("reserved_host_ports", [])))):
+                fail("private upstream identity immutable; explicit rebind required")
         config, _ = self.compile(candidate)
+        if rebind is not None:
+            prior_config = self.compile(prior)[0]
+            if self.boundary.effective() != prior_config:
+                fail("rebind requires converged managed state; reconcile/review drift first")
+            if (config.get("apps", {}).get("tls") != prior_config.get("apps", {}).get("tls")
+                    or config.get("storage") != prior_config.get("storage")):
+                fail("rebind cannot change TLS automation or certificate storage")
         if prior == candidate and self.boundary.effective() == config:
             return
         recovery = copy.deepcopy(prior)
@@ -1073,6 +1100,8 @@ class Registry:
                    "intent": entry["intent"]}
             if entry["intent"] != "public":
                 row.update(entry["policy"])
+                if "reserved_host_ports" in entry:
+                    row["reserved_host_ports"] = entry["reserved_host_ports"]
             else:
                 endpoints = []
                 for server in desired.get("apps", {}).get("http", {}).get("servers", {}).values():
@@ -1097,6 +1126,10 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("file", type=Path)
     for name in ("deny", "deregister"):
         sub.add_parser(name).add_argument("app")
+    command = sub.add_parser("rebind-private")
+    command.add_argument("app")
+    command.add_argument("--expected-upstream", type=Path, required=True)
+    command.add_argument("--upstream", type=Path, required=True)
     sub.add_parser("reconcile")
     for name in ("begin-provision", "finish-provision", "abort-provision"):
         sub.add_parser(name)
@@ -1135,12 +1168,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(report, sort_keys=True, indent=2))
                 return 0 if report["status"] == "effective" and not (
                     pending_provision or pending_recovery) else 1
-            if args.command.startswith("validate"):
+            if args.command.startswith("validate") or args.command == "rebind-private":
                 if registry.provision_journal() or registry.route_journal():
-                    fail("pending transaction requires recovery before read-only validation")
+                    fail("pending transaction requires recovery before validation or rebind")
             else:
                 registry.recover_provision()
-            if args.command not in ("validate", "validate-private"):
+            if args.command not in ("validate", "validate-private", "rebind-private"):
                 registry.recover()
             prior = registry.state()
             candidate = copy.deepcopy(prior)
@@ -1149,13 +1182,32 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             app = app_name(args.app)
             old = prior["entries"].get(app)
-            if args.command in ("register-private", "validate-private"):
+            if args.command == "rebind-private":
+                if not old or old["intent"] not in ("private", "deny"):
+                    fail("rebind requires existing private or deny identity")
+                p = copy.deepcopy(old["policy"])
+                p["upstream"] = decode(snapshot(args.expected_upstream))
+                expected = policy(p)["upstream"]
+                if expected != old["policy"]["upstream"]:
+                    fail("stale expected upstream; no rebind performed")
+                p["upstream"] = decode(snapshot(args.upstream))
+                replacement = policy(p)["upstream"]
+                entry = candidate["entries"][app]
+                entry["policy"]["upstream"] = replacement
+                ports = set(old.get("reserved_host_ports", []))
+                if expected["transport"] == "host_tcp":
+                    ports.add(expected["port"])
+                if ports:
+                    entry["reserved_host_ports"] = sorted(ports)
+            elif args.command in ("register-private", "validate-private"):
                 p = policy(decode(snapshot(args.file)))
                 if old and old["intent"] != "public" and old["policy"]["hostname"] != p["hostname"]:
                     fail("private hostname immutable; retain old intent")
                 if old and old["intent"] != "public" and old["policy"]["upstream"] != p["upstream"]:
                     fail("private upstream identity immutable; retain endpoint reservation")
                 candidate["entries"][app] = {"intent": "private", "policy": p}
+                if old and "reserved_host_ports" in old:
+                    candidate["entries"][app]["reserved_host_ports"] = old["reserved_host_ports"]
             elif args.command in ("register", "validate", "convert-public"):
                 if old and old["intent"] != "public" and args.command != "convert-public":
                     fail("ordinary public registration cannot downgrade private intent")
@@ -1176,7 +1228,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.command.startswith("validate"):
                 registry.compile(candidate)
             else:
-                registry.transact(prior, candidate)
+                registry.transact(prior, candidate,
+                                  rebind=app if args.command == "rebind-private" else None)
         return 0
     except (RouteError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"caddy-route: {error}", file=sys.stderr)

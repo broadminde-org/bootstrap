@@ -632,6 +632,158 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.boundary.loads, [])
         self.assertFalse((self.root / ".route-journal.json").exists())
 
+    def prepare_rebind(self):
+        def compiled(state, require_dns_default=True):
+            result = recorded_config(state)
+            result["apps"]["tls"] = dns_global()["apps"]["tls"]
+            result["storage"] = {"module": "file_system", "root": "/data/caddy"}
+            return result, {}
+        self.registry.compile = compiled
+        prior = copy.deepcopy(self.candidate)
+        prior["entries"]["app"]["policy"]["upstream"] = {
+            "transport": "host_tcp", "host": "192.0.2.20", "port": 6767}
+        prior["entries"]["other"] = {
+            "intent": "public", "snippet": "other.example.invalid { respond 200 }"}
+        self.registry.write(".route-state.json", prior)
+        self.boundary.live = self.registry.compile(prior)[0]
+        expected, target = self.root / "expected.json", self.root / "target.json"
+        expected.write_text(json.dumps(prior["entries"]["app"]["policy"]["upstream"]))
+        target.write_text(json.dumps({"transport": "edge_tcp", "host": "omnigent", "port": 8000}))
+        return prior, ["rebind-private", "app", "--expected-upstream", str(expected),
+                       "--upstream", str(target)]
+
+    def run_rebind(self, args):
+        with patch.object(engine, "Registry", return_value=self.registry):
+            return engine.main(args)
+
+    def test_rebind_preserves_policy_unrelated_files_and_reservation(self):
+        prior, args = self.prepare_rebind()
+        files = {"Caddyfile": engine.snapshot(self.root / "Caddyfile")}
+        self.assertEqual(self.run_rebind(args), 0)
+        state = self.registry.state()
+        expected = copy.deepcopy(prior)
+        expected["entries"]["app"]["policy"]["upstream"] = {
+            "transport": "edge_tcp", "host": "omnigent", "port": 8000}
+        expected["entries"]["app"]["reserved_host_ports"] = [6767]
+        self.assertEqual(state, expected)
+        self.assertEqual(self.boundary.live, self.registry.compile(expected)[0])
+        self.assertEqual(self.boundary.live["apps"]["tls"], dns_global()["apps"]["tls"])
+        self.assertEqual(self.boundary.live["storage"]["root"], "/data/caddy")
+        self.assertEqual(engine.host_tcp_ports(state), {6767})
+        for name, data in files.items():
+            self.assertEqual(engine.snapshot(self.root / name), data)
+        with self.assertRaises(engine.RouteError):
+            engine.public_upstreams({"handler": "reverse_proxy", "upstreams": [
+                {"dial": "alias:6767"}]}, engine.host_tcp_ports(state))
+        self.assertEqual(self.run_rebind(args), 1)  # old expectation is now stale
+
+    def test_rebind_stale_and_invalid_replacement_do_not_mutate(self):
+        prior, args = self.prepare_rebind()
+        for path, value in ((args[3], {"transport": "host_tcp", "host": "192.0.2.21", "port": 6767}),
+                            (args[5], {"transport": "edge_tcp", "host": "bad.invalid", "port": 8000})):
+            original = Path(path).read_text()
+            Path(path).write_text(json.dumps(value))
+            self.assertEqual(self.run_rebind(args), 1)
+            self.assertEqual(self.registry.state(), prior)
+            self.assertEqual(self.boundary.loads, [])
+            Path(path).write_text(original)
+
+    def test_rebind_pending_journals_refuse_without_recovery(self):
+        prior, args = self.prepare_rebind()
+        self.registry.write(".route-journal.json", engine.seal_journal({
+            "version": 1, "recovery": prior, "config": recorded_config(prior)}))
+        self.assertEqual(self.run_rebind(args), 1)
+        self.assertEqual(self.boundary.loads, [])
+        self.assertTrue(self.registry.route_journal())
+        self.registry.write(".route-journal.json", {})
+        with patch.object(self.registry, "provision_journal", return_value={"pending": True}):
+            self.assertEqual(self.run_rebind(args), 1)
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_rebind_foreign_drift_refuses(self):
+        prior, args = self.prepare_rebind()
+        self.boundary.live = {"foreign": True}
+        self.assertEqual(self.run_rebind(args), 1)
+        self.assertEqual(self.registry.state(), prior)
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_rebind_foreign_legacy_file_and_corrupt_manifest_refuse(self):
+        prior, args = self.prepare_rebind()
+        path = self.root / "routes.d/app.caddy"
+        path.write_text("foreign.example.invalid { respond 200 }")
+        self.assertEqual(self.run_rebind(args), 1)
+        self.assertEqual(self.boundary.loads, [])
+        self.assertEqual(self.registry.read(".route-state.json", {}), prior)
+        self.assertEqual(path.read_text(), "foreign.example.invalid { respond 200 }")
+        manifest = self.root / ".route-state.json"
+        value = json.loads(manifest.read_text())
+        value["checksum"] = "invalid"
+        manifest.write_text(json.dumps(value))
+        self.assertEqual(self.run_rebind(args), 1)
+        self.assertEqual(self.boundary.loads, [])
+
+    def test_rebind_tls_storage_or_invalid_candidate_refuses_before_journal(self):
+        prior, args = self.prepare_rebind()
+        original = self.registry.compile
+        for field in ("tls", "storage", "invalid"):
+            def compile_changed(state, require_dns_default=True, field=field):
+                result = original(state, require_dns_default)
+                if state["entries"]["app"]["policy"]["upstream"]["transport"] == "edge_tcp":
+                    if field == "invalid":
+                        raise engine.RouteError("invalid combined candidate")
+                    if field == "tls":
+                        result[0]["apps"]["tls"] = {}
+                    else:
+                        result[0]["storage"] = {}
+                return result
+            with self.subTest(field=field), patch.object(self.registry, "compile", side_effect=compile_changed):
+                self.assertEqual(self.run_rebind(args), 1)
+                self.assertEqual(self.registry.state(), prior)
+                self.assertEqual(self.boundary.loads, [])
+                self.assertFalse(self.registry.route_journal())
+
+    def test_rebind_failed_activation_restores_old_endpoint(self):
+        prior, args = self.prepare_rebind()
+        self.boundary.failures, self.boundary.ambiguous = 1, True
+        self.assertEqual(self.run_rebind(args), 1)
+        self.assertEqual(self.registry.state(), prior)
+        self.assertEqual(self.boundary.live, self.registry.compile(prior)[0])
+        self.assertFalse(self.registry.route_journal())
+
+    def test_rebind_interruption_and_failed_compensation_recover_old_endpoint(self):
+        prior, args = self.prepare_rebind()
+        original = self.registry.write
+        def interrupted(name, value):
+            if name == ".route-state.json":
+                raise KeyboardInterrupt()
+            original(name, value)
+        with (patch.object(self.registry, "write", side_effect=interrupted),
+              self.assertRaises(KeyboardInterrupt)):
+            self.run_rebind(args)
+        self.assertTrue(self.registry.route_journal())
+        self.registry.recover()
+        self.assertEqual(self.registry.state(), prior)
+        self.assertEqual(self.boundary.live, self.registry.compile(prior)[0])
+        self.boundary.failures = 2
+        self.assertEqual(self.run_rebind(args), 1)
+        self.assertTrue(self.registry.route_journal())
+        self.registry.recover()
+        self.assertEqual(self.registry.state(), prior)
+
+    def test_rebind_deny_stays_deny_and_ordinary_registration_keeps_reservation(self):
+        prior, args = self.prepare_rebind()
+        prior["entries"]["app"]["intent"] = "deny"
+        self.registry.write(".route-state.json", prior)
+        self.boundary.live = self.registry.compile(prior)[0]
+        self.assertEqual(self.run_rebind(args), 0)
+        state = self.registry.state()
+        self.assertEqual(state["entries"]["app"]["intent"], "deny")
+        target = self.root / "policy.json"
+        target.write_text(json.dumps(state["entries"]["app"]["policy"]))
+        with patch.object(engine, "Registry", return_value=self.registry):
+            self.assertEqual(engine.main(["register-private", "app", str(target)]), 0)
+        self.assertEqual(engine.host_tcp_ports(self.registry.state()), {6767})
+
     def test_unchanged_but_drifted_transaction_still_reconciles(self):
         self.boundary.live = {}
         self.registry.transact(self.prior, copy.deepcopy(self.prior))
