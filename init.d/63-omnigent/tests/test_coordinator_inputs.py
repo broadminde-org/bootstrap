@@ -238,7 +238,43 @@ class CoordinatorInputsTests(unittest.TestCase):
                     STEP / "server-config.yaml",
                 )
 
+    def test_playwright_registry_catalog_and_transport_contract(self):
+        catalog = yaml.safe_load(MODULE.playwright_registry("172.30.0.1"))
+        service = catalog["services"][0]
+        self.assertEqual(service["id"], "playwright")
+        self.assertEqual(service["url"], "http://172.30.0.1:8931/mcp")
+        self.assertEqual(service["auth"], "none")
+        self.assertTrue(service["allow_http"])
+        self.assertNotIn("browser_run_code_unsafe", service["tools"])
+        self.assertNotIn("browser_file_upload", service["tools"])
+        self.assertIn("browser_snapshot", service["tools"])
+        for gateway in ("127.0.0.1", "169.254.1.1", "8.8.8.8", "invalid"):
+            with self.subTest(gateway=gateway), self.assertRaises(ValueError):
+                MODULE.playwright_registry(gateway)
+
+    def test_playwright_catalog_validates_with_installed_registry_schema(self):
+        try:
+            from omnigent.server.mcp_registry import McpRegistryConfig
+        except ImportError:
+            self.skipTest("Existing Omnigent interpreter required for native schema")
+        catalog = McpRegistryConfig.model_validate(
+            yaml.safe_load(MODULE.playwright_registry("172.30.0.1"))
+        )
+        service = catalog.services[0]
+        self.assertTrue(service.permits("synthetic-user"))
+        self.assertIn("browser_snapshot", service.allowed_tool_names())
+        self.assertNotIn("browser_run_code_unsafe", service.allowed_tool_names())
+
     def test_standalone_provision_health_receipt_and_interrupted_intent(self):
+        self.exercise_standalone_provision(False)
+
+    def test_playwright_provision_publication_rerun_and_interruption(self):
+        self.exercise_standalone_provision(True)
+
+    def exercise_standalone_provision(self, mcp_enabled):
+        if mcp_enabled:
+            self.configuration["capabilities"].update(playwright=True, omnigent=True)
+            self.conf.write_text(yaml.safe_dump(self.configuration))
         self.scratch.chmod(0o2700)
         calls = []
         inspected = None
@@ -270,6 +306,27 @@ class CoordinatorInputsTests(unittest.TestCase):
         effective["services"]["omnigent"]["environment"][
             "OMNIGENT_ACCOUNTS_BASE_URL"
         ] = "http://127.0.0.1:6767"
+        if mcp_enabled:
+            overlay = yaml.safe_load(
+                MODULE.playwright_compose(
+                    MODULE.coordinator.Inputs(
+                        inputs.release,
+                        inputs.image,
+                        inputs.mode,
+                        inputs.port,
+                        inputs.config,
+                        inputs.data,
+                        self.scratch / "omnigent/mcp-registry.yaml",
+                    )
+                )
+            )
+            additions = overlay["services"]["omnigent"]
+            effective["services"]["omnigent"]["environment"].update(
+                additions["environment"]
+            )
+            effective["services"]["omnigent"]["volumes"] += additions["volumes"]
+            effective["services"]["omnigent"]["networks"]["bootstrap_playwright"] = None
+            effective["networks"].update(overlay["networks"])
 
         def command(argv, environment=None):
             calls.append(argv)
@@ -316,6 +373,9 @@ class CoordinatorInputsTests(unittest.TestCase):
             ) as validate,
             patch.dict(os.environ, {}, clear=True),
             patch.object(MODULE, "health") as health,
+            patch.object(
+                MODULE.playwright_service, "prepare", return_value="172.30.0.1"
+            ) as prepare,
         ):
             MODULE.provision(self.conf, infra=self.scratch, fragments=STEP)
             self.assertFalse((self.scratch / "omnigent").exists())
@@ -331,6 +391,17 @@ class CoordinatorInputsTests(unittest.TestCase):
             self.assertTrue(validate.called)
             health.side_effect = None
             MODULE.provision(self.conf, apply=True, infra=self.scratch, fragments=STEP)
+            if mcp_enabled:
+                self.assertEqual(prepare.call_args.kwargs, {"apply": True})
+                self.assertEqual(
+                    (root / "mcp-registry.yaml").read_bytes(),
+                    MODULE.playwright_registry("172.30.0.1"),
+                )
+                self.assertTrue(
+                    any(str(root / "mcp.compose.yaml") in argv for argv in calls)
+                )
+            else:
+                prepare.assert_not_called()
             self.assertRegex(
                 (root / "coordinator.applied.sha256").read_text(), r"^[0-9a-f]{64}\n$"
             )
@@ -399,6 +470,15 @@ class CoordinatorInputsTests(unittest.TestCase):
                     {"Source": str(root / "data"), "Destination": "/data", "RW": True},
                 ],
             }
+            if mcp_enabled:
+                inspected["NetworkSettings"]["Networks"]["bootstrap_playwright"] = {}
+                inspected["Mounts"].append(
+                    {
+                        "Source": str(root / "mcp-registry.yaml"),
+                        "Destination": "/config/mcp-registry.yaml",
+                        "RW": False,
+                    }
+                )
             new_image = "ghcr.io/omnigent-ai/omnigent-server@sha256:" + "b" * 64
             self.configuration["omnigent"]["image"] = new_image
             self.conf.write_text(yaml.safe_dump(self.configuration))
@@ -429,6 +509,62 @@ class CoordinatorInputsTests(unittest.TestCase):
                 (root / "coordinator.applied.sha256").read_bytes(), previous_receipt
             )
             self.assertTrue(any("--force-recreate" in argv for argv in calls))
+            if mcp_enabled:
+                # Recover both sides of interrupted disable/re-enable recreation.
+                for enabled in (False, True):
+                    self.configuration["capabilities"]["playwright"] = enabled
+                    self.conf.write_text(yaml.safe_dump(self.configuration))
+                    service = effective["services"]["omnigent"]
+                    if enabled:
+                        service["environment"].update(additions["environment"])
+                        service["volumes"] += additions["volumes"]
+                        service["networks"]["bootstrap_playwright"] = None
+                        effective["networks"].update(overlay["networks"])
+                    else:
+                        del service["environment"]["OMNIGENT_MCP_REGISTRY"]
+                        service["volumes"] = service["volumes"][:2]
+                        del service["networks"]["bootstrap_playwright"]
+                        del effective["networks"]["bootstrap_playwright"]
+                    prepare.reset_mock()
+                    fail_up = True
+                    with self.assertRaisesRegex(ValueError, "interrupted up"):
+                        MODULE.provision(
+                            self.conf, apply=True, infra=self.scratch, fragments=STEP
+                        )
+                    pending = json.loads((root / "selection.json").read_text())
+                    self.assertEqual(pending["playwright_mcp"], enabled)
+                    self.assertEqual(pending["previous"]["playwright_mcp"], not enabled)
+                    fail_up = False
+                    # Retry while the old container still exists.
+                    health.side_effect = ValueError("not ready")
+                    with self.assertRaisesRegex(ValueError, "not ready"):
+                        MODULE.provision(
+                            self.conf, apply=True, infra=self.scratch, fragments=STEP
+                        )
+                    if enabled:
+                        inspected["NetworkSettings"]["Networks"][
+                            "bootstrap_playwright"
+                        ] = {}
+                        inspected["Mounts"].append(
+                            {
+                                "Source": str(root / "mcp-registry.yaml"),
+                                "Destination": "/config/mcp-registry.yaml",
+                                "RW": False,
+                            }
+                        )
+                    else:
+                        del inspected["NetworkSettings"]["Networks"][
+                            "bootstrap_playwright"
+                        ]
+                        inspected["Mounts"] = inspected["Mounts"][:2]
+                    health.side_effect = None
+                    MODULE.provision(
+                        self.conf, apply=True, infra=self.scratch, fragments=STEP
+                    )
+                    self.assertTrue((root / "mcp-registry.yaml").exists())
+                    self.assertTrue((root / "mcp.compose.yaml").exists())
+                    if not enabled:
+                        prepare.assert_not_called()
             self.configuration["omnigent"]["port"] = 6768
             self.conf.write_text(yaml.safe_dump(self.configuration))
             before = len(calls)
@@ -817,12 +953,14 @@ class CoordinatorInputsTests(unittest.TestCase):
         )
 
     def test_integrated_real_compose_order_recovery_and_unchanged_rerun(
-        self, automatic=False
+        self, automatic=False, mcp_enabled=False
     ):
         resolved_image = self.configuration["omnigent"]["image"]
         if automatic:
             self.configuration["omnigent"].pop("image")
         self.configuration["capabilities"]["caddy"] = True
+        if mcp_enabled:
+            self.configuration["capabilities"].update(playwright=True, omnigent=True)
         self.configuration["omnigent"]["caddy"] = {
             "mode": "required",
             "hostname": "omni.example.invalid",
@@ -913,6 +1051,7 @@ class CoordinatorInputsTests(unittest.TestCase):
                             central_override,
                             STEP / "coordinator.compose.yaml",
                             root / "auth.compose.yaml",
+                            *([root / "mcp.compose.yaml"] if mcp_enabled else []),
                             override,
                         ],
                     )
@@ -957,6 +1096,17 @@ class CoordinatorInputsTests(unittest.TestCase):
                         },
                     ],
                 }
+                if mcp_enabled:
+                    inspected["NetworkSettings"]["Networks"][
+                        "bootstrap_playwright"
+                    ] = {}
+                    inspected["Mounts"].append(
+                        {
+                            "Source": str(root / "mcp-registry.yaml"),
+                            "Destination": "/config/mcp-registry.yaml",
+                            "RW": False,
+                        }
+                    )
                 return ""
             raise AssertionError("Unexpected host operation")
 
@@ -982,6 +1132,9 @@ class CoordinatorInputsTests(unittest.TestCase):
                 return_value=({"environment": seeds}, {}),
             ),
             patch.object(MODULE, "health", health),
+            patch.object(
+                MODULE.playwright_service, "prepare", return_value="172.30.0.1"
+            ),
             patch.dict(os.environ, {}, clear=True),
         ):
             selected = MODULE.provision(self.conf, infra=self.scratch, fragments=STEP)
@@ -1044,6 +1197,11 @@ class CoordinatorInputsTests(unittest.TestCase):
                         for p, value in retained.items()
                     )
                 )
+
+    def test_playwright_integrated_real_compose_order_and_recovery(self):
+        self.test_integrated_real_compose_order_recovery_and_unchanged_rerun(
+            mcp_enabled=True
+        )
 
     def test_inspected_container_security_drift_refuses_before_activation(self):
         root = self.scratch / "omnigent"

@@ -1,0 +1,24 @@
+# bootstrap-owned: private Playwright MCP
+[Unit]
+Description=Confined shared Playwright MCP HTTP endpoint
+Requires=bootstrap-playwright-mcp-guard.service
+After=bootstrap-playwright-mcp-guard.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/local/bin/bootstrap-playwright-mcp-http @GATEWAY@ 8931
+ProtectHome=true
+ProtectSystem=strict
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+# The official HTTP watchdog still exits on stdin close; never supply EOF.
+StandardInput=file:/dev/zero
+StandardOutput=journal
+StandardError=journal
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import caddy_preflight
 import coordinator
+import playwright_service
 import project_inputs
 import release_contract
 import yaml
@@ -353,6 +354,87 @@ def rendered_configuration(configuration: dict, fragment: Path) -> bytes:
     return yaml.safe_dump(values, sort_keys=True).encode()
 
 
+def playwright_registry(gateway: str) -> bytes:
+    """Expose only normal browser tools through Omnigent's enforced allowlist."""
+    import ipaddress
+
+    address = ipaddress.IPv4Address(gateway)
+    if not address.is_private or address.is_loopback or address.is_link_local:
+        raise ValueError("MCP requires a private bridge gateway")
+    tools = [
+        "browser_click",
+        "browser_close",
+        "browser_console_messages",
+        "browser_drag",
+        "browser_emulate_media",
+        "browser_evaluate",
+        "browser_fill_form",
+        "browser_find",
+        "browser_handle_dialog",
+        "browser_hover",
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_network_requests",
+        "browser_press_key",
+        "browser_resize",
+        "browser_select_option",
+        "browser_snapshot",
+        "browser_tabs",
+        "browser_take_screenshot",
+        "browser_type",
+        "browser_wait_for",
+    ]
+    return yaml.safe_dump(
+        {
+            "services": [
+                {
+                    "id": "playwright",
+                    "title": "Shared Playwright",
+                    "description": "Confined Chromium browser; continuity and isolation unqualified.",
+                    "url": f"http://{address}:8931/mcp",
+                    "auth": "none",
+                    "allow_http": True,
+                    "timeout": 60,
+                    "tools": tools,
+                }
+            ]
+        },
+        sort_keys=True,
+    ).encode()
+
+
+def playwright_compose(inputs: coordinator.Inputs) -> bytes:
+    network = "edge" if inputs.mode == "integrated" else "default"
+    return yaml.safe_dump(
+        {
+            "services": {
+                "omnigent": {
+                    "environment": {
+                        "OMNIGENT_MCP_REGISTRY": "/config/mcp-registry.yaml"
+                    },
+                    "volumes": [
+                        {
+                            "type": "bind",
+                            "source": str(inputs.registry),
+                            "target": "/config/mcp-registry.yaml",
+                            "read_only": True,
+                            "bind": {"create_host_path": False},
+                        }
+                    ],
+                    "networks": [network, playwright_service.NETWORK],
+                }
+            },
+            "networks": {
+                playwright_service.NETWORK: {
+                    "name": playwright_service.NETWORK,
+                    "external": True,
+                }
+            },
+        },
+        sort_keys=True,
+    ).encode()
+
+
 def health(server_url: str) -> None:
     deadline = time.monotonic() + 90
     while True:
@@ -379,17 +461,26 @@ def provision(
     fragments = fragments or Path(__file__).resolve().parent
     configuration = yaml.safe_load(bootstrap_conf.read_text())
     selected = selection(configuration, infra=infra)
+    capabilities = configuration.get("capabilities", {})
+    mcp_enabled = (
+        capabilities.get("playwright") is True and capabilities.get("omnigent") is True
+    )
+    selected["playwright_mcp"] = mcp_enabled
     root = infra / "omnigent"
     data = root / "data"
     config = root / "config.yaml"
     intent = root / "selection.json"
     receipt = root / "coordinator.applied.sha256"
     auth = root / "auth.compose.yaml"
+    registry = root / "mcp-registry.yaml"
+    mcp_fragment = root / "mcp.compose.yaml"
     owned_files = (
         intent,
         receipt,
         config,
         auth,
+        registry,
+        mcp_fragment,
         root / "private-route.json",
         root / "compose.override.yaml",
         root / "compose.standalone.override.yaml",
@@ -495,8 +586,6 @@ def provision(
         ):
             raise ValueError("Unexpected retained coordinator security")
         networks = existing.get("NetworkSettings", {}).get("Networks", {})
-        if set(networks) != ({"edge"} if selected["integrated"] else {"infra_default"}):
-            raise ValueError("Unexpected retained coordinator networks")
         ports = host_config.get("PortBindings") or {}
         expected_ports = (
             {}
@@ -508,10 +597,30 @@ def provision(
         if ports != expected_ports:
             raise ValueError("Unexpected retained coordinator publication")
         mounts = existing.get("Mounts", [])
-        if {
+        actual_mounts = {
             (row.get("Source"), row.get("Destination"), row.get("RW")) for row in mounts
-        } != {(str(config), "/config/config.yaml", False), (str(data), "/data", True)}:
-            raise ValueError("Unexpected retained coordinator mounts")
+        }
+        # An interrupted targeted recreation can retain either recorded layout.
+        layouts = {old.get("playwright_mcp") is True}
+        if isinstance(old.get("previous"), dict):
+            layouts.add(old["previous"].get("playwright_mcp") is True)
+        admitted_layout = False
+        for enabled in layouts:
+            retained_networks = (
+                {"edge"} if selected["integrated"] else {"infra_default"}
+            )
+            retained_mounts = {
+                (str(config), "/config/config.yaml", False),
+                (str(data), "/data", True),
+            }
+            if enabled:
+                retained_networks.add(playwright_service.NETWORK)
+                retained_mounts.add((str(registry), "/config/mcp-registry.yaml", False))
+            admitted_layout |= (
+                set(networks) == retained_networks and actual_mounts == retained_mounts
+            )
+        if not admitted_layout:
+            raise ValueError("Unexpected retained coordinator networks or mounts")
     if (
         not selected["integrated"]
         and not ids
@@ -569,6 +678,7 @@ def provision(
         selected["port"],
         config,
         data,
+        registry if mcp_enabled else None,
     )
     files = coordinator.compose_files(inputs, fragments, infra)
     for ignored in (
@@ -596,7 +706,11 @@ def provision(
         else:
             admit(path)
     if not apply:
+        if mcp_enabled:
+            playwright_service.prepare(True, apply=False)
         return selected
+    # No runtime installation: explicit step 38 must already have published selection.
+    gateway = playwright_service.prepare(True, apply=True) if mcp_enabled else None
     admit(infra, directory=True)
     infra.mkdir(mode=0o755, exist_ok=True)
     shared_directory(root)
@@ -612,9 +726,20 @@ def provision(
             shared_file(item, runtime_data=True)
     publish(config, content)
     publish(auth, auth_content)
+    registry_content = b""
+    mcp_content = b""
+    if mcp_enabled:
+        if gateway is None:
+            raise ValueError("Playwright service has no admitted gateway")
+        registry_content = playwright_registry(gateway)
+        mcp_content = playwright_compose(inputs)
+        publish(registry, registry_content)
+        publish(mcp_fragment, mcp_content)
     # Auth goes before operator overrides, which must not change approved inputs.
     index = next(index for index, path in enumerate(files) if path.parent == fragments)
     files.insert(index + 1, auth)
+    if mcp_enabled:
+        files.insert(index + 2, mcp_fragment)
     environment = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": "/root",
@@ -647,6 +772,8 @@ def provision(
     digest = hashlib.sha256(
         content
         + auth_content
+        + registry_content
+        + mcp_content
         + json.dumps(effective["services"]["omnigent"], sort_keys=True).encode()
     ).hexdigest()
     if selected["integrated"]:
@@ -666,6 +793,8 @@ def provision(
         pending_selection["previous"] = {
             "version": existing["Config"]["Labels"]["org.bootstrap.omnigent.release"],
             "image": existing["Config"]["Image"],
+            "playwright_mcp": playwright_service.NETWORK
+            in existing["NetworkSettings"]["Networks"],
         }
     publish(intent, json.dumps(pending_selection, sort_keys=True).encode() + b"\n")
     applied = receipt.read_text().strip() if receipt.exists() else ""

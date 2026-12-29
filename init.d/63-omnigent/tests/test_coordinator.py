@@ -57,6 +57,57 @@ def effective(value):
 
 
 class CoordinatorTests(unittest.TestCase):
+    def test_registry_network_mount_and_environment_contract(self):
+        from copy import deepcopy
+
+        for mode in ("integrated", "standalone"):
+            value = inputs(mode, registry=Path("/opt/infra/omnigent/mcp-registry.yaml"))
+            document = effective(value)
+            service = document["services"]["omnigent"]
+            service["environment"]["OMNIGENT_MCP_REGISTRY"] = (
+                "/config/mcp-registry.yaml"
+            )
+            service["networks"]["bootstrap_playwright"] = None
+            service["volumes"].append(
+                {
+                    "type": "bind",
+                    "source": str(value.registry),
+                    "target": "/config/mcp-registry.yaml",
+                    "read_only": True,
+                    "bind": {"create_host_path": False},
+                }
+            )
+            document["networks"]["bootstrap_playwright"] = {
+                "name": "bootstrap_playwright",
+                "external": True,
+            }
+            c.validate_effective(document, value)
+            with self.assertRaises(ValueError):
+                c.validate_effective(document, inputs(mode))
+            for attack in (
+                "writable",
+                "foreign-network",
+                "registry-path",
+                "missing-network",
+            ):
+                changed = deepcopy(document)
+                target = changed["services"]["omnigent"]
+                if attack == "writable":
+                    target["volumes"][-1]["read_only"] = False
+                elif attack == "foreign-network":
+                    changed["networks"]["bootstrap_playwright"]["name"] = "edge"
+                elif attack == "registry-path":
+                    target["environment"]["OMNIGENT_MCP_REGISTRY"] = (
+                        "/data/foreign.yaml"
+                    )
+                else:
+                    del target["networks"]["bootstrap_playwright"]
+                with (
+                    self.subTest(mode=mode, attack=attack),
+                    self.assertRaises(ValueError),
+                ):
+                    c.validate_effective(changed, value)
+
     def test_fragments_and_targeted_commands(self):
         for mode in ("integrated", "standalone"):
             with self.subTest(mode=mode):

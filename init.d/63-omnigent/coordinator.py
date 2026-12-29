@@ -20,6 +20,7 @@ class Inputs:
     port: int
     config: Path
     data: Path
+    registry: Path | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", self.release):
@@ -40,6 +41,11 @@ class Inputs:
                 raise ValueError("Unsafe config or data path")
         if self.config == self.data or self.data in self.config.parents:
             raise ValueError("Config must be separate from writable data")
+        if self.registry is not None and (
+            not self.registry.is_absolute()
+            or self.registry != self.config.parent / "mcp-registry.yaml"
+        ):
+            raise ValueError("Unexpected MCP registry path")
 
     def environment(self) -> dict[str, str]:
         """Return nonsecret interpolation inputs; caller preserves Caddy inputs."""
@@ -169,6 +175,8 @@ def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
         "OMNIGENT_AUTH_PROVIDER": "accounts",
         "OMNIGENT_ACCOUNTS_AUTO_OPEN": "0",
     }
+    if inputs.registry is not None:
+        expected["OMNIGENT_MCP_REGISTRY"] = "/config/mcp-registry.yaml"
     auth = {
         "OMNIGENT_ACCOUNTS_BASE_URL",
         "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME",
@@ -185,15 +193,19 @@ def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
     require(bool(env.get("OMNIGENT_ACCOUNTS_BASE_URL")), "Missing accounts URL")
     volumes = service.get("volumes", [])
     require(
-        isinstance(volumes, list) and len(volumes) == 2, "Unexpected coordinator mounts"
+        isinstance(volumes, list) and len(volumes) == (3 if inputs.registry else 2),
+        "Unexpected coordinator mounts",
     )
     mounts = {
         mount.get("target"): mount for mount in volumes if isinstance(mount, dict)
     }
-    for target, source, readonly in (
+    expected_mounts = [
         ("/config/config.yaml", inputs.config, True),
         ("/data", inputs.data, False),
-    ):
+    ]
+    if inputs.registry is not None:
+        expected_mounts.append(("/config/mcp-registry.yaml", inputs.registry, True))
+    for target, source, readonly in expected_mounts:
         mount = mounts.get(target, {})
         require(
             mount.get("type") == "bind"
@@ -205,8 +217,21 @@ def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
         )
     networks = service.get("networks", {})
     network = "edge" if inputs.mode == "integrated" else "default"
+    expected_networks = {network}
+    if inputs.registry is not None:
+        expected_networks.add("bootstrap_playwright")
+        require(
+            document.get("networks", {}).get("bootstrap_playwright")
+            in (
+                {"name": "bootstrap_playwright", "external": True},
+                {"name": "bootstrap_playwright", "external": True, "ipam": {}},
+            ),
+            "Expected dedicated external Playwright network",
+        )
     require(
-        networks == {network: None} or networks == {network: {}},
+        isinstance(networks, dict)
+        and set(networks) == expected_networks
+        and all(value in (None, {}) for value in networks.values()),
         "Unexpected coordinator networks",
     )
     definition = document.get("networks", {}).get(network, {})
