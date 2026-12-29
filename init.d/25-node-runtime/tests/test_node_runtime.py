@@ -502,7 +502,7 @@ source "$1"
         self.assertIn("Skipping", result.stdout)
         self.assertNotIn("INVOKED", result.stdout)
         config.write_text(
-            'capabilities:\n  omnigent: true\nversions:\n  node: "22.8"\n'
+            'capabilities:\n  docker: true\n  omnigent: true\nversions:\n  node: "22.8"\n'
         )
         for override, expected in ((None, "22.8"), ("20.19.0", "20.19.0")):
             if override is not None:
@@ -515,7 +515,7 @@ source "$1"
                 check=True,
             )
             self.assertIn(f"--request {expected}", result.stdout)
-        config.write_text("capabilities:\n  omnigent: true\n")
+        config.write_text("capabilities:\n  docker: true\n  omnigent: true\n")
         env.pop("EE_NODE_VERSION", None)
         result = ORIGINAL_RUN(
             ["bash", "-c", harness, "bash", str(STEP / "run.sh")],
@@ -525,7 +525,7 @@ source "$1"
             check=True,
         )
         self.assertIn("--request latest", result.stdout)
-        self.assertEqual((STEP / ".requires").read_text(), "omnigent\n")
+        self.assertEqual((STEP / ".requires").read_text(), "docker\nomnigent\n")
 
 
 ORIGINAL_RUN = subprocess.run

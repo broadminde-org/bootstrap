@@ -56,7 +56,7 @@ def boundary(command, args):
         kind, account = args
         if account == data["operator"]:
             os.execv("/usr/bin/getent", ["getent", *args])
-        assert account in ("omnigent", "omnigent-runner")
+        assert account == "omnigent-runner"
         if kind == "passwd":
             print(f"{account}:x:900:900::/var/lib/{account}:/usr/sbin/nologin")
         else:
@@ -80,7 +80,7 @@ def boundary(command, args):
     elif command == "runuser":
         assert args[:1] == ["-u"] and args[2:5] == ["--", "env", "-i"]
         account = args[1]
-        assert account in ("omnigent", "omnigent-runner")
+        assert account == "omnigent-runner"
         variables = {}
         index = 5
         while index < len(args) and "=" in args[index]:
@@ -128,14 +128,16 @@ def boundary(command, args):
                 / f"python-{data['python_version']}"
                 / "omnigent/bin/python"
             )
+            if invocation[1:3] == ["-I", "-c"]:
+                assert len(invocation) == 5
+                assert "parse_default_policies" in invocation[3]
+                assert "enforce_sandbox" in invocation[3]
+                assert invocation[4] == str(root / "helpers/server-config.yaml")
+                os.execv(data["interpreter"], [data["interpreter"], *invocation[1:]])
             assert invocation[1] == str(root / "helpers/enroll_host.py")
             assert invocation[2] in ("wait", "reuse", "enroll", "verify")
             mode = invocation[2]
-            server = (
-                "https://omni.example.invalid"
-                if "topology" in data
-                else "http://127.0.0.1:6767"
-            )
+            server = data.get("server_url", "http://127.0.0.1:6767")
             expected = [invocation[0], invocation[1], mode, "--server", server]
             if mode == "invite":
                 assert account == "omnigent"
@@ -144,12 +146,15 @@ def boundary(command, args):
                     str(home / "config/.bootstrap-input.json"),
                 ]
             elif mode == "wait":
-                assert account == "omnigent"
+                assert account == "omnigent-runner"
             else:
                 assert account == "omnigent-runner"
                 expected += ["--username", "test-admin"]
                 if mode == "enroll":
-                    expected += ["--credentials-file", str(home / "config/.runner-invite")]
+                    expected += [
+                        "--credentials-file",
+                        str(home / "config/.runner-invite"),
+                    ]
                     if data.get("replace_invite"):
                         target = home / "config/.runner-invite"
                         target.unlink()
@@ -161,17 +166,14 @@ def boundary(command, args):
             ["env", "-i", *[f"{k}={v}" for k, v in variables.items()], *invocation],
         )
     elif command == "systemctl":
-        if args in (
-            ["daemon-reload"],
-            ["enable", "omnigent.service", "omnigent-host.service"],
-        ):
+        if args in (["daemon-reload"], ["enable", "omnigent-host.service"]):
             return
         if args[:2] == ["is-active", "--quiet"]:
-            assert args[2] in ("omnigent.service", "omnigent-host.service")
+            assert args[2] == "omnigent-host.service"
             sys.exit(0 if (root / (args[2] + ".active")).exists() else 3)
         if args[0] == "show":
             assert len(args) == 5 and args[2] == "-p" and args[4] == "--value"
-            assert args[1] in ("omnigent.service", "omnigent-host.service")
+            assert args[1] == "omnigent-host.service"
             assert args[3] in ("FragmentPath", "DropInPaths", "MainPID")
             print(
                 123
@@ -182,7 +184,7 @@ def boundary(command, args):
             )
             return
         assert args[0] in ("start", "restart") and len(args) == 2
-        assert args[1] in ("omnigent.service", "omnigent-host.service")
+        assert args[1] == "omnigent-host.service"
         (root / (args[1] + ".active")).touch()
         if args[1] == "omnigent-host.service":
             identity = root / "omnigent-runner/data/host-id"
@@ -235,7 +237,7 @@ def boundary(command, args):
             "--no-python-downloads",
             "--python",
             os.environ["OMNIGENT_PYTHON"],
-            "omnigent",
+            "omnigent==0.27.0",
         ]
         (tool / "omnigent/bin").mkdir(parents=True, exist_ok=True)
         if os.environ.get("INSTALL_FAIL") == "1" or home.name == data.get(
@@ -263,10 +265,18 @@ def boundary(command, args):
             print(os.environ["npm_config_prefix"])
         elif command == "python" and args == ["--version"]:
             print("Python " + data["python_version"])
-        elif command == "python" and args == [
-            "-c",
-            'import sys; sys.exit(not (sys.implementation.name == "cpython" and sys.version_info >= (3, 12)))',
-        ]:
+        elif command == "python" and args in (
+            [
+                "-I",
+                "-c",
+                'import importlib.metadata,sys; sys.exit(importlib.metadata.version("omnigent") != sys.argv[1])',
+                "0.27.0",
+            ],
+            [
+                "-c",
+                'import sys; sys.exit(not (sys.implementation.name == "cpython" and sys.version_info >= (3, 12)))',
+            ],
+        ):
             return
         elif command == "python" and args and args[0].endswith(".py"):
             os.execv(
@@ -566,6 +576,30 @@ class OrchestrationTests(unittest.TestCase):
         (self.repo / "init.d").mkdir(parents=True)
         shutil.copytree(ROOT / "init.d/lib", self.repo / "init.d/lib")
         shutil.copytree(STEP, self.repo / "init.d/63-omnigent")
+        # Exercise the real runner; container admission/activation is an explicit
+        # offline boundary, not evidence of Docker or release qualification.
+        executable(
+            self.repo / "init.d/63-omnigent/coordinator_inputs.py",
+            """#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+data = json.loads((Path(os.environ["TEST_BIN"]) / "fixture.json").read_text())
+assert sys.argv[1] in ("preflight", "apply")
+image = "ghcr.io/omnigent-ai/omnigent-server@sha256:" + "a" * 64
+expected = ["--bootstrap-conf", os.environ["BOOTSTRAP_CONFIG_FILE"]]
+if sys.argv[1] == "apply":
+    expected += ["--admitted-image", image]
+assert sys.argv[2:] == expected
+with open(os.environ["TEST_LOG"], "a") as output:
+    output.write(json.dumps({"event": "coordinator", "args": sys.argv[1:],
+                             "role": os.environ.get("USER")}) + "\\n")
+if data.get("coordinator_fail") == sys.argv[1]:
+    sys.exit("ERROR: Synthetic coordinator admission/readiness failure.")
+print(json.dumps({"version": "0.27.0", "image": image, "server_url": data.get(
+    "server_url", "http://127.0.0.1:6767"), "integrated": False,
+    "hostname": "", "port": 6767}))
+""",
+        )
         shutil.copyfile(
             ROOT / "example.bootstrap.conf.yml",
             self.repo / "example.bootstrap.conf.yml",
@@ -648,7 +682,7 @@ Path.lstat = _fixture_ancestors
         (self.bin / "vendor/__init__.py").touch()
         self.config = self.repo / "bootstrap.conf.yml"
         self.config.write_text(
-            'capabilities:\n  omnigent: true\nversions:\n  python: "3.13"\n  uv: "0.8.13"\n  node: "22"\n'
+            'capabilities:\n  docker: true\n  omnigent: true\nversions:\n  python: "3.13"\n  uv: "0.8.13"\n  node: "22"\n'
         )
         (self.repo / ".env").write_text(
             "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME=test-admin\nOMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD=synthetic-password\nUNRELATED_SECRET=must-not-project\n"
@@ -844,21 +878,27 @@ else:
                 self.assertIn("capability not enabled", result.stdout + result.stderr)
                 self.no_mutations()
 
-    def test_two_identities_real_helpers_units_and_unchanged_rerun(self):
+    def test_runner_real_helpers_unit_and_unchanged_rerun(self):
         self.run_root()
         self.assertEqual(self.events("invite"), [])
         self.assertEqual(self.events("register"), [])
         self.assertEqual(len(self.events("login")), 1)
         self.assertEqual(
             {row["role"] for row in self.events("helper")},
-            {"omnigent", "omnigent-runner"},
+            {"omnigent-runner"},
         )
-        self.assertEqual(len(self.events("systemd-analyze")), 2)
+        self.assertEqual(len(self.events("systemd-analyze")), 1)
         helpers = self.scratch / "helpers"
-        fragment = helpers / "server-config.yaml"
-        self.assertEqual(fragment.read_bytes(),
-                         (self.repo / "init.d/63-omnigent/server-config.yaml").read_bytes())
-        self.assertEqual(fragment.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(
+            (helpers / "server-config.yaml").read_bytes(),
+            (STEP / "server-config.yaml").read_bytes(),
+        )
+        self.assertFalse((self.scratch / "omnigent").exists())
+        self.assertFalse((self.scratch / "units/omnigent.service").exists())
+        self.assertEqual(
+            [row["args"][0] for row in self.events("coordinator")],
+            ["preflight", "apply"],
+        )
         self.assertEqual(
             (helpers / "user-run.sh").read_bytes(),
             (self.repo / "init.d/63-omnigent/user-run.sh").read_bytes(),
@@ -868,10 +908,7 @@ else:
             path.name: (path.read_bytes(), path.stat().st_mtime_ns)
             for path in helpers.iterdir()
         }
-        for name, account in (
-            ("omnigent.service", "omnigent"),
-            ("omnigent-host.service", "omnigent-runner"),
-        ):
+        for name, account in (("omnigent-host.service", "omnigent-runner"),):
             text = (self.scratch / "units" / name).read_text()
             self.assertIn(f"User={account}\nGroup={account}", text)
             self.assertNotIn("@", text)
@@ -880,6 +917,7 @@ else:
             self.assertNotIn("BOOTSTRAP_CONFIG_FILE", text)
             self.assertIn("UV_PYTHON_DOWNLOADS=never", text)
             self.assertIn("ProtectHome=true", text)
+            self.assertIn('Environment="SHELL=/bin/sh"', text)
             if name == "omnigent.service":
                 self.assertNotIn("ExecStartPre=", text)
         state = self.scratch / "omnigent-runner/data"
@@ -917,7 +955,7 @@ else:
                 for path in helpers.iterdir()
             },
         )
-        for account in ("omnigent", "omnigent-runner"):
+        for account in ("omnigent-runner",):
             self.assertFalse(
                 (self.scratch / account / "config/.bootstrap-input.json").exists()
             )
@@ -925,43 +963,45 @@ else:
             (self.scratch / "omnigent-runner/config/.runner-invite").exists()
         )
 
-    def test_fragment_change_restarts_only_server_and_converges(self):
+    def test_runner_helper_change_restarts_only_runner_and_converges(self):
         self.run_root()
-        fragment = self.repo / "init.d/63-omnigent/server-config.yaml"
-        server = self.scratch / "omnigent/config/config.yaml"
-        runner = self.scratch / "state/runner.applied.sha256"
-        before = runner.read_bytes()
-        for change in (lambda text: text.replace("write_paths: ['.']",
-                                                "write_paths: ['.', 'workspace']"),
-                       lambda text: text + "\n# fingerprint-only change\n"):
+        fragment = self.repo / "init.d/63-omnigent/user-run.sh"
+        for change in (lambda text: text + "\n# fingerprint-only change\n",):
             fragment.write_text(change(fragment.read_text()))
             self.logfile.write_text("")
             self.run_root()
-            self.assertIn("workspace", server.read_text())
-            self.assertEqual(before, runner.read_bytes())
-            self.assertEqual([row["args"] for row in self.events("systemctl")
-                              if row["args"][0] in ("restart", "start", "daemon-reload")],
-                             [["restart", "omnigent.service"]])
+            self.assertEqual(
+                [
+                    row["args"]
+                    for row in self.events("systemctl")
+                    if row["args"][0] in ("restart", "start", "daemon-reload")
+                ],
+                [["restart", "omnigent-host.service"]],
+            )
             self.logfile.write_text("")
             self.run_root()
-            self.assertFalse(any(row["args"][0] in ("restart", "start", "daemon-reload")
-                                 for row in self.events("systemctl")))
+            self.assertFalse(
+                any(
+                    row["args"][0] in ("restart", "start", "daemon-reload")
+                    for row in self.events("systemctl")
+                )
+            )
 
-    def test_unsafe_installed_fragment_refuses(self):
+    def test_unsafe_installed_runner_helper_refuses(self):
         helpers = self.scratch / "helpers"
         helpers.mkdir()
-        fragment = helpers / "server-config.yaml"
+        fragment = helpers / "user-run.sh"
         fragment.symlink_to(self.scratch / "absent-fragment")
         result = self.run_root(success=False)
         self.assertIn("Unsafe installed helper", result.stderr)
         self.assertTrue(fragment.is_symlink())
         self.assertFalse(self.events("helper"))
 
-    def test_runtime_switch_retains_old_trees_and_restarts_both(self):
+    def test_runtime_switch_retains_old_trees_and_restarts_runner(self):
         self.run_root()
         old = [
             self.scratch / account / "tools/python-3.13.18"
-            for account in ("omnigent", "omnigent-runner")
+            for account in ("omnigent-runner",)
         ]
         identity = self.scratch / "omnigent-runner/data/host-id"
         before = identity.read_bytes()
@@ -978,13 +1018,16 @@ else:
         ]
         self.assertEqual(
             restarts,
-            [["restart", "omnigent.service"], ["restart", "omnigent-host.service"]],
+            [["restart", "omnigent-host.service"]],
         )
 
     def test_interrupted_install_does_not_activate_then_recovers(self):
         self.env["INSTALL_FAIL"] = "1"
         self.run_root(False)
-        self.assertFalse((self.scratch / "units/omnigent.service").exists())
+        self.assertFalse((self.scratch / "units/omnigent-host.service").exists())
+        self.assertFalse(
+            any(row["args"][0] == "apply" for row in self.events("coordinator"))
+        )
         self.assertEqual(self.events("invite"), [])
         self.env.pop("INSTALL_FAIL")
         self.run_root()
@@ -1009,24 +1052,24 @@ else:
                 for row in self.events("systemctl")
                 if row["args"][0] == "restart"
             ],
-            [["restart", "omnigent.service"], ["restart", "omnigent-host.service"]],
+            [["restart", "omnigent-host.service"]],
         )
         self.assertEqual(self.events("invite"), [])
 
-    def test_foreign_listener_refuses_before_mutations(self):
-        self.env["LISTENER"] = (
-            'LISTEN 0 128 127.0.0.1:6767 0.0.0.0:* users:(("foreign",pid=42,fd=3))'
-        )
+    def test_coordinator_admission_failure_refuses_before_mutations(self):
+        self.data["coordinator_fail"] = "preflight"
         result = self.run_root(False)
-        self.assertIn("occupied; review manually", result.stdout + result.stderr)
+        self.assertIn("Coordinator admission failed", result.stdout + result.stderr)
         self.no_mutations()
 
     def test_foreign_unit_refuses_before_mutations(self):
         units = self.scratch / "units"
         units.mkdir()
-        (units / "omnigent.service").write_text("[Service]\nExecStart=/bin/false\n")
+        (units / "omnigent-host.service").write_text(
+            "[Service]\nExecStart=/bin/false\n"
+        )
         result = self.run_root(False)
-        self.assertIn("Foreign omnigent.service", result.stdout + result.stderr)
+        self.assertIn("Foreign runner unit", result.stdout + result.stderr)
         self.no_mutations()
 
     def test_unknown_protected_handoff_is_not_removed(self):
@@ -1040,7 +1083,7 @@ else:
         self.assertEqual(self.events("invite"), [])
 
     def test_unknown_private_input_is_preserved_before_mutations(self):
-        target = self.scratch / "omnigent/config/.bootstrap-input.json"
+        target = self.scratch / "omnigent-runner/config/.bootstrap-input.json"
         target.parent.mkdir(parents=True, mode=0o700)
         target.write_text("unknown-private-input")
         target.chmod(0o600)
@@ -1053,9 +1096,7 @@ else:
         target = self.scratch / "state"
         target.mkdir(mode=0o755)
         result = self.run_root(False)
-        self.assertIn(
-            "Foreign policy state owner or mode", result.stdout + result.stderr
-        )
+        self.assertIn("Foreign managed directory mode", result.stdout + result.stderr)
         self.assertEqual(target.stat().st_mode & 0o777, 0o755)
         self.no_mutations()
 
@@ -1151,6 +1192,7 @@ else:
 
     def test_integrated_order_real_gate_and_valid_units(self):
         self.integrated()
+        self.data["server_url"] = "https://omni.example.invalid"
         self.run_root()
         rows = self.events()
         positions = [
@@ -1160,19 +1202,17 @@ else:
                 if row["event"] == event and row["args"][0] == action
             )
             for event, action in (
-                ("firewall-rule", "add"),
-                ("ufw", "allow"),
-                ("caddy-route", "register-private"),
+                ("coordinator", "preflight"),
                 ("uv", "tool"),
+                ("coordinator", "apply"),
+                ("helper", str(self.scratch / "helpers/enroll_host.py")),
             )
         ]
         self.assertEqual(positions, sorted(positions))
-        unit = (self.scratch / "units/omnigent.service").read_text()
-        self.assertIn("ExecStartPre=+/usr/bin/python3", unit)
-        self.assertIn(str(self.scratch / "helpers/caddy_preflight.py"), unit)
-        self.assertIn("server --host 172.17.0.1 --port 6767", unit)
-        self.assertIn("--config /var/lib/omnigent/config/config.yaml", unit)
-        self.assertEqual(len(self.events("systemd-analyze")), 2)
+        unit = (self.scratch / "units/omnigent-host.service").read_text()
+        self.assertIn("https://omni.example.invalid", unit)
+        self.assertNotIn("ExecStartPre=+", unit)
+        self.assertEqual(len(self.events("systemd-analyze")), 1)
         self.logfile.write_text("")
         self.run_root()
         self.assertFalse(
@@ -1186,11 +1226,9 @@ else:
 
     def test_foreign_route_refuses_before_tool_mutations(self):
         self.integrated()
-        self.data["routes"]["routes"][0]["intent"] = "deny"
+        self.data["coordinator_fail"] = "preflight"
         result = self.run_root(False)
-        self.assertIn(
-            "Existing registration or identity drift", result.stdout + result.stderr
-        )
+        self.assertIn("Coordinator admission failed", result.stdout + result.stderr)
         self.assertFalse(any(row["args"][0] == "tool" for row in self.events("uv")))
         self.assertEqual(self.events("runuser"), [])
         self.assertFalse(
@@ -1200,12 +1238,9 @@ else:
     def test_service_environment_cannot_taint_root_gate_projection(self):
         self.integrated()
         self.run_root()
-        paths = [
-            self.scratch / "state" / f"{role}.environment"
-            for role in ("server", "runner")
-        ]
+        paths = [self.scratch / "state/runner.environment"]
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
-        for account in ("omnigent", "omnigent-runner"):
+        for account in ("omnigent-runner",):
             environment = self.scratch / account / "config/env"
             with environment.open("a") as output:
                 output.write(
@@ -1222,10 +1257,7 @@ else:
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertNotIn("LD_PRELOAD", path.read_text())
             self.assertNotIn("PYTHONPATH", path.read_text())
-        for unit, role in (
-            ("omnigent.service", "server"),
-            ("omnigent-host.service", "runner"),
-        ):
+        for unit, role in (("omnigent-host.service", "runner"),):
             text = (self.scratch / "units" / unit).read_text()
             self.assertIn(
                 f"EnvironmentFile={self.scratch}/state/{role}.environment", text
@@ -1234,6 +1266,42 @@ else:
             if role == "server":
                 self.assertIn("ExecStartPre=+/usr/bin/python3 -I", text)
         self.assertEqual(self.events("invite"), [])
+
+    def test_coordinator_readiness_failure_prevents_enrollment_and_runner_start(self):
+        self.data["coordinator_fail"] = "apply"
+        result = self.run_root(False)
+        self.assertIn("Coordinator activation or readiness failed", result.stderr)
+        self.assertEqual(self.events("login"), [])
+        self.assertEqual(self.events("invite"), [])
+        self.assertFalse((self.scratch / "state/runner.applied.sha256").exists())
+        self.assertFalse(
+            any(
+                row["args"][0] in ("start", "restart")
+                for row in self.events("systemctl")
+            )
+        )
+
+    def test_missing_runner_activation_receipt_recovers_without_new_grant(self):
+        self.run_root()
+        state = self.scratch / "omnigent-runner/data"
+        grant = (state / "auth_tokens.json").read_bytes()
+        identity = (state / "host-id").read_bytes()
+        (self.scratch / "state/runner.applied.sha256").rename(
+            self.scratch / "saved-runner-receipt"
+        )
+        self.logfile.write_text("")
+        self.run_root()
+        self.assertEqual((state / "auth_tokens.json").read_bytes(), grant)
+        self.assertEqual((state / "host-id").read_bytes(), identity)
+        self.assertEqual(self.events("login"), [])
+        self.assertEqual(
+            [
+                row["args"]
+                for row in self.events("systemctl")
+                if row["args"][0] == "restart"
+            ],
+            [["restart", "omnigent-host.service"]],
+        )
 
 
 if __name__ == "__main__":

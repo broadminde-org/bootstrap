@@ -1,213 +1,201 @@
 # Omnigent Linux Deployment
 
-Disposition: active deployment contract. Shared-runtime source and offline
-integration checks are complete; exact evidence is recorded in
-[`Omnigent Shared Runtime Migration`](../.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md).
-Live service, Caddy packet-path, HTTPS/UI/API and reboot acceptance remain operator
-milestones; no installed or running service is qualified here.
+Disposition: active coordinator-container deployment contract. The official
+coordinator is provider-free/auth-only; execution remains on the hardened native
+runner. Source and offline tests do not qualify a live deployment. The operator
+reported successful step 63, an active runner with `SHELL=/bin/sh`, and a working
+live UI prompt after the terminal startup fix. This qualifies that startup fix
+only, not every harness/provider, sandbox failure path, persistence, rerun,
+reboot or rollback scenario.
 
-Entry points, all manual operator commands from the repository root:
-`sudo ./init.sh 15-python-runtime`, `sudo ./init.sh 25-node-runtime`, then
-`sudo ./init.sh 63-omnigent`. The selectors are independent: 63 requires existing
-validated selections and installs neither prerequisite. `user-run.sh` is an internal
-service-account phase installed under `/usr/local/lib/bootstrap/omnigent`, not a
-second operator entry point. No numbered step executes another, directly or through
-a runner. Deploy-user steps 20/35 and their tooling remain unchanged.
-Provider provisioning is specified in `provider-provisioning.md`.
-Agents must never execute privileged provisioning. The automatic local worker
-contract below does not establish live acceptance.
+## Release And Ownership
 
-## Scope And Installation Contract
+Enable both `docker` and `omnigent`. Root steps 15/25/63 require `docker` first,
+then `omnigent`; Caddy is conditional, not a standalone prerequisite. Disabling a
+capability skips provisioning, never uninstalls or stops existing components.
 
-- Root 15/25 each require `omnigent`, install immutable root-owned uv/managed
-  CPython and official Node distributions under `/opt/bootstrap/runtimes`, and
-  atomically publish validated root-owned `0644` `python.json`/`node.json` records.
-  Records are data, never shell-sourced. Runtime steps never control services.
-- Root 63 installs bubblewrap and creates or strictly validates the locked,
-  nologin system accounts `omnigent` and `omnigent-runner`, each with a private
-  primary group and no supplementary groups. It snapshots existing validated
-  runtime selections (CPython 3.12+) and passes absolute runtime paths through a
-  scrubbed `runuser` environment; it never installs runtimes or runs other steps.
-  Disabling `omnigent` does not uninstall anything or stop existing services.
-- Each identity owns `HOME/tools/python-FULL` (including private `bin`),
-  `HOME/cli/node-vFULL`, Omnigent tool/native harnesses and private uv/npm caches.
-  Selected root uv/CPython/Node are immutable and service-readable, never
-  service-writable. Installation uses unpinned
-  `uv tool install --upgrade`, copy link mode, no interpreter download and no
-  forced replacement. Neither service shares writable tool or application state
-  with the deploy user or the other service. `UV_TOOL_DIR`/`UV_TOOL_BIN_DIR` are
-  private; `npm_config_prefix` selects the private CLI prefix. Unit PATH is private
-  CLI bin, private tool bin, immutable Node bin, immutable uv bin, then system bins.
-  No OS Python replacement, global PATH/profile change or shared writable app env.
-- Root installs immutable helper code compare-before-write beneath
-  `/usr/local/lib/bootstrap/omnigent`, with no tests, secrets or full repository
-  copy. Services and integrated prestart need neither repository nor human homes.
-  Deploy-user uv/Python, Ruff, nvm, developer npm tools, profiles, projects and
-  lockfiles are unchanged by these root runtimes.
-- Root owns `/etc/systemd/system/omnigent.service` (`User=omnigent`) and
-  `omnigent-host.service` (`User=omnigent-runner`), enabled for `multi-user.target`.
-  Server state is under `0700` `/var/lib/omnigent`; runner state is under `0700`
-  `/var/lib/omnigent-runner`. Each has `config` and `data` subdirectories selected
-  by `OMNIGENT_CONFIG_HOME` and `OMNIGENT_DATA_DIR`, plus `0600` `config/env`.
-  Runtime directories are `/run/omnigent` and `/run/omnigent-runner`.
-- Both units use `ProtectHome=true`, `NoNewPrivileges=true`, `PrivateTmp=true`,
-  `ProtectSystem=strict`, `UMask=0077` and `ReadWritePaths=` limited to their own
-  home/runtime. Human administration uses root service management; there are no
-  shared read groups or human-home credentials.
-- Compare-before-write, systemd unit verification, reload only on unit change,
-  same-endpoint restart on the owning selected runtime/tool/provider/unit/helper
-  or root-projected environment change, and no restart on an unchanged
-  health-qualified rerun. Missing/mismatched activation receipts can require a
-  recovery restart even without current-run installation changes.
-  Foreign units/drop-ins/listeners are refused, never adopted
-  or killed. Native harness readiness (tmux 3.3+ and bubblewrap) is separate from
-  web readiness; verify bubblewrap non-privileged with `bwrap --version`.
-- This supports new/rebuilt installations only. Existing deploy-user
-  `~/.omnigent` state or legacy user units conflict and refuse before account or
-  service mutation; legacy services, files, databases and registrations are not
-  read, copied, chowned, stopped or repaired. Within the new layout, reruns
-  preserve provider/user extras, runner tokens and host ID. No password reset or
-  account recovery is attempted.
-- Root's trusted system Python/PyYAML projects only `omnigent.providers` and
-  `omnigent.inference` plus whitelisted resolved inputs from the runner-pinned
-  config/adjacent `.env` into private service-owned `0600`
-  transient `config/.bootstrap-input.json`. Server input alone may contain the paired
-  existing admin seeds; runner input contains only provider values and rejects
-  direct/aliased admin references. Neither service receives the host config path,
-  full `.env` or ambient unrelated secrets. Missing system `python3-yaml` currently
-  fails root config/input preflight before account/application mutation, with
-  guidance to install it manually, never through a user/service phase.
-- After server readiness, root projects only the existing human admin-seed
-  username/password into a separate runner-owned non-linked `0600` handoff
-  (`config/.runner-invite`, a retained internal pathname, no longer an invite).
-  The helper uses `/auth/login` with `issue_refresh: true` for the configured
-  existing human account, not `/auth/register` or `/auth/invite`. The password
-  is transient, never argv/logs, provider snapshots or native-child env; cleanup
-  removes the handoff before starting the host. The human JWT/refresh grant and
-  admin authority persist in `/var/lib/omnigent-runner/data/auth_tokens.json`,
-  expressly approved by the user. Matching grants/host ID are reused; cross-owner
-  state refuses pending reviewed operator migration, without reset/deletion.
-  Linux service/session/child identity remains `omnigent-runner`. Human UI access
-  and unchanged rerun/reboot acceptance remain operator work; see
-  `host-model.md#host-access-contract`.
+`versions.omnigent` is one exact release for the coordinator and native runner
+package. With `omnigent.image` omitted, step 63 discovers the official `v<release>`
+index, selects exactly one matching Linux host-architecture manifest and verifies
+its existing release evidence before deploying its immutable digest. An optional
+`omnigent.image` override must name
+`ghcr.io/omnigent-ai/omnigent-server@sha256:<digest>` and pass the same checks.
+Invalid present overrides (including empty/null values) refuse rather than fall
+back. No `latest`, guessed digest, unpinned package upgrade or local build fallback
+is supported. The example leaves the override commented out.
 
-Root `05-packages` owns the trusted `python3-yaml` dependency; step-63 failure
-guidance names `sudo ./init.sh 05-packages` from repository root. The explicit apt
-command in the rollout examples is an independent manual alternative, not an
-implicit service installation.
+Preflight passes its admitted digest to activation, which revalidates that exact
+image rather than independently resolving another one. Without an explicit
+override, same-release reruns reuse the protected retained image and revalidate it;
+changed release-tag evidence refuses rather than silently upgrading the image.
+New release pins resolve a new verified image. Registry SPDX remains publisher
+consistency evidence, not independently signed authenticity.
 
-Private input snapshots and enrollment handoffs are removed by identity-bound exit
-cleanup, not retained configuration. Interrupted runs may leave them behind;
-unexpected existing handoff paths refuse with operator-review guidance rather
-than being overwritten or automatically adopted. Persistent root environment
-files, activation receipts and application config/token state are separate.
+The inspected official **amd64 0.27.0** manifest is
+`sha256:ef34f5d5ae11f10bb4d3f4913a8838a2e2a85b955416e4d4cfc933bb8b43271c`.
+Its publisher SPDX attestation associates it with tag `v0.27.0` and short source
+SHA `243ad3c`; the exact GitHub tag resolves independently to commit
+`243ad3ceda26e43f6de6c960dba7e2333c029199`. This is bounded publisher consistency,
+not signed authenticity or full-commit provenance. It is not proof
+of local image availability or successful activation. Other architectures require
+their own verified matching manifest; do not reuse the amd64 digest blindly.
+Admission discovers child-manifest attestations through the exact release tag,
+never by substituting the current `latest` image. Requested manifest bytes and
+attestation descriptors remain digest-checked.
 
-The private application `config/env` remains service-owned. System units instead
-load root-owned `0600` `/var/lib/bootstrap-omnigent/server.environment` and
-`runner.environment`, generated directly from the same trusted root projection
-(server seeds only on server, runner providers only). Root never reads these values
-back from service-writable snapshots or `config/env`. Integrated root
-`+ExecStartPre` uses isolated system Python (`-I`) and must not inherit a
-service-controlled environment file; otherwise application state could inject
-environment into the privileged gate. Root environment bytes participate in the
-owning service's activation receipt.
+Step 60 continues to own `/opt/infra/compose.yaml` and Caddy's edge-only static
+address. Step 63 owns a coordinator fragment and shared generated config/state
+under `/opt/infra/omnigent`, owned by `root:admins` with directories `2770` and
+files `0660`, not a competing full central project. Preflight admits only these
+modes or legacy `0700`/`2700` directories and `0600` files with the same ownership
+and group; apply migrates validated inodes without adopting foreign state,
+symlinks or hard-linked files. The native runner remains private. Project name is
+`infra`; service and integrated DNS label are `omnigent`. Admission must validate
+the effective merged service, including operator overrides, before activation.
+No privileged container, host networking, Docker socket, unexpected mounts or
+networks are allowed. The inspected image runs as root inside the container;
+host protection and container capability restrictions are not an execution sandbox.
 
-Root-owned `0600` `server.applied.sha256`/`runner.applied.sha256` under
-`/var/lib/bootstrap-omnigent` record each service's health-qualified desired
-tool/CLI/config/unit/helper state. An interrupted update retains restart intent
-until the matching service qualifies; a first managed active installation with no
-receipt may need one restart. Verified units publish atomically, with unit-specific
-`.reload-pending` markers retaining daemon-reload intent. Do not delete these
-receipts to force a no-op rerun; they do not prove live operator acceptance.
+The coordinator mounts rendered config read-only at `/config/config.yaml`, selected
+by `OMNIGENT_CONFIG`; persistent host data mounts at `/data`. Explicit runtime
+settings include `DATABASE_URL=sqlite:////data/artifacts/chat.db`,
+`ARTIFACT_DIR=/data/artifacts`, internal TCP port `8000`, accounts authentication,
+disabled automatic browser opening and a canonical accounts base URL. SQLite,
+artifacts and accounts cookie material must persist under the protected data tree,
+never ephemeral container storage or root-home defaults. This single-coordinator,
+nonproduction layout has no PostgreSQL service or multi-replica contract.
 
-### Version Selection And Switching
+Coordinator inputs contain only approved server/auth settings and mandatory
+policies. Provider credentials, inference bindings and Claude/Codex/Pi installations
+belong only to the runner. The paired existing
+`OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME` and
+`OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD` inputs seed the fresh human admin; existing
+accounts are not reset on rerun. Keep seeds and cookie material protected and out
+of argv, logs, examples and native-child environments.
 
-Real `EE_UV_VERSION`, `EE_PYTHON_VERSION` and `EE_NODE_VERSION` environment overrides
-precede the runner-selected conf's existing `versions.uv/python/node`, then `latest`.
-Python accepts numeric major/minor/exact requests and reuses matching managed
-CPython without incidental patch upgrades; `latest` resolves only from the selected
-uv's stable CPython catalog. Shared Node supports exact/partial requests; `latest`
-selects the newest stable release actually marked LTS in the official index. No
-guessed versions or silent fallback. User-tier nvm behavior is unchanged.
-Valid alpha/RC entries in the official Node index are skipped for all requests;
-malformed entries still fail. A mixed stable/prerelease index is supported without
-allowing prerelease installation or relaxing the `latest` LTS requirement.
+## Mode And Compose Selection
 
-Step 15 prepares uv's empty root-owned, single-link `python/.lock` as `0644`
-without replacing its inode. uv creates that file as `0666` (older versions:
-`0777`), ignoring umask; only the exact validated coordination file is normalized.
-Foreign ownership, links, nonempty contents and unsupported modes refuse without
-repair. Managed minor-version aliases are resolved to validated canonical CPython
-trees; records contain canonical executable paths, never aliases.
+`omnigent.caddy.mode` is `auto|disabled|required`. `disabled` selects standalone;
+`required` requires enabled Caddy, an explicit canonical FQDN and a qualified
+running central stack. `auto` integrates only when prerequisites qualify;
+invalid present inputs or conflicting retained registrations refuse rather than
+silently falling back. Existing mode/URL changes require reviewed migration.
+`omnigent.port` defaults to `6767` for standalone publication; internal coordinator
+port remains `8000`. Wildcard/LAN host binds are unsupported.
 
-If a partial run installed CPython but failed on `python/.lock`, the operator can
-retry `sudo ./init.sh 15` from the repository root with the corrected source. The
-same version request reuses a matching managed interpreter and publishes the
-selection without deleting or redownloading it. Do not manually delete locks or
-recursively change permissions. Verify non-privileged metadata with:
+Integrated file order is the central base `/opt/infra/compose.yaml`, optional
+`/opt/infra/compose.override.yaml`, source
+`init.d/63-omnigent/coordinator.compose.yaml`, generated protected
+`/opt/infra/omnigent/auth.compose.yaml`, then optional
+`/opt/infra/omnigent/compose.override.yaml`. Standalone uses only
+source `init.d/63-omnigent/coordinator-standalone.compose.yaml`, generated
+`/opt/infra/omnigent/auth.compose.yaml`, then optional
+`/opt/infra/omnigent/compose.standalone.override.yaml`; it does not load the Caddy
+base or require Caddy interpolation inputs. The root coordinator phase reads source
+fragments from the repository; it is not an installed standalone service CLI.
+All inspection, activation and health callers must use the identical selected
+file list and interpolation environment, with project directory `/opt/infra`.
+Protected generated files are `/opt/infra/omnigent/config.yaml`, `data/`,
+`auth.compose.yaml`, `selection.json`, `coordinator.applied.sha256` and integrated
+`private-route.json`. Operator files are preserved, not adopted
+without ownership/admission checks.
+
+Generated authentication YAML escapes literal dollar signs for Compose interpolation.
+Compose's `config --format json` re-escapes dollars in the resolved output, so
+admission compares that serialized representation; enrollment retains the original
+credential bytes. Later overrides cannot change approved seeds or the canonical URL.
+
+Integrated joins external shared `edge`, publishes no backend port and registers
+one private `edge_tcp` route to `omnigent:8000`. Other edge containers can reach
+the coordinator: **shared-edge exposure is explicitly accepted**, not Caddy-only
+isolation. Host-local reachability remains a live check. Existing route source
+policy, including intentionally empty allowed sources, TLS and DNS-01 behavior
+must remain unchanged. No native app-firewall/UFW registration or root prestart
+gate protects this container. Unrelated native application rules remain intact.
+
+Standalone uses only `infra_default`, publishes TCP `8000` on
+`127.0.0.1:<omnigent.port>`, and performs no Caddy/firewall registration. Human
+access uses an operator-managed SSH tunnel; the local runner uses the canonical
+loopback HTTP URL. A synthetic client-side tunnel example is:
 
 ```bash
-stat -c '%U:%G %a %h %n' /opt/bootstrap/runtimes/python/.lock /opt/bootstrap/runtimes/python.json
+ssh -N -L 6767:127.0.0.1:6767 deploy@host.example.invalid
 ```
 
-Expected after successful retry: root-owned `0644` lock with one link and a
-root-owned `0644` selection record. A successful step 15 does not qualify services.
+Run on the operator's client, substitute the actual host/account/configured port,
+then use `http://127.0.0.1:6767` locally. Do not expose a wildcard port to avoid
+the tunnel.
 
-A full `sudo ./init.sh` runs selected root steps in numeric order, including 15
-before 25 before 63. `sudo ./init.sh --from 25` skips 15 and may reach 63 with a
-missing Python selection; single 63 skips both runtime steps. Missing/invalid
-records must fail with guidance, not trigger implicit provisioning. Runtime-only
-updates publish selections but leave active services untouched until explicit step
-63 provisions the selected private application environments. Keep old immutable
-runtimes, private tool environments and CLI prefixes; there is no automatic pruning.
+Activation targets only `docker compose --project-name infra` with the selected
+explicit `-f` files and `up -d --no-deps omnigent`. This is an internal launch
+contract, not a complete standalone operator command: protected inputs and
+admission must be established by step 63. Never use generic `compose up -d` or
+`compose down` to operate this feature. Caddy-only reruns must not activate or
+recreate Omnigent. Compose success alone is not readiness; image/config/service
+intent needs health-qualified receipts, including recovery after interruption.
+Mounted config changes require explicit activation, not just a file write.
+Do not print or capture effective Compose config: interpolation may expose secrets.
 
-### Native Codex Provisioning
+## Native Runner
 
-Optional `Azure_Kimi`/`Azure_Claude` entries declare `optional: true`, stripped
-before native parsing. The renderer skips missing/empty referenced inputs and
-removes previously owned skipped entries/env references without uninstalling
-CLIs. Invalid present configuration fails; GPT remains required. Its single
-readiness decision selects owned private-prefix Pi installation for Kimi and
-emits `claude-native` for ready Claude. The helper validates the owned
-tool-bundled Claude SDK executable with an explicit-path version probe, then
-exposes a symlink at owned private CLI `bin/claude`. Missing/incompatible bundles
-and foreign managed-slot occupants or selected-executable shadowing refuse;
-unrelated lower-priority CLIs are retained. No vendor/global install runs. Server and
-runner each use their own private CLI/tool PATH. Native generic anthropic providers set
-`base_url` and `apiKeyHelper` in protected invocation settings, never global
-credential config. No first-party login is needed on the credential-ready
-configured path. Live Azure auth headers/model compatibility remain unproven.
+Root 15/25 install immutable root-owned uv/managed CPython and official Node under
+`/opt/bootstrap/runtimes`, publishing validated root-owned `0644`
+`python.json`/`node.json` selection records. Records are data, never shell-sourced.
+Real `EE_UV_VERSION`/`EE_PYTHON_VERSION`/`EE_NODE_VERSION` overrides precede selected
+config, then `latest`. Python major/minor/exact requests reuse matching managed
+CPython without incidental patch upgrades; latest uses the selected uv catalog.
+Node latest selects stable LTS; valid prereleases are skipped, malformed entries
+fail. Step 15 validates and normalizes only uv's exact empty root-owned single-link
+lock, preserving its inode, and resolves minor aliases to canonical trees. Never
+repair foreign trees broadly or delete locks to force recovery.
 
-The private CLI prefix's service-owned `0600` `.claude-exposure.json` records the
-exact SDK target and pending replacement. A Python-only switch with unchanged Node
-prefix may relink only the recorded validated old service-owned versioned SDK to
-the newly validated tool SDK. Interrupted recorded old/new states are recoverable;
-missing/mismatched/unsafe receipts and arbitrary same-home links refuse. Old tool
-trees are retained. An exact already-current SDK exposure may acquire its receipt;
-this is not general legacy executable adoption.
+Step 63 requires existing records and CPython 3.12+, installs neither runtime and
+never invokes another numbered step. Deploy-user steps 20/35, Ruff, nvm, profiles,
+projects and lockfiles stay unchanged. Runtime-only steps never restart services.
+Keep old immutable runtimes and private tool/CLI trees for reviewed rollback.
 
-Approved scoped defaults leave Azure_AI `default: true`, set Azure_Claude
-`default: anthropic` and Azure_Kimi `default: pi`; Pi must not fall back to
-Claude. The main native Claude picker is distinct from the `claude-sdk` agent.
-New sessions explicitly select Azure_Claude and its deployment model, or Pi and
-its Kimi shortlist. Offline probes do not qualify native execution, model calls
-or live worker behavior. See `provider-provisioning.md`.
+Only native `omnigent-runner` is provisioned: locked nologin account, private primary
+group, no supplementary groups, `0700` `/var/lib/omnigent-runner`, private
+`tools/python-FULL`, `cli/node-vFULL` and uv/npm caches. Install the exact
+`omnigent==<versions.omnigent>` package with explicit immutable uv/CPython, copy
+link mode, no Python downloads or force. Helpers are root-owned under
+`/usr/local/lib/bootstrap/omnigent`, with no repository/human-home dependency.
+The native coordinator account, tooling and `omnigent.service` are obsolete and
+not part of the new launch path; retained legacy state is not automatically adopted.
 
-### Mandatory Server Sandbox Baseline
+`omnigent-host.service` runs as `omnigent-runner`, with explicit HOME/TMPDIR/PATH,
+`ProtectHome=true`, `NoNewPrivileges=true`, `PrivateTmp=true`,
+`ProtectSystem=strict`, `UMask=0077` and own-path-only `ReadWritePaths=`. PATH is
+private CLI bin, private tool bin, immutable Node bin, immutable uv bin, system
+bins; npm prefix is private. There is no lingering user manager or dependency on
+the obsolete native server unit. Hardening does not itself prove per-agent sandboxing.
 
-Step 63 always renders server-wide `policies.admin__bootstrap_sandbox` into the
-server identity's `config/config.yaml`, even without selected providers. The
-system service explicitly passes `--config /var/lib/omnigent/config/config.yaml`;
-config-home alone does not supply server default policies. This is not an
-agent-only guardrail or runner-local policy. Existing providers, inference,
-unrelated config and policies are preserved; the owned policy is reconciled last
-in the server mapping and parsed before publication. Config changes participate
-in existing changed-only activation. The static policy body is owned by tracked
-`init.d/63-omnigent/server-config.yaml`, installed beside `render_config.py` as
-root-owned `0644` data. The renderer loads this sibling only for the server and
-refuses missing, malformed or unsupported fragments before publishing outputs.
-Fragment bytes/mode participate only in server activation intent, not runner
-restart detection. There are no new deployment keys, fallback policy or opt-out.
+Root projects provider-only inputs to transient runner-owned `0600`
+`config/.bootstrap-input.json`; the runner never reads the host config/full `.env`
+or coordinator files. Application `config/env` is private; the unit reads only
+root-projected `/var/lib/bootstrap-omnigent/runner.environment`, never trusts a
+service-writable file as root environment. Enrollment alone consumes a separate
+protected transient human credential handoff. `/auth/login` uses
+`issue_refresh: true`, not an invite or account registration. Human JWT/refresh
+grant and admin authority intentionally persist in private `data/auth_tokens.json`;
+Linux child identity remains `omnigent-runner`. Passwords never reach providers or
+native children. Matching grants and host ID are reused; cross-account grants or
+inaccessible retained registrations refuse, never reset automatically.
+Transient handoffs use inode-bound cleanup; unexpected leftovers require review.
+
+Runner activation follows coordinator readiness and human-owned registration
+verification. Unchanged health-qualified reruns preserve grant/host ID without
+unnecessary restarts; missing/mismatched receipts can require recovery activation.
+Receipts and reload markers are implementation state, not live acceptance evidence
+or deletion targets. See [provider provisioning](provider-provisioning.md) and
+[human UI acceptance](host-model.md#host-access-contract).
+
+## Mandatory Server Sandbox Baseline
+
+Tracked `init.d/63-omnigent/server-config.yaml` remains the owner of the fixed
+coordinator-wide baseline. Render it even without providers, explicitly load it
+through `OMNIGENT_CONFIG`, and preserve reviewed unrelated non-provider settings
+and policies. Never replace it with runner-only or agent-only policy.
 
 ```yaml
 policies:
@@ -223,449 +211,215 @@ policies:
         env_passthrough: []
 ```
 
-Verified against locally installed **Omnigent 0.27.0** source and offline
-parser/transform tests, not just the adjacent `0.28.0.dev0` checkout. The function
-transforms `sys_agent_start` and merges existing sandbox options. Explicit empty
-read/env lists clear inherited agent grants; omission would retain them.
-`write_paths: ['.']` replaces directory grants with a persistent workspace bind,
-not copy-on-write. Empty `read_paths` adds no extra roots but does not remove
-default system/toolchain, executable or workspace visibility. Other options,
-including `write_files`, hidden-file allowances and `egress_rules`, remain
-inherited. Bootstrap adds no egress restrictions; `allow_network: true` neither
-clears existing egress rules nor guarantees direct access in every adapter.
+The 0.27.0 parser/transform semantics are offline evidence only. The policy
+transforms agent launch requests dispatched to the external native runner; Docker
+is not that sandbox. Persistent workspace binds replace directory grants, explicit
+empty read/env lists clear inherited extra grants, and other options such as
+`write_files`/egress rules can remain. Default toolchain visibility and adapter
+internal grants still exist. Supervisor/in-process MCP execution is not
+automatically contained. Network allowance is not a promise of direct network
+access in every adapter. Recheck semantics on release changes.
 
-Native Claude Code (`claude-native`, not the SDK agent), Codex and Pi use the
-runner's native terminal launch path and active sandbox launcher. Runtime,
-bridge and credential setup can add internal grants independently of the policy;
-Pi's inner adapter also grants npm resources and `.pi` state. This is not an exact
-filesystem/env ceiling. Unsupported harness features can refuse startup.
-Supervisor processes and in-process MCP tools are not automatically contained
-by the child sandbox; systemd identity hardening is separate. Other policies can
-further transform launch data. Recheck semantics after unpinned upgrades.
+## Operator Retirement And Rebind
 
-Operator-only acceptance on a disposable host, repository-root working directory:
-run `sudo ./init.sh 63-omnigent`, then repeat it. Expect changed server config/unit
-activation followed by no restart on an unchanged health-qualified rerun.
-Non-privileged checks: `systemctl show omnigent.service -p ExecStart -p ActiveState`
-and `systemctl is-active omnigent.service omnigent-host.service`. Through the
-intended human UI account, create fresh native Claude, Codex and Pi sessions;
-inspect effective sandbox launches, verify workspace writes persist and
-ungranted paths remain unavailable, and exercise the selected providers. Check
-startup refusal with unavailable bubblewrap/user namespaces rather than an
-unsandboxed fallback. Review inherited options, internal grants and MCP execution
-separately. Offline tests do not qualify live enforcement, model connectivity,
-human UI access or reboot behavior. Agents never run these operator tests.
+This is a fresh coordinator/database deployment, not adoption or migration of
+`/var/lib/omnigent`. Preserve old native state for rollback. Ordinary private
+registration still cannot replace upstream identity. The explicit operator
+`caddy-route rebind-private APP --expected-upstream old.json --upstream new.json`
+now supports the retained hostname without changing private intent/access/TLS or
+certificate storage. Old native port reservations are retained, not released.
+Follow [the exact rebind and recovery procedure](../docs/central-caddy.md#explicit-private-rebind)
+before ordinary step-63 admission; provisioning never implicitly authorizes this
+migration. `deregister` still retains a deny tombstone. A new app name must not be
+assumed to release an occupied hostname. Do not delete registries, tombstones,
+nftables tables, all UFW rules or certificate volumes.
 
-Each service-account phase uses its own installed Omnigent tool interpreter and its
-`harness_cli_installed("openai")` compatibility gate. Compatible private-prefix
-Codex installations are retained; otherwise `try_install_harness_cli("openai")`
-installs or upgrades the owned npm package. Omnigent owns supported version
-constraints, not a bootstrap version pin. Foreign executables, packages or npm
-prefixes are refused without replacement. API and installer failures are fatal.
-A fresh uncached compatibility probe is reported separately from server health
-and connected-worker status; neither authentication nor a model call is tested.
-
-The root-owned native worker system unit is reconciled only at the same endpoint
-after ownership and foreign-drop-in checks. Its explicit PATH selects the runner's
-private CLI/tool bins, then immutable Node/uv and system bins;
-`npm_config_prefix` selects the runner's private CLI tree.
-`EnvironmentFile=/var/lib/bootstrap-omnigent/runner.environment` uses
-only root-projected runner provider credentials, with no secrets inline.
-The runner never reads the adjacent `.env` or server files: root
-projects provider-only JSON into runner-owned private `config/.bootstrap-input.json`,
-consumed through the renderer's `--service-input` path without changing user dotenv
-parsing or quote/backslash values. Only the enrollment helper receives a separate
-transient human credential handoff; native children never receive its password.
-Native Codex
-consumes Omnigent's provider transport at runtime; provisioning never edits global
-`~/.codex` configuration. Root reloads systemd only for unit changes and restarts
-the worker for runner selected runtime/tool/provider/unit/helper or root-projected
-environment changes, or missing/mismatched health-qualified activation receipts, preserving
-endpoint, tokens and host ID. Unchanged provisioning creates no invite and avoids
-either service restarting.
-
-Operator acceptance must verify the printed fresh Codex readiness for each identity,
-the selected worker PATH and protected env-file reference, stable host ID and
-visibility/selectability for the intended human application account, a session on
-the local host as Linux user `omnigent-runner`, an idempotent rerun, and identity
-and access persistence across reboot. Current exclusive runner application
-ownership does not meet this acceptance.
-Live native model execution remains separate operator qualification, not an offline
-test claim.
-
-The verified foreground entry point is `omni server --host HOST --port PORT`.
-Do not use `omni server --background`: the inspected upstream background helper
-did not forward the requested endpoint. Do not use shell backgrounding or two
-servers sharing application state.
-
-## Endpoint Selection
-
-`omnigent.port` defaults to `6767` and must be an integer in 1..65535. Empty or
-omitted `omnigent.host` selects by topology; legacy wildcard/LAN/hostname binds
-are refused before tool, provider, unit or service mutation.
-
-```yaml
-omnigent:
-  host: ""
-  port: "6767"
-  caddy:
-    mode: auto # auto | disabled | required
-    hostname: "" # explicit canonical FQDN for integrated mode
-    route_app: omnigent
-    firewall_app: omnigent
-```
-
-- `disabled` selects `127.0.0.1` and skips Caddy discovery. An FQDN or non-default
-  app identity is contradictory and rejected.
-- `auto` with proven absence of `/opt/infra/caddy/central.json` selects loopback.
-  Supplied integration settings in that state are rejected.
-- `auto` with valid running discovery requires an explicit FQDN and integrates.
-  Presence with incomplete configuration fails; it never falls back to a wildcard.
-- `required` fails when discovery is absent or integration prerequisites are not met.
-- Permission, symlink/file-type, malformed JSON, stopped or incompatible discovery
-  is an error, not absence. `central.json` supplies presence/interface discovery,
-  never topology or readiness proof.
-
-Integrated mode uses only a native TCP backend on Docker's numeric **default-bridge
-IPv4 gateway**. `caddy-route topology --json` freshly proves that gateway and bridge
-interface, Caddy's edge-only static IPv4 address and the exact matching
-`host.docker.internal` mapping. It never uses edge's gateway or loopback translation.
-The private Caddy route has no source-IP restriction; NetBird ACLs select peers.
-Source restrictions, when required, are separate operator-applied policy.
-
-## Rollout Review And Backups
-
-All elevated commands here are **manual operator actions**, never agent execution.
-Use a disposable/rebuilt host or an operator-reviewed partial new layout. Reported
-prior cleanup is not proof of absent accounts/data/units/listeners. From repository
-root, inspect before changes (non-privileged where possible):
+Before destructive work, the operator records the actual installed units/drop-ins,
+runtime selections, legacy route/firewall/UFW definitions and enrollment layout.
+Stop both native services before copying SQLite/state. Manual operator commands,
+working directory `/home/luke/bootstrap`, for protected backups of existing paths:
 
 ```bash
-getent passwd omnigent omnigent-runner
-getent group omnigent omnigent-runner
-systemctl show omnigent.service omnigent-host.service -p User -p Group -p FragmentPath -p DropInPaths -p ActiveState -p ExecMainStartTimestamp -p NRestarts
-ss -ltn 'sport = :6767'
-stat -c '%U:%G %a %n' /opt/bootstrap/runtimes /opt/bootstrap/runtimes/python.json /opt/bootstrap/runtimes/node.json
-```
-
-On a fresh host missing entries are expected, not a reason to manufacture them.
-With a configured non-default port, inspect that exact port instead. Private homes
-require operator root inspection without reading or printing credentials:
-
-```bash
-sudo stat -c '%U:%G %a %n' /var/lib/omnigent /var/lib/omnigent-runner /usr/local/lib/bootstrap/omnigent
-```
-
-Expected new-layout identities are locked nologin system users, private groups/no
-supplementary groups, private `0700` homes and root-owned helpers/runtimes. Foreign
-accounts, units/drop-ins/listeners or unsafe partial ownership require review, not
-recursive repair, account reset or legacy adoption. Establish application-consistent
-database/state backups under a separately reviewed maintenance procedure before
-switching an active installation; a raw copy of a live database is not acceptance.
-Preserve unit/runtime/helper backups outside the repo, root-only. Example metadata/
-artifact backup, repository root, after consistency review:
-
-```bash
+sudo systemctl stop omnigent-host.service omnigent.service
 backup="/root/bootstrap-omnigent-backup-$(date -u +%Y%m%dT%H%M%SZ)"
 sudo install -d -m 0700 "$backup"
-for path in /etc/systemd/system/omnigent.service /etc/systemd/system/omnigent-host.service /etc/systemd/system/omnigent.service.d /etc/systemd/system/omnigent-host.service.d /opt/bootstrap/runtimes /usr/local/lib/bootstrap/omnigent /var/lib/bootstrap-omnigent; do
+for path in /etc/systemd/system/omnigent.service /etc/systemd/system/omnigent-host.service /etc/systemd/system/omnigent.service.d /etc/systemd/system/omnigent-host.service.d /opt/bootstrap/runtimes /usr/local/lib/bootstrap/omnigent /var/lib/bootstrap-omnigent /var/lib/omnigent /var/lib/omnigent-runner /opt/infra/omnigent; do
   if sudo test -e "$path"; then sudo cp -a --parents "$path" "$backup/"; fi
 done
-printf 'Retain recovery backup: %s\n' "$backup"
+printf 'Retain protected recovery backup: %s\n' "$backup"
 ```
 
-Expected: only existing artifacts copied with metadata; absent fresh-host paths
-stay absent. Record the backup location and separate coherent state-backup receipt.
-Do not publish backups, env/input snapshots, token files or logs containing secrets.
+Expected: services inactive, only existing artifacts copied with metadata, backup
+root-only. Missing units on a fresh host require no stop command. Nonprivileged
+checks: `systemctl is-active omnigent.service omnigent-host.service` and
+`ss -ltn 'sport = :6767'` (substitute configured old port); old listener must be gone.
+Backups contain secrets: never publish them. Preserve registry/UFW recovery records
+under the existing tooling's reviewed procedure before retiring exact owned rules.
+Those operations do not themselves rebind the private route.
+Record `systemctl is-enabled omnigent.service` before retirement. After backups
+and the route migration blocker are resolved, the operator must prevent the old
+coordinator from returning on reboot:
 
-## Standalone Activation
-
-1. Add `omnigent: true` under `capabilities:` in the target gitignored host conf.
-   Use `caddy.mode: disabled`, or `auto` with central Caddy absent.
-   Supply the existing admin seed credentials in that config's adjacent `.env`;
-   they must authenticate the live account, not merely seed a fresh database.
-2. **Manual operator commands, from the repository root:** install the trusted
-   system parser if needed, publish runtime selections, then explicitly apply 63:
-
-   ```bash
-   sudo apt-get install -y python3-yaml
-   sudo ./init.sh 15-python-runtime
-   sudo ./init.sh 25-node-runtime
-   sudo ./init.sh 63-omnigent
-   ```
-
-   Expected: validated immutable root runtime selections and bubblewrap are present,
-   both root-owned system units are enabled, and the server is active. After server
-   readiness, existing-human-account login starts the native host system
-   service and verifies its connection using the approved human grant.
-   Standalone never calls route or firewall registration CLIs.
-
-3. Expected result: active system units with the server listening on
-   `127.0.0.1:6767`. Verify:
-
-   ```bash
-   systemctl is-active omnigent.service
-   systemctl is-active omnigent-host.service
-   ss -ltnp 'sport = :6767'
-   curl --fail http://127.0.0.1:6767/
-   ```
-
-Switching an active service between loopback and integration is an endpoint
-migration, not an in-place restart. Before disabling integration, the operator
-must deny the old private route, then stop Omnigent. Loopback activation removes
-previous non-loopback access; prove that during acceptance.
-
-## Central Caddy Preparation And Activation
-
-Use synthetic FQDNs only in examples. The operator supplies the real canonical
-lowercase FQDN, verifies recovery access and NetBird ACLs, and ensures central
-Caddy is running. Root step 62 owns the shared firewall registry, derives and
-preserves the root-owned Caddy caller identity from fresh sanitized topology,
-reconciles owned nftables state, and enables the reconciliation timer and status
-socket. Run `sudo ./init.sh 62-firewall-rule` before step 63 when that foundation
-has not yet been provisioned. Step 63 then registers only the selected Omnigent
-identities. Existing identity changes, incomplete registries and non-converged
-state refuse rather than resetting protection. `OMNIGENT_CADDY_PREPARE` is retired.
-
-### DNS-01 Certificate Prerequisite
-
-Central Caddy uses its existing acme-dns DNS-01 issuer for every automatically
-managed certificate and does not fall back to HTTP-01 or TLS-ALPN-01. For the
-operator-selected Omnigent hostname, create a record in its **public authoritative**
-DNS zone. For the synthetic example `omni.example.net` in zone `example.net`:
-
-```text
-_acme-challenge.omni.example.net  CNAME  <existing-acme-dns-account-fulldomain>
+```bash
+sudo systemctl disable omnigent.service
 ```
 
-Use the account target printed by the existing
-`/opt/infra/caddy/bin/acmedns-register` registration, or obtain it securely from
-the protected `/opt/infra/caddy/acmedns.json` without publishing its contents.
-Do not invent a target, register another account solely for this hostname, or put
-credentials in bootstrap config. Existing registration output and protected local
-state are authoritative; this document intentionally contains no live target.
+Expected: old coordinator remains inactive and disabled. Nonprivileged checks:
+`systemctl is-active omnigent.service` and `systemctl is-enabled omnigent.service`.
+The new step never disables or removes legacy units automatically. A rollback must
+restore the recorded enablement state as well as the matched old unit and data.
 
-Step 63 reads only the existing account's public `fulldomain` and prints the exact
-required record before registration and again after activation. It queries the
-public Cloudflare DNS-over-HTTPS resolver and reports one of:
+### Manual Enrollment Retirement
 
-- `public CNAME verified`: the exact target is publicly visible and Caddy can
-  acquire the certificate automatically.
-- `public CNAME is ABSENT or not yet visible`: the private service still starts,
-  but HTTPS cannot work until the public authoritative zone is corrected.
-- `public CNAME could not be verified`: the lookup failed, so certificate
-  acquisition is explicitly unconfirmed.
+Only for the existing tracked runner layout, after backup and while stopped.
+This optional operator-authorized reset removes old runner logins and application
+host identity, not providers, harnesses or workspaces. Do not restart against the
+old coordinator afterwards. A new host without identity needs no cleanup.
 
-These checks do not print the acme-dns username/password or other credentials,
-and they do not replace live HTTPS verification. Central Caddy, not Omnigent,
-acquires and renews the certificate and retries automatically after propagation.
+```bash
+sudo /usr/bin/python3 - <<'PY'
+import os
+import stat
+import tempfile
+from pathlib import Path
+import yaml
 
-The separate overlay DNS record for the operator-selected hostname supplies client
-resolution to the NetBird service address. It does **not** replace the public
-`_acme-challenge` CNAME that Let's Encrypt follows for DNS-01 validation. The
-configured `dev`/`host` wildcard subjects do not cover this exact hostname, so do
-not add it to wildcard configuration merely to obtain a certificate. Before
-applying central Caddy's changed default or expecting Omnigent HTTPS, ensure the
-central acme-dns credentials and this public delegation exist. Missing
-prerequisites cause failed/pending issuance, never another challenge mechanism.
+config = Path('/var/lib/omnigent-runner/config/config.yaml')
+tokens = Path('/var/lib/omnigent-runner/data/auth_tokens.json')
+for path in (config, tokens):
+    if path.is_symlink():
+        raise SystemExit(f'Refusing symlink: {path}')
+    if path.exists():
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise SystemExit(f'Refusing unexpected file type or links: {path}')
+if config.exists():
+    metadata = config.stat()
+    values = yaml.safe_load(config.read_text()) or {}
+    if not isinstance(values, dict):
+        raise SystemExit('Refusing non-mapping runner config')
+    values.pop('host', None)
+    with tempfile.NamedTemporaryFile(
+        mode='w', dir=config.parent, prefix='.enrollment-reset-', delete=False
+    ) as output:
+        yaml.safe_dump(values, output, sort_keys=False)
+        os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+        os.fchmod(output.fileno(), stat.S_IMODE(metadata.st_mode))
+        replacement = output.name
+    os.replace(replacement, config)
+tokens.unlink(missing_ok=True)
+print('Runner authentication and host identity cleared; other config retained.')
+PY
+```
 
-Certificate issuance is independent of network authorization: NetBird peer ACLs
-and the native backend's Caddy-only `/32` policy remain separate controls. The
-step does not install a Caddy source-IP gate. The operator separately accepts
-NetBird's exact broad `wt0` external-chain INPUT bypass under NetBird ACLs, so
-native isolation is not claimed to be exclusively Caddy-only or independently
-verified. A publicly delegated challenge name does not itself establish access.
+Expected: confirmation, runner remains inactive. Verify absent token file and
+`host` section through protected operator checks without printing config/secrets.
+Fresh enrollment may create a new host ID; subsequent reruns must preserve it.
+Never automatically reset newly deployed SQLite, cookie secrets or enrollment.
 
-### Route And Service Activation
+## Rollout And Acceptance
 
-1. Configure `omnigent.caddy.hostname`, optionally new app identities, and leave
-   `host` empty. Optionally inspect sanitized topology as the deploy user:
+All privileged/Docker-daemon/live harness operations are manual operator actions, never
+agent execution. After resolving retirement blockers and reviewing ownership,
+overrides, image provenance, mode/URL and protected seed inputs, use repository-root
+entry points:
 
-   ```bash
-   caddy-route topology --json
-   ```
+```bash
+sudo apt-get install -y python3-yaml
+sudo ./init.sh 50-docker
+sudo ./init.sh 15-python-runtime
+sudo ./init.sh 25-node-runtime
+sudo ./init.sh 63-omnigent
+```
 
-   Expected: version 1 with a numeric default-bridge gateway/interface, `edge`
-   Caddy network, static Caddy address, Caddy edge-bridge interface and identical
-   host gateway. The default and edge interfaces are distinct identities.
+The apt command is an alternative to root 05's parser dependency. Integrated mode
+also requires already qualified central Caddy; standalone does not run step 60.
+Full root runs order 15 before 25 before 63; `--from 25` omits 15, single 63 runs
+neither prerequisite. Expected after qualified activation: healthy pinned
+coordinator, persistent fresh data, active native runner with intended human grant.
+No native server unit or native Omnigent INPUT/UFW gates are installed.
+Nonprivileged checks: `systemctl is-active omnigent-host.service`; standalone
+`ss -ltn 'sport = :6767'` and `curl --fail http://127.0.0.1:6767/health`.
+Integrated `caddy-route list --json` must show the selected private `edge_tcp`
+upstream without exposing credentials. For a manual root coordinator-only preflight,
+working directory repository root, set the absolute path of the runner-selected
+host config (do not assume `bootstrap.conf.yml` if a hostname override is selected):
 
-2. **Operator root shell, from the repository root:** provision the shared
-   runtime selections and firewall foundation if necessary, then run Omnigent:
+```bash
+conf=/absolute/path/to/selected.conf.yml
+sudo /usr/bin/python3 init.d/63-omnigent/coordinator_inputs.py preflight --bootstrap-conf "$conf"
+```
 
-   ```bash
-   sudo apt-get install -y python3-yaml
-   sudo ./init.sh 15-python-runtime
-   sudo ./init.sh 25-node-runtime
-   sudo ./init.sh 62-firewall-rule
-   sudo ./init.sh 63-omnigent
-   ```
+Expected: sanitized selection JSON containing version/image, integrated flag,
+hostname, port, server URL and route identity, or a fail-closed error. This checks
+admission without creating managed state, but can inspect Docker and query release
+evidence, so it remains operator-only. The same helper's `apply` action is the
+coordinator-only targeted activation phase; normal integrated deployment uses
+`sudo ./init.sh 63-omnigent` so runtime/runner/enrollment checks are not bypassed.
+Do not invoke the offline `coordinator.py` library as a provisioning command.
 
-   Step 62 is idempotent and preserves existing applications and tombstones. A
-   fresh host without central Caddy defers registry activation; integrated mode
-   requires running central Caddy and its fresh sanitized topology.
+Central Caddy owns certificate acquisition. The actual selected hostname needs a
+public `_acme-challenge.<hostname>` CNAME to the existing acme-dns account target;
+overlay DNS does not replace it. Do not invent or disclose credential material.
+DNS warnings do not prove HTTPS; verify actual UI/assets, accounts cookies and
+authenticated streaming/WebSocket tunnels separately.
 
-   Step 63 validates config, prerequisites, owned system-unit state, active
-   endpoint and current listeners before registration. It freshly inspects
-   topology and compare-before-writes non-secret 0600 policies under root-owned
-   `/var/lib/bootstrap-omnigent/`. The firewall policy has owner `bootstrap`,
-   purpose `caddy_host_backend`, the selected TCP port and Caddy interface, and
-   exactly `<caddy_address>/32`; the route has an empty `allowed_sources` list
-   (no Caddy source-IP gate) and a `host_tcp` upstream to the selected gateway/port.
-   Root also requires active UFW and exactly one narrow allowance from the Caddy
-   address to the selected gateway/port on Caddy's edge interface, marked
-   `bootstrap Omnigent Caddy backend <firewall_app>`. Missing rules are added; duplicates and
-   changed managed rules refuse. This is necessary because an allowed return from
-   the app firewall continues into UFW's default-deny INPUT policy.
+Operator acceptance includes intended human UI visibility/selectability, a real
+native Claude/Codex/Pi sandboxed session as `omnigent-runner`, persistence of
+workspace writes, refusal without bubblewrap/user namespaces, provider calls,
+accepted edge-peer exposure versus loopback-only standalone publication, and no
+unexpected public ingress. Repeat `sudo ./init.sh 63-omnigent`, then separately
+reboot: grant, host ID, SQLite/artifacts/cookie state and image must persist without
+unnecessary rerun restarts. Remote overlay hosts require separate qualification.
 
-3. Integrated execution runs `firewall-rule validate` and `preview`, then
-   `caddy-route validate-private`. Existing matching registrations converge;
-   pending recovery, tombstones, denied routes and identity/source/interface drift
-   refuse before mutation. The sole source-policy migration accepts the legacy
-   exactly `100.64.0.0/10` gate at the same live private hostname and upstream and
-   replaces it with the ungated form; other existing source changes still refuse.
-   Registration order is `firewall-rule add`, the narrow UFW allowance, then
-   `caddy-route register-private`, then a fresh strict root gate including UFW.
-   A partial failure
-   retains already registered protection and never installs/activates Omnigent or
-   automatically denies/deregisters anything. Correct the reported cause and rerun
-   the same command only while the selected identities remain eligible. A failed
-   first route transaction can recover to `intent: deny`; the next run deliberately
-   refuses that identity, so operator review and staged migration to a new identity
-   are required rather than another same-identity registration attempt.
+For a reviewed rollback checkpoint, stop only the new runner and its coordinator.
+Manual operator commands from the repository root, after checking the selected
+container's image, labels and mounts against the protected selection:
 
-4. Only after that gate do the separate server and runner phases install/upgrade
-   Omnigent, render their own providers and let root manage their system units.
-   Root repeats the complete gate before tool/provider/unit mutation and immediately
-   before server restart; integrated `ExecStartPre` uses systemd's `+` prefix to
-   rerun the root-only app-firewall/route gate for recovery and boot. Root-only UFW
-   inspection is not delegated to either service account; a missing UFW allowance
-   fails closed at the packet path. Cached snapshots
-   and CLI installation do not authorize activation. The listener must exactly
-   match the selected numeric address before and after activation; wildcard, IPv6
-   and additional sockets are refused.
+```bash
+sudo systemctl stop omnigent-host.service
+coordinator_id="$(sudo docker ps -q --filter label=com.docker.compose.project=infra --filter label=com.docker.compose.service=omnigent)"
+if [[ -n "$coordinator_id" ]]; then
+  [[ "$coordinator_id" =~ ^[0-9a-f]{12,64}$ ]] || { printf 'Refusing ambiguous coordinator selection\n' >&2; exit 1; }
+  sudo docker stop "$coordinator_id"
+fi
+```
 
-5. Non-privileged verification. Set `firewall_app` to the configured
-   `omnigent.caddy.firewall_app` (default `omnigent`), not a different existing app:
+Expected: runner inactive and the sole selected coordinator stopped; Caddy and
+unrelated services are untouched. Verify with
+`systemctl is-active omnigent-host.service` and a protected operator container
+inspection. Do not use
+project-wide `down`, orphan removal or data-volume deletion.
 
-   ```bash
-   firewall_app=omnigent # replace if the selected config uses a custom app name
-   firewall-rule inspect "$firewall_app" --json
-   caddy-route list --json
-   systemctl is-active omnigent.service
-   ss -ltnp 'sport = :6767'
-   ```
+Rollback then preserves new data separately and restores a matched old native runtime/tool/unit,
+database/config and enrollment backup. Restore old native protection before its
+listener and restore its original route only through supported tooling. Explicit
+rebind restores only the route upstream, not the backend or its data. Never point
+an older image at a newer schema
+without downgrade evidence. Discarded enrollment backups cannot promise the old ID.
+Partial failures preserve state for diagnosis, not broad deletion or adoption.
 
-   Expected: exact caller-only `/32` protection on Caddy's edge bridge and the
-   default-bridge gateway listener, plus one ungated route to that endpoint.
-   Root-side `ufw status numbered` must also show exactly one marked Caddy-address
-   allowance to the gateway/port on that same edge interface.
-
-## Endpoint Migration And Rollback
-
-Runtime/application switching is separate from endpoint migration. Runtime steps
-alone never stop/restart services; explicit step 63 consumes the new selection and
-restarts only affected services. Before switching, retain old runtimes,
-`HOME/tools/python-FULL`, `HOME/cli/node-vFULL`, unit/helper backups and coherent
-application data backups. Review Omnigent/schema compatibility before rollback;
-reselecting an old interpreter does not downgrade an unpinned application or undo
-a database migration. A reviewed rollback must restore a compatible application,
-runtime selection, private trees, units/helpers and data together as needed.
-No automatic cleanup, account/password reset, host-ID change, database move or
-route deregistration is provided. On partial failure, preserve state and diagnose
-under operator authority rather than deleting old trees or retrying foreign state.
-
-Private hostname/upstream identities and firewall owner/port/purpose are immutable.
-An FQDN or upstream-address change requires a **new route app**; a port change
-requires **both new route and firewall apps**. Never reuse/deregister old identities
-or clear tombstones. Existing upgraded sessions may survive route denial until
-Omnigent stops.
-
-For each migration:
-
-1. Operator applies terminal denial to the old route (`caddy-route deny OLD_APP`),
-   then stops Omnigent (`sudo systemctl stop omnigent.service`), closing upgraded
-   sessions. To roll back exposure, deny the new route before stopping its backend
-   as well.
-2. Update endpoint/FQDN and new app config.
-3. Run `sudo ./init.sh 63-omnigent` from the repository root. It registers the new
-   root-owned protection and private route before activation, retaining old
-   deny/tombstone state. Same-endpoint unchanged reruns do not restart. Any active
-   endpoint change is refused rather than migrated.
-
-A failed preflight changes nothing and reports an already-running service without
-claiming it was stopped or quarantined. Inspection is a point-in-time observation,
-not a lifecycle lease; there is no activation-state database.
-
-## Persistence And Acceptance
-
-Root 63 enables both system units for `multi-user.target`; no lingering user
-manager is used. Non-privileged status checks are `systemctl status
-omnigent.service` and `systemctl status omnigent-host.service`. Boot persistence
-requires a separate operator reboot test. The units use `After=`/`Wants=` for
-`network-online.target`; `Restart=on-failure` provides retry, not readiness proof.
-
-Offline entry point (ordinary user, never sudo):
+Offline regression entry point, ordinary user from repository root:
 
 ```bash
 bash init.d/63-omnigent/tests/test-provisioning.sh
 ```
 
-The combined entry point covers both runtime installers, existing regressions,
-picker, private inputs, native helpers and real copied orchestration behind
-fail-closed mocks. It verifies both real unit templates with actual
-`systemd-analyze verify` in standalone and integrated cases. The completed plan
-records exact test/lint receipts and retained baseline diagnostics; none qualify
-a live service. From the repository root, the operator runs
-`sudo ./init.sh 63-omnigent`, then reruns the same command. Check
-`systemctl is-active omnigent.service` and `systemctl is-active
-omnigent-host.service`; the rerun must retain the same human-owned host and
-create no duplicate registration or invite. Acceptance also requires visibility
-and selectability in the intended human account's normal UI and a session on the
-local host as Linux user `omnigent-runner`. Provisioning checks only the
-human JWT/refresh grant and connection, not human UI access. Resolve any existing
-cross-owner state through reviewed migration under `host-model.md#host-access-contract` before
-rollout. Integrated enrollment uses the validated
-HTTPS endpoint; standalone uses its selected loopback endpoint. A running unit
-alone is not proof of a connected worker. Live step/rerun and ownership/connection
-confirmation remain unperformed operator acceptance.
+Requires the existing Omnigent tool interpreter, PyYAML, systemd-analyze and Docker
+Compose client. Synthetic interpolation tests invoke only client-side `config`,
+with `--env-file /dev/null`; daemon operations, route changes and service activation
+are mocked. Production root ownership/shared-parent admission uses simulated metadata,
+not privileged filesystem mutations.
 
-For native Claude/Pi acceptance, the operator runs the same step 63 command and
-reruns it from the repository root. Expected: `claude-native` readiness for
-credential-ready Azure_Claude, a compatible owned SDK target exposed at the
-private CLI `bin/claude`, each service's own private CLI/tool PATH, and the same
-connected human-owned local host after rerun. As root, inspect the per-identity links
-and unit PATHs without printing credentials. New runner-owned native Claude
-sessions explicitly select Azure_Claude/model and Pi sessions select the Kimi
-shortlist; confirm Pi does not fall back to Claude and the configured
-credential-ready path does not require first-party login. These checks are
-distinct from the SDK agent. Actual model calls must separately qualify Azure
-authentication headers and deployment-model compatibility; neither is proven.
-
-Operator runtime-switch acceptance must additionally verify immutable root ownership
-and denial of runtime writes, service/child UIDs, private CLI/tool/cache ownership,
-denial of cross-service and human-home access, retention of old runtime/private
-trees, and unchanged active services after runtime-only selectors. Record service
-start timestamps/restart counts before runtime-only runs and before/after the
-unchanged step-63 rerun with the non-privileged `systemctl show` command above.
-Expected: runtime-only selectors leave service timestamps unchanged; an unchanged
-63 rerun restarts neither unit and creates no invite or host-ID change. No active
-unit, version probe or mocked ownership check proves these live boundaries.
-
-Operator integrated acceptance must additionally prove Caddy reachability and
-reserved caller identity; direct-backend denial on relevant interfaces/families,
-non-Caddy edge callers and alternate host IPs; HTTPS UI/assets, `/v1/info`,
-authenticated APIs, login/logout/cookies, browser streaming and worker WebSocket
-tunnels; authorized/unauthorized overlay behavior; public-IP Host/SNI denial;
-forwarded-header spoofing with zero backend invocation; and staged migration,
-network recreation, protection loss/reconciliation with retained tombstones.
-Stop acceptance on NAT collapse. Review redirects/external URLs, proxy trust and
-query-token logging. Offline checks establish none of these live behaviors.
+Offline checks must cover both modes, disabled inputs, effective Compose admission,
+runner-only providers/harnesses, pinned release matching, policy loading,
+health-qualified recovery and stable enrollment. They do not prove live readiness,
+UI access, sandbox enforcement, packet paths, idempotent rerun, reboot or rollback.
 
 ## References
 
-- Install: https://omnigent.ai/quickstart/install
-- Shared server: https://omnigent.ai/docs/deploy/overview
-- Configuration: https://omnigent.ai/docs/reference/configuration
-- Central Caddy: `docs/central-caddy.md`
-- Private routing: `docs/private-dev-routing.md` and its acceptance record
-- Firewall operations: `init.d/62-firewall-rule/OPERATIONS.md`
+- Provider contract: `provider-provisioning.md`.
+- Human access: `host-model.md#host-access-contract`.
+- Central Caddy and private routing: `../docs/central-caddy.md`, `../docs/private-dev-routing.md`.
+- Existing native firewall operations: `../init.d/62-firewall-rule/OPERATIONS.md`.
+- Selected release: https://github.com/omnigent-ai/omnigent/tree/v0.27.0/deploy/docker

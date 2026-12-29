@@ -1,7 +1,7 @@
 # bootstrap-managed: init.d/63-omnigent worker
 [Unit]
 Description=Omnigent host
-After=network-online.target omnigent.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -10,6 +10,8 @@ User=omnigent-runner
 Group=omnigent-runner
 WorkingDirectory=/var/lib/omnigent-runner
 Environment="HOME=/var/lib/omnigent-runner"
+# tmux must not fall back to the service account's nologin shell.
+Environment="SHELL=/bin/sh"
 Environment="TMPDIR=/run/omnigent-runner"
 Environment="PATH=@CLI_PREFIX@/bin:@TOOL_BIN@:@NODE_BIN@:@UV_BIN@:/usr/local/bin:/usr/bin:/bin"
 Environment="npm_config_prefix=@CLI_PREFIX@"

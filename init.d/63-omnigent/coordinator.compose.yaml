@@ -1,0 +1,39 @@
+# Integrated coordinator fragment; step 60 retains ownership of the base.
+name: infra
+services:
+  omnigent:
+    image: ${OMNIGENT_IMAGE:?explicit official digest required}
+    restart: unless-stopped
+    labels:
+      org.bootstrap.omnigent.release: ${OMNIGENT_RELEASE:?exact release required}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      OMNIGENT_CONFIG: /config/config.yaml
+      OMNIGENT_DATA_DIR: /data
+      OMNIGENT_ADMIN_CREDENTIALS_PATH: /data/admin-credentials
+      DATABASE_URL: sqlite:////data/artifacts/chat.db
+      ARTIFACT_DIR: /data/artifacts
+      HOST: 0.0.0.0
+      PORT: "8000"
+      OMNIGENT_AUTH_ENABLED: "1"
+      OMNIGENT_AUTH_PROVIDER: accounts
+      OMNIGENT_ACCOUNTS_AUTO_OPEN: "0"
+      OMNIGENT_ACCOUNTS_BASE_URL: ${OMNIGENT_ACCOUNTS_BASE_URL:?canonical URL required}
+    volumes:
+      - type: bind
+        source: ${OMNIGENT_CONFIG_FILE:?rendered config required}
+        target: /config/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OMNIGENT_DATA_DIR:?persistent data required}
+        target: /data
+        bind:
+          create_host_path: false
+    networks: [edge]
+networks:
+  edge:
+    external: true
+    name: edge

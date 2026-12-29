@@ -298,6 +298,37 @@ def write_snapshots(
             os.close(parent)
 
 
+def write_runner(runner: dict, output: str, environment_output: str | None) -> None:
+    """Project only the native runner; no coordinator provider snapshot exists."""
+    validate_snapshot(runner, "runner")
+    descriptor = open_private(output, write=True)
+    environment = None
+    try:
+        if environment_output:
+            environment = open_root_environment(environment_output)
+            first, second = os.fstat(descriptor), os.fstat(environment[0])
+            if (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino):
+                raise InputError("Projection destinations must not alias.")
+        content = json.dumps(runner, sort_keys=True, allow_nan=False).encode() + b"\n"
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        with os.fdopen(os.dup(descriptor), "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.ftruncate(descriptor, len(content))
+            os.fsync(descriptor)
+        if environment:
+            content = "".join(
+                renderer.systemd_env_line(name, value) + "\n"
+                for name, value in sorted(runner["environment"].items())
+            ).encode()
+            publish_environment(environment, content)
+    finally:
+        os.close(descriptor)
+        if environment:
+            os.close(environment[0])
+            os.close(environment[1])
+
+
 def open_root_environment(path: str) -> tuple[int, int, str]:
     """Pin a precreated root-private file and its safe publication directory.
 
@@ -342,11 +373,28 @@ def open_root_environment(path: str) -> tuple[int, int, str]:
         raise
 
 
-def publish_environment(destination: tuple[int, int, str], content: bytes) -> None:
+def publish_environment(
+    destination: tuple[int, int, str],
+    content: bytes,
+    *,
+    mode: int = 0o600,
+    group: int | None = None,
+) -> None:
     """Compare before atomically replacing an exact-whitelist environment file."""
     descriptor, parent, name = destination
+    if group is not None:
+        expected = os.fstat(descriptor)
+        actual = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (actual.st_dev, actual.st_ino, actual.st_nlink) != (
+            expected.st_dev,
+            expected.st_ino,
+            1,
+        ):
+            raise InputError("Coordinator publication inode changed.")
     with os.fdopen(os.dup(descriptor), "rb") as handle:
-        if handle.read() == content:
+        if handle.read() == content and (
+            group is None or stat.S_IMODE(os.fstat(descriptor).st_mode) == mode
+        ):
             return
     candidate = ".environment-" + secrets.token_hex(16)
     temporary = os.open(
@@ -357,10 +405,21 @@ def publish_environment(destination: tuple[int, int, str], content: bytes) -> No
     )
     try:
         with os.fdopen(temporary, "wb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
+            if group is not None:
+                os.fchown(handle.fileno(), -1, group)
+            os.fchmod(handle.fileno(), mode)
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        if group is not None:
+            expected = os.fstat(descriptor)
+            actual = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if (actual.st_dev, actual.st_ino, actual.st_nlink) != (
+                expected.st_dev,
+                expected.st_ino,
+                1,
+            ):
+                raise InputError("Coordinator publication inode changed.")
         os.replace(candidate, name, src_dir_fd=parent, dst_dir_fd=parent)
         os.fsync(parent)
     finally:
@@ -390,10 +449,14 @@ def main() -> None:
             or args.runner_env_output
         ):
             parser.error("--check does not accept output paths")
-    elif not args.server_output or not args.runner_output:
-        parser.error("both --server-output and --runner-output are required")
-    if bool(args.server_env_output) != bool(args.runner_env_output):
-        parser.error("--server-env-output and --runner-env-output must be paired")
+    elif not args.runner_output:
+        parser.error("--runner-output is required")
+    if args.server_env_output and not args.server_output:
+        parser.error("--server-env-output requires --server-output")
+    if args.server_output and bool(args.server_env_output) != bool(
+        args.runner_env_output
+    ):
+        parser.error("server and runner environment outputs must be paired")
     try:
         with (
             contextlib.redirect_stdout(io.StringIO()),
@@ -401,9 +464,15 @@ def main() -> None:
         ):
             server, runner = project(args.bootstrap_conf)
             credentials = server["environment"]
-            username = credentials.get("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME", "").strip().lower()
+            username = (
+                credentials.get("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME", "")
+                .strip()
+                .lower()
+            )
             password = credentials.get("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", "")
-            if (args.enrollment_output or args.enrollment_username) and (not username or not password):
+            if (args.enrollment_output or args.enrollment_username) and (
+                not username or not password
+            ):
                 raise InputError("Existing human account credentials are required.")
             if args.enrollment_output:
                 descriptor = open_private(args.enrollment_output, write=True)
@@ -413,14 +482,17 @@ def main() -> None:
                         raise InputError("Enrollment handoff inode changed.")
                     json.dump({"username": username, "password": password}, handle)
             if not args.check:
-                write_snapshots(
-                    server,
-                    runner,
-                    args.server_output,
-                    args.runner_output,
-                    args.server_env_output,
-                    args.runner_env_output,
-                )
+                if args.server_output:
+                    write_snapshots(
+                        server,
+                        runner,
+                        args.server_output,
+                        args.runner_output,
+                        args.server_env_output,
+                        args.runner_env_output,
+                    )
+                else:
+                    write_runner(runner, args.runner_output, args.runner_env_output)
     except Exception:  # noqa: BLE001 -- screen private YAML/JSON/filesystem diagnostics.
         parser.exit(1, "ERROR: Private service input projection failed validation.\n")
     except SystemExit:

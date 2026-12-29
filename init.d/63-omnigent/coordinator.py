@@ -1,0 +1,246 @@
+"""Offline coordinator Compose contract; this module never executes Docker.
+
+The privileged caller owns input projection, image provenance, file admission,
+config parsing, activation and readiness. Commands returned here are argv lists,
+not shell strings. Never log Compose config output: it can contain credentials.
+Source contract: omnigent-ai/omnigent v0.27.0 deploy/docker/entrypoint.py.
+"""
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Inputs:
+    release: str
+    image: str
+    mode: str
+    port: int
+    config: Path
+    data: Path
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", self.release):
+            raise ValueError("An exact release is required")
+        if not re.fullmatch(
+            r"ghcr\.io/omnigent-ai/omnigent-server@sha256:[0-9a-f]{64}",
+            self.image,
+        ):
+            raise ValueError("An official digest-pinned image is required")
+        if self.mode not in {"integrated", "standalone"}:
+            raise ValueError("Invalid coordinator mode")
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("Invalid host port")
+        for path in (self.config, self.data):
+            if not isinstance(path, Path) or not path.is_absolute():
+                raise ValueError("Absolute config and data paths are required")
+            if ".." in path.parts or str(path) == "/":
+                raise ValueError("Unsafe config or data path")
+        if self.config == self.data or self.data in self.config.parents:
+            raise ValueError("Config must be separate from writable data")
+
+    def environment(self) -> dict[str, str]:
+        """Return nonsecret interpolation inputs; caller preserves Caddy inputs."""
+        return {
+            "OMNIGENT_RELEASE": self.release,
+            "OMNIGENT_IMAGE": self.image,
+            "OMNIGENT_PORT": str(self.port),
+            "OMNIGENT_CONFIG_FILE": str(self.config),
+            "OMNIGENT_DATA_DIR": str(self.data),
+        }
+
+
+def compose_files(
+    inputs: Inputs, fragment_dir: Path, infra: Path = Path("/opt/infra")
+) -> list[Path]:
+    """Select one ordered list for every caller, preserving optional overrides.
+
+    Integrated: base, existing operator override, fragment, coordinator override.
+    Standalone: standalone fragment, standalone coordinator override. No Caddy
+    interpolation is required in standalone. Caller must admit file ownership
+    and symlink state before executing the resulting command.
+    """
+    if inputs.mode == "integrated":
+        base = infra / "compose.yaml"
+        if not base.is_file():
+            raise ValueError("Integrated Compose base is missing")
+        files = [base]
+        override = infra / "compose.override.yaml"
+        if override.exists():
+            files.append(override)
+        fragment = fragment_dir / "coordinator.compose.yaml"
+        override = infra / "omnigent/compose.override.yaml"
+    else:
+        files = []
+        fragment = fragment_dir / "coordinator-standalone.compose.yaml"
+        override = infra / "omnigent/compose.standalone.override.yaml"
+    if not fragment.is_file():
+        raise ValueError("Coordinator fragment is missing")
+    files.append(fragment)
+    if override.exists():
+        files.append(override)
+    if any(not path.is_file() for path in files):
+        raise ValueError("Compose selection contains a non-file")
+    return files
+
+
+def compose_command(files: list[Path], action: str) -> list[str]:
+    """Return only approved inspection/targeted launch operations."""
+    if not files or any(not path.is_absolute() for path in files):
+        raise ValueError("Absolute Compose files are required")
+    operations = {
+        "config": ["config", "--format", "json"],
+        "up": ["up", "-d", "--no-deps", "omnigent"],
+        "ps": ["ps", "--format", "json", "omnigent"],
+    }
+    if action not in operations:
+        raise ValueError("Unsupported Compose operation")
+    command = ["docker", "compose", "--project-name", "infra"]
+    for path in files:
+        command.extend(["-f", str(path)])
+    return command + operations[action]
+
+
+def validate_image_evidence(inputs: Inputs, *, image: str, release: str) -> None:
+    """Check a caller-verified provenance pair, not untrusted image labels.
+
+    Caller must verify manifest digest, architecture and matching release source
+    independently before invoking this check. No registry lookup is performed.
+    """
+    if image != inputs.image or release != inputs.release:
+        raise ValueError("Verified image/release does not match launch inputs")
+
+
+def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
+    """Refuse unsafe effective Compose JSON without echoing values or secrets."""
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(message)
+
+    require(document.get("name") == "infra", "Unexpected project")
+    services = document.get("services", {})
+    require(isinstance(services, dict), "Invalid services")
+    service = services.get("omnigent")
+    require(isinstance(service, dict), "Missing coordinator service")
+    allowed = {
+        "image",
+        "restart",
+        "environment",
+        "volumes",
+        "networks",
+        "ports",
+        "labels",
+        "security_opt",
+        "cap_drop",
+        "read_only",
+        "command",
+        "entrypoint",
+    }
+    require(not set(service) - allowed, "Unsupported coordinator service options")
+    require(
+        service.get("command") is None and service.get("entrypoint") is None,
+        "Coordinator image command must not be overridden",
+    )
+    require(service.get("image") == inputs.image, "Unexpected coordinator image")
+    require(service.get("restart") == "unless-stopped", "Unexpected restart policy")
+    require(service.get("cap_drop") == ["ALL"], "Capabilities must be dropped")
+    require(
+        service.get("security_opt") == ["no-new-privileges:true"],
+        "No-new-privileges is required",
+    )
+    require(
+        service.get("labels", {}).get("org.bootstrap.omnigent.release")
+        == inputs.release,
+        "Unexpected release label",
+    )
+    env = service.get("environment", {})
+    expected = {
+        "OMNIGENT_CONFIG": "/config/config.yaml",
+        "OMNIGENT_DATA_DIR": "/data",
+        "OMNIGENT_ADMIN_CREDENTIALS_PATH": "/data/admin-credentials",
+        "DATABASE_URL": "sqlite:////data/artifacts/chat.db",
+        "ARTIFACT_DIR": "/data/artifacts",
+        "HOST": "0.0.0.0",
+        "PORT": "8000",
+        "OMNIGENT_AUTH_ENABLED": "1",
+        "OMNIGENT_AUTH_PROVIDER": "accounts",
+        "OMNIGENT_ACCOUNTS_AUTO_OPEN": "0",
+    }
+    auth = {
+        "OMNIGENT_ACCOUNTS_BASE_URL",
+        "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME",
+        "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD",
+    }
+    require(
+        isinstance(env, dict) and not set(env) - set(expected) - auth,
+        "Unexpected coordinator environment",
+    )
+    require(
+        all(env.get(key) == value for key, value in expected.items()),
+        "Unexpected coordinator runtime settings",
+    )
+    require(bool(env.get("OMNIGENT_ACCOUNTS_BASE_URL")), "Missing accounts URL")
+    volumes = service.get("volumes", [])
+    require(
+        isinstance(volumes, list) and len(volumes) == 2, "Unexpected coordinator mounts"
+    )
+    mounts = {
+        mount.get("target"): mount for mount in volumes if isinstance(mount, dict)
+    }
+    for target, source, readonly in (
+        ("/config/config.yaml", inputs.config, True),
+        ("/data", inputs.data, False),
+    ):
+        mount = mounts.get(target, {})
+        require(
+            mount.get("type") == "bind"
+            and mount.get("source") == str(source)
+            and mount.get("read_only", False) is readonly
+            and not set(mount) - {"type", "source", "target", "read_only", "bind"}
+            and mount.get("bind", {}) == {"create_host_path": False},
+            "Unexpected coordinator mount",
+        )
+    networks = service.get("networks", {})
+    network = "edge" if inputs.mode == "integrated" else "default"
+    require(
+        networks == {network: None} or networks == {network: {}},
+        "Unexpected coordinator networks",
+    )
+    definition = document.get("networks", {}).get(network, {})
+    if inputs.mode == "integrated":
+        require(
+            definition
+            in (
+                {"name": "edge", "external": True},
+                {"name": "edge", "external": True, "ipam": {}},
+            ),
+            "Expected external edge network",
+        )
+        require(
+            services.get("caddy", {}).get("networks", {}).keys() == {"edge"},
+            "Caddy must remain edge-only",
+        )
+        require(not service.get("ports"), "Integrated ports must not be published")
+    else:
+        require(set(services) == {"omnigent"}, "Standalone has unrelated services")
+        require(
+            definition
+            in ({"name": "infra_default"}, {"name": "infra_default", "ipam": {}}),
+            "Expected private project network",
+        )
+        ports = service.get("ports", [])
+        require(
+            len(ports) == 1
+            and ports[0]
+            == {
+                "mode": "ingress",
+                "host_ip": "127.0.0.1",
+                "target": 8000,
+                "published": str(inputs.port),
+                "protocol": "tcp",
+            },
+            "Standalone publication must be exact loopback TCP",
+        )

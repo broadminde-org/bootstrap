@@ -27,8 +27,7 @@ def wait_for_health(client: httpx.Client) -> None:
         try:
             response = client.get("/health")
             healthy = (
-                response.status_code == 200
-                and response.json().get("status") == "ok"
+                response.status_code == 200 and response.json().get("status") == "ok"
             )
         except (httpx.HTTPError, ValueError):
             healthy = False
@@ -41,12 +40,16 @@ def wait_for_health(client: httpx.Client) -> None:
     )
 
 
-def runner_token(client: httpx.Client, server: str, cli_auth: object, username: str = "") -> str | None:
+def runner_token(
+    client: httpx.Client, server: str, cli_auth: object, username: str = ""
+) -> str | None:
     """Return the configured human grant, refusing cross-account state."""
     runner_token_path()
     entry = cli_auth._load_entry(server) or {}
     if entry and entry.get("user_id") != username:
-        raise EnrollmentError("Stored authentication belongs to another account; reviewed operator migration required.")
+        raise EnrollmentError(
+            "Stored authentication belongs to another account; reviewed operator migration required."
+        )
     token = cli_auth.load_token(server, min_remaining_seconds=60)
     if not token:
         token = cli_auth.refresh_stored_token(server, timeout=5)
@@ -59,10 +62,7 @@ def runner_token(client: httpx.Client, server: str, cli_auth: object, username: 
     if response.status_code != 200:
         raise EnrollmentError("Cannot validate stored runner authentication.")
     account = response.json()
-    if (
-        account.get("id") != username
-        or account.get("is_admin") is not True
-    ):
+    if account.get("id") != username or account.get("is_admin") is not True:
         raise EnrollmentError(
             "Stored authentication is not the configured human admin; reviewed operator migration required."
         )
@@ -85,16 +85,22 @@ def check_existing_host(client: httpx.Client, token: str) -> None:
         )
         if response.status_code != 200:
             raise EnrollmentError(
-                "Existing host is inaccessible or cross-owner; reviewed operator "
+                f"Existing host lookup returned HTTP {response.status_code}; "
+                "host is inaccessible or cross-owner; reviewed operator "
                 "migration required; preserve host ID."
             )
 
 
 def runner_token_path() -> Path:
     configured = os.environ.get("OMNIGENT_DATA_DIR", "")
-    if (not configured or not os.path.isabs(configured)
-            or os.path.normpath(configured) != configured):
-        raise EnrollmentError("OMNIGENT_DATA_DIR must be an absolute private runner path.")
+    if (
+        not configured
+        or not os.path.isabs(configured)
+        or os.path.normpath(configured) != configured
+    ):
+        raise EnrollmentError(
+            "OMNIGENT_DATA_DIR must be an absolute private runner path."
+        )
     data_dir = Path(configured)
     try:
         metadata = data_dir.lstat()
@@ -109,17 +115,23 @@ def runner_token_path() -> Path:
         raise EnrollmentError("Runner data directory ownership or type is unsafe.")
     for parent in data_dir.parents:
         metadata = parent.lstat()
-        if (not stat.S_ISDIR(metadata.st_mode)
-                or metadata.st_uid not in (0, os.getuid())
-                or metadata.st_mode & 0o022):
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid not in (0, os.getuid())
+            or metadata.st_mode & 0o022
+        ):
             raise EnrollmentError("Runner data directory ancestor is unsafe.")
     target = data_dir / "auth_tokens.json"
     try:
         metadata = target.lstat()
     except FileNotFoundError:
         return target
-    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
-            or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+        or metadata.st_nlink != 1
+    ):
         raise EnrollmentError("Runner token destination is unsafe; review manually.")
     return target
 
@@ -135,11 +147,16 @@ def enroll_runner(server: str, credentials_file: str, username: str) -> None:
             print("Runner authentication reused.")
             return
         from project_inputs import open_private, unique_mapping
+
         with os.fdopen(open_private(credentials_file), encoding="utf-8") as handle:
             credentials = json.load(handle, object_pairs_hook=unique_mapping)
-        if (not isinstance(credentials, dict) or set(credentials) != {"username", "password"}
-                or credentials["username"] != username
-                or not isinstance(credentials["password"], str) or not credentials["password"]):
+        if (
+            not isinstance(credentials, dict)
+            or set(credentials) != {"username", "password"}
+            or credentials["username"] != username
+            or not isinstance(credentials["password"], str)
+            or not credentials["password"]
+        ):
             raise EnrollmentError("Invalid protected human enrollment credentials.")
         response = client.post(
             "/auth/login",
@@ -174,9 +191,14 @@ def enroll_runner(server: str, credentials_file: str, username: str) -> None:
         descriptor = os.open(token_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             metadata = os.fstat(descriptor)
-            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
-                    or metadata.st_nlink != 1):
-                raise EnrollmentError("Persisted runner token file is unsafe; review manually.")
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or metadata.st_nlink != 1
+            ):
+                raise EnrollmentError(
+                    "Persisted runner token file is unsafe; review manually."
+                )
             os.fchmod(descriptor, 0o600)
         finally:
             os.close(descriptor)
@@ -185,13 +207,14 @@ def enroll_runner(server: str, credentials_file: str, username: str) -> None:
             "/auth/me", headers={"Authorization": f"Bearer {body['token']}"}
         )
         if response.status_code != 200:
-            raise EnrollmentError("Cannot validate newly persisted runner authentication.")
+            raise EnrollmentError(
+                "Cannot validate newly persisted runner authentication."
+            )
         account = response.json()
-        if (
-            account.get("id") != username
-            or account.get("is_admin") is not True
-        ):
-            raise EnrollmentError("New authentication is not the configured human admin; review manually.")
+        if account.get("id") != username or account.get("is_admin") is not True:
+            raise EnrollmentError(
+                "New authentication is not the configured human admin; review manually."
+            )
         print("Runner authentication enrolled.")
 
 
@@ -216,24 +239,37 @@ def verify_runner(server: str, username: str = "") -> None:
             if host_id is None:
                 host_id = identity.host_id
             if identity is None or identity.host_id != host_id:
-                raise EnrollmentError("Runner host identity changed unexpectedly; review manually.")
+                raise EnrollmentError(
+                    "Runner host identity changed unexpectedly; review manually."
+                )
             token = cli_auth.load_token(server) or cli_auth.refresh_stored_token(
                 server, timeout=5
             )
             if not token:
-                raise EnrollmentError("Runner authentication expired during verification.")
+                raise EnrollmentError(
+                    "Runner authentication expired during verification."
+                )
             response = client.get(
                 f"/v1/hosts/{quote(host_id, safe='')}",
                 headers={"Authorization": f"Bearer {token}"},
             )
             if response.status_code in (403, 404, 409):
-                raise EnrollmentError("Existing host is inaccessible or cross-owner; reviewed operator migration required; preserve host ID.")
-            if response.status_code == 200 and response.json().get("status") == "online":
+                raise EnrollmentError(
+                    f"Existing host lookup returned HTTP {response.status_code}; "
+                    "host is inaccessible or cross-owner; reviewed operator "
+                    "migration required; preserve host ID."
+                )
+            if (
+                response.status_code == 200
+                and response.json().get("status") == "online"
+            ):
                 print("Persistent runner host authenticated and connected.")
                 return
             if attempt < 59:
                 time.sleep(0.5)
-    raise EnrollmentError("Runner host did not connect; inspect its private service journal.")
+    raise EnrollmentError(
+        "Runner host did not connect; inspect its private service journal."
+    )
 
 
 def main() -> None:
@@ -241,13 +277,16 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
     enroll_parser = subparsers.add_parser(
-        "enroll", help="as omnigent-runner, reuse or log in to the existing human account"
+        "enroll",
+        help="as omnigent-runner, reuse or log in to the existing human account",
     )
     enroll_parser.add_argument("--server", required=True)
     enroll_parser.add_argument("--credentials-file", required=True)
     enroll_parser.add_argument("--username", required=True)
 
-    wait_parser = subparsers.add_parser("wait", help="wait for the selected server health")
+    wait_parser = subparsers.add_parser(
+        "wait", help="wait for the selected server health"
+    )
     wait_parser.add_argument("--server", required=True)
 
     reuse_parser = subparsers.add_parser(
@@ -268,11 +307,16 @@ def main() -> None:
     logging.disable(logging.CRITICAL)
     try:
         if args.mode == "wait":
-            with httpx.Client(base_url=args.server, timeout=5, trust_env=False) as client:
+            with httpx.Client(
+                base_url=args.server, timeout=5, trust_env=False
+            ) as client:
                 wait_for_health(client)
         elif args.mode == "reuse":
             from omnigent import cli_auth
-            with httpx.Client(base_url=args.server, timeout=5, trust_env=False) as client:
+
+            with httpx.Client(
+                base_url=args.server, timeout=5, trust_env=False
+            ) as client:
                 wait_for_health(client)
                 if not runner_token(client, args.server, cli_auth, args.username):
                     raise LoginRequired("No reusable human authentication.")

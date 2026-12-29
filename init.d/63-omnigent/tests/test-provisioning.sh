@@ -19,7 +19,7 @@ for step in 15-python-runtime 25-node-runtime; do
     fi
   done
 done
-for suite in test_regressions.py test_picker.py test_private_inputs.py test_shared_native.py test_orchestration.py; do
+for suite in test_regressions.py test_picker.py test_private_inputs.py test_shared_native.py test_orchestration.py test_coordinator.py test_release_contract.py test_coordinator_inputs.py; do
   [[ -f "$ROOT/init.d/63-omnigent/tests/$suite" ]] || { echo "Required suite absent: $suite" >&2; exit 1; }
   "$python" -m unittest discover -s "$ROOT/init.d/63-omnigent/tests" -p "$suite" -v
 done
