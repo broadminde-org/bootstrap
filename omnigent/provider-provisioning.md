@@ -166,6 +166,21 @@ This native package correction does not imply that the immutable official
 coordinator image's web assets are patched. Container UI labels/selection require
 separate operator qualification; do not claim browser behavior from runner tests.
 
+The private runner also applies `provision_native_web.py` for exactly 0.27.0:
+only the authentic `runner/tool_dispatch.py` or its exact managed revision is
+admitted. The native relay adds spec-registered `web_search`, `web_read`, and
+`web_fetch`; no dispatch, provider, policy or sandbox implementation changes.
+`web_fetch` uses the existing `__web_researcher` spawn path: its static spec
+inherits the parent's harness/auth/model/sandbox, while `_inherited_parent_model`
+uses the parent session snapshot and native launchers resolve runner inference
+bindings. No static credentials/model are invented for the native UI templates.
+Unavailable/mismatched model inheritance retains upstream failure/default behavior.
+Offline schema and mocked dispatch checks are not live child/provider acceptance.
+The helper runs on reused exact-release environments too; its source participates
+in the activation fingerprint and a changed patch reports runner changes. Existing
+native CLI/relay sessions must be restarted or replaced with new sessions after
+operator apply. This is native-only, not an immutable coordinator image patch.
+
 ## Authentication And Activation
 
 Coordinator receives only approved server/auth inputs, with explicit accounts

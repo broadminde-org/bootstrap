@@ -427,11 +427,20 @@ class CoordinatorInputsTests(unittest.TestCase):
                 )
             root = self.scratch / "omnigent"
             self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o2770)
+            agents = {
+                root / f"{name}.yaml": (root / f"{name}.yaml").stat().st_ino
+                for name in MODULE.coordinator.UI_AGENTS
+            }
+            for path in agents:
+                self.assertEqual(path.read_bytes(), (STEP / path.name).read_bytes())
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o660)
             self.assertTrue((root / "selection.json").exists())
             self.assertFalse((root / "coordinator.applied.sha256").exists())
             self.assertTrue(validate.called)
             health.side_effect = None
             MODULE.provision(self.conf, apply=True, infra=self.scratch, fragments=STEP)
+            for path, inode in agents.items():
+                self.assertEqual(path.stat().st_ino, inode)
             if mcp_enabled:
                 self.assertEqual(prepare.call_args.kwargs, {"apply": True})
                 self.assertEqual(
@@ -563,7 +572,11 @@ class CoordinatorInputsTests(unittest.TestCase):
                         effective["networks"].update(overlay["networks"])
                     else:
                         del service["environment"]["OMNIGENT_MCP_REGISTRY"]
-                        service["volumes"] = service["volumes"][:2]
+                        service["volumes"] = [
+                            mount
+                            for mount in service["volumes"]
+                            if mount["target"] != "/config/mcp-registry.yaml"
+                        ]
                         del service["networks"]["bootstrap_playwright"]
                         del effective["networks"]["bootstrap_playwright"]
                     prepare.reset_mock()
@@ -1049,6 +1062,23 @@ class CoordinatorInputsTests(unittest.TestCase):
         def command(argv, environment=None):
             nonlocal route, inspected
             calls.append(argv)
+            if argv == ["docker", "network", "inspect", "edge"]:
+                return json.dumps(
+                    [
+                        {
+                            "IPAM": {
+                                "Config": [
+                                    {"Subnet": "172.20.0.0/16", "Gateway": "172.20.0.1"}
+                                ]
+                            },
+                            "Containers": {
+                                "synthetic": {"IPv4Address": "172.20.0.3/16"}
+                            }
+                            if inspected
+                            else {},
+                        }
+                    ]
+                )
             if "discovery" in argv:
                 return "present"
             if argv[:2] == ["docker", "ps"]:
@@ -1113,6 +1143,7 @@ class CoordinatorInputsTests(unittest.TestCase):
                 if failure == "up":
                     raise ValueError("interrupted up")
                 inspected = {
+                    "Id": "synthetic",
                     "Config": {
                         "Labels": {"org.bootstrap.omnigent.release": "0.27.0"},
                         "Image": resolved_image,

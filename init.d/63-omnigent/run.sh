@@ -223,7 +223,7 @@ for part in "${helper_parts[@]}"; do
   [[ -e "$current" ]] || install -d -m 0755 "$current"
   [[ "$test_mode" == 1 ]] || (( (8#$(stat -c %a "$current") & 0001) != 0 )) || die 'Helper ancestor is not service-accessible.'
 done
-for helper in user-run.sh runner_environment.py render_config.py project_inputs.py server-config.yaml provision_codex.py provision_optional.py provision_picker.py enroll_host.py; do
+for helper in user-run.sh runner_environment.py render_config.py project_inputs.py server-config.yaml provision_codex.py provision_optional.py provision_picker.py provision_native_web.py enroll_host.py; do
   destination="$helper_dir/$helper"
   [[ ! -L "$destination" && ( ! -e "$destination" || -f "$destination" ) ]] || die 'Unsafe installed helper.'
   [[ "$test_mode" == 1 || ! -e "$destination" || "$(stat -c %u:%a:%h "$destination")" == 0:644:1 ]] || die 'Foreign installed helper.'
@@ -259,7 +259,7 @@ run_as_runner() {
 runner_install="$(run_as_runner OMNIGENT_SERVICE_ROLE=runner bash "$helper_dir/user-run.sh" install 2>&1)" || {
   runner_status=$?
   while IFS= read -r line; do
-    if [[ "$line" =~ ^ERROR:\ SAFE_HELPER:\ operation=(package-install|codex|provider-render|optional-harness|picker)\ exit=[0-9]+\ reason=(HELPER_FAILED|OWNERSHIP_REVIEW|INPUT_REVIEW|API_COMPATIBILITY|NETWORK_OR_REGISTRY)\;\ check\ admitted\ inputs,\ private\ ownership\ and\ pinned\ API\ compatibility\.$ ]]; then
+    if [[ "$line" =~ ^ERROR:\ SAFE_HELPER:\ operation=(package-install|codex|provider-render|optional-harness|picker|native-web)\ exit=[0-9]+\ reason=(HELPER_FAILED|OWNERSHIP_REVIEW|INPUT_REVIEW|API_COMPATIBILITY|NETWORK_OR_REGISTRY)\;\ check\ admitted\ inputs,\ private\ ownership\ and\ pinned\ API\ compatibility\.$ ]]; then
       printf '%s\n' "$line" >&2
     fi
   done <<< "$runner_install"
@@ -370,7 +370,7 @@ for name in ("config.yaml", "env", ".bootstrap-providers", ".bootstrap-providers
 include(unit, "unit")
 include(environment, "system-environment")
 for name in ("user-run.sh", "runner_environment.py", "render_config.py", "project_inputs.py", "provision_codex.py",
-             "provision_optional.py", "provision_picker.py", "enroll_host.py"):
+             "provision_optional.py", "provision_picker.py", "provision_native_web.py", "enroll_host.py"):
     include(os.path.join(helpers, name), "helper/" + name)
 print(digest.hexdigest())
 PY

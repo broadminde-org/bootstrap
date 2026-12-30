@@ -1,6 +1,7 @@
 """Real copied orchestration with fail-closed offline OS/upstream boundaries."""
 
 import contextlib
+import hashlib
 import importlib.util
 import inspect
 import json
@@ -454,7 +455,7 @@ def helper_main(args):
                 )
             )
             stack.enter_context(patch.object(api, "try_install_harness_cli", install))
-        elif filename.name == "provision_picker.py":
+        elif filename.name in ("provision_picker.py", "provision_native_web.py"):
             vendor = (
                 home
                 / "tools"
@@ -715,6 +716,14 @@ Path.lstat = _fixture_ancestors
             elif relative == picker.FALLBACK and content == picker.NEW_FALLBACK:
                 target.write_bytes(picker.OLD_FALLBACK)
         (self.bin / "vendor/__init__.py").touch()
+        web = load_helper(STEP / "provision_native_web.py")
+        target = self.bin / "vendor" / web.SOURCE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content = (Path(omnigent.__file__).parent / web.SOURCE).read_bytes()
+        if content.count(web.NEW) == 1:
+            content = content.replace(web.NEW, web.OLD)
+        self.assertEqual(hashlib.sha256(content).hexdigest(), web.ORIGINAL_SHA256)
+        target.write_bytes(content)
         self.config = self.repo / "bootstrap.conf.yml"
         self.config.write_text(
             'capabilities:\n  docker: true\n  omnigent: true\nversions:\n  python: "3.13"\n  uv: "0.8.13"\n  node: "22"\n'
@@ -1000,7 +1009,7 @@ else:
 
     def test_runner_helper_change_restarts_only_runner_and_converges(self):
         self.run_root()
-        fragment = self.repo / "init.d/63-omnigent/user-run.sh"
+        fragment = self.repo / "init.d/63-omnigent/provision_native_web.py"
         for change in (lambda text: text + "\n# fingerprint-only change\n",):
             fragment.write_text(change(fragment.read_text()))
             self.logfile.write_text("")

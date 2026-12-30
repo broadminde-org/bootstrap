@@ -6,10 +6,14 @@ not shell strings. Never log Compose config output: it can contain credentials.
 Source contract: omnigent-ai/omnigent v0.27.0 deploy/docker/entrypoint.py.
 """
 
+import ipaddress
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+UI_AGENTS = ("claude-native-ui", "codex-native-ui", "pi-native-ui")
+UI_AGENT_PATHS = ":".join(f"/config/{name}" for name in UI_AGENTS)
 
 
 @dataclass(frozen=True)
@@ -21,6 +25,7 @@ class Inputs:
     config: Path
     data: Path
     registry: Path | None = None
+    edge_ipv4: str | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", self.release):
@@ -32,6 +37,10 @@ class Inputs:
             raise ValueError("An official digest-pinned image is required")
         if self.mode not in {"integrated", "standalone"}:
             raise ValueError("Invalid coordinator mode")
+        if self.edge_ipv4 is not None:
+            ipaddress.IPv4Address(self.edge_ipv4)
+            if self.mode != "integrated":
+                raise ValueError("Standalone coordinator cannot use an edge address")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("Invalid host port")
         for path in (self.config, self.data):
@@ -55,7 +64,42 @@ class Inputs:
             "OMNIGENT_PORT": str(self.port),
             "OMNIGENT_CONFIG_FILE": str(self.config),
             "OMNIGENT_DATA_DIR": str(self.data),
+            "OMNIGENT_AGENT_DIR": str(self.config.parent),
+            **({"OMNIGENT_EDGE_IPV4": self.edge_ipv4} if self.edge_ipv4 else {}),
         }
+
+
+def select_edge_ipv4(network: dict[str, Any], container_id: str | None) -> str:
+    """Pin an available address, excluding Caddy's subnet-plus-two identity."""
+    configs = network["IPAM"]["Config"]
+    ipv4 = [entry for entry in configs if ":" not in entry["Subnet"]]
+    if len(ipv4) != 1:
+        raise ValueError("Expected one edge IPv4 subnet")
+    subnet = ipaddress.IPv4Network(ipv4[0]["Subnet"])
+    if subnet.num_addresses < 8:
+        raise ValueError("Edge subnet is too small")
+    reserved = {subnet.network_address, subnet.broadcast_address, subnet[2]}
+    if ipv4[0].get("Gateway"):
+        reserved.add(ipaddress.IPv4Address(ipv4[0]["Gateway"]))
+    for value in ipv4[0].get("AuxiliaryAddresses", {}).values():
+        reserved.add(ipaddress.IPv4Address(value))
+    retained = None
+    for identity, endpoint in network.get("Containers", {}).items():
+        if not endpoint.get("IPv4Address"):
+            continue
+        address = ipaddress.IPv4Interface(endpoint["IPv4Address"]).ip
+        if address not in subnet:
+            raise ValueError("Edge endpoint is outside its subnet")
+        if identity == container_id:
+            retained = address
+        else:
+            reserved.add(address)
+    if retained is not None and retained not in reserved:
+        return str(retained)
+    for address in subnet.hosts():
+        if address > subnet[2] and address not in reserved:
+            return str(address)
+    raise ValueError("No available non-Caddy edge IPv4 address")
 
 
 def compose_files(
@@ -165,6 +209,7 @@ def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
     env = service.get("environment", {})
     expected = {
         "OMNIGENT_CONFIG": "/config/config.yaml",
+        "OMNIGENT_BUILTIN_AGENT_DIRS": UI_AGENT_PATHS,
         "OMNIGENT_DATA_DIR": "/data",
         "OMNIGENT_ADMIN_CREDENTIALS_PATH": "/data/admin-credentials",
         "DATABASE_URL": "sqlite:////data/artifacts/chat.db",
@@ -193,7 +238,7 @@ def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
     require(bool(env.get("OMNIGENT_ACCOUNTS_BASE_URL")), "Missing accounts URL")
     volumes = service.get("volumes", [])
     require(
-        isinstance(volumes, list) and len(volumes) == (3 if inputs.registry else 2),
+        isinstance(volumes, list) and len(volumes) == (6 if inputs.registry else 5),
         "Unexpected coordinator mounts",
     )
     mounts = {
@@ -203,6 +248,10 @@ def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
         ("/config/config.yaml", inputs.config, True),
         ("/data", inputs.data, False),
     ]
+    expected_mounts.extend(
+        (f"/config/{name}/config.yaml", inputs.config.parent / f"{name}.yaml", True)
+        for name in UI_AGENTS
+    )
     if inputs.registry is not None:
         expected_mounts.append(("/config/mcp-registry.yaml", inputs.registry, True))
     for target, source, readonly in expected_mounts:
@@ -231,7 +280,12 @@ def validate_effective(document: dict[str, Any], inputs: Inputs) -> None:
     require(
         isinstance(networks, dict)
         and set(networks) == expected_networks
-        and all(value in (None, {}) for value in networks.values()),
+        and all(
+            value == {"ipv4_address": inputs.edge_ipv4}
+            if name == "edge" and inputs.edge_ipv4
+            else value in (None, {})
+            for name, value in networks.items()
+        ),
         "Unexpected coordinator networks",
     )
     definition = document.get("networks", {}).get(network, {})

@@ -23,6 +23,7 @@ def inputs(mode="integrated", **changes):
         "port": 6767,
         "config": Path("/opt/infra/omnigent/config.yaml"),
         "data": Path("/opt/infra/omnigent/data"),
+        "edge_ipv4": "172.29.0.3" if mode == "integrated" else None,
     }
     return c.Inputs(**(values | changes))
 
@@ -39,13 +40,14 @@ def effective(value):
     }
     import re
 
-    text = re.sub(r"\$\{([A-Z_]+):\?[^}]+\}", lambda match: env[match[1]], text)
+    text = re.sub(r"\$\{([A-Z0-9_]+):\?[^}]+\}", lambda match: env[match[1]], text)
     result = yaml.safe_load(text)
     service = result["services"]["omnigent"]
     # Compose v5 emits null image command/entrypoint when neither is overridden.
     service["command"] = None
     service["entrypoint"] = None
-    service["networks"] = {name: None for name in service["networks"]}
+    if isinstance(service["networks"], list):
+        service["networks"] = {name: None for name in service["networks"]}
     if value.mode == "integrated":
         result["networks"]["edge"]["ipam"] = {}
         result["services"]["caddy"] = {"networks": {"edge": {}}}
@@ -57,6 +59,92 @@ def effective(value):
 
 
 class CoordinatorTests(unittest.TestCase):
+    def test_native_templates_parse_with_upstream_agent_schema(self):
+        from omnigent.spec import load
+
+        for name in c.UI_AGENTS:
+            path = STEP / f"{name}.yaml"
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as scratch:
+                bundle = Path(scratch)
+                (bundle / "config.yaml").write_bytes(path.read_bytes())
+                spec = load(bundle, expand_env=False)
+            self.assertIsNotNone(spec)
+            raw = yaml.safe_load(path.read_text())
+            self.assertEqual(raw["name"], name)
+            self.assertEqual(
+                raw["executor"]["config"]["harness"], name.removesuffix("-ui")
+            )
+            self.assertEqual(
+                raw["tools"]["builtins"],
+                [
+                    {"name": "web_search", "search_provider": "duckduckgo"},
+                    {"name": "web_read", "read_provider": "jina"},
+                    {"name": "web_fetch"},
+                ],
+            )
+
+    def test_agent_mounts_and_environment_are_mandatory_in_both_modes(self):
+        for mode in ("integrated", "standalone"):
+            value = inputs(mode)
+            c.validate_effective(effective(value), value)
+            document = effective(value)
+            document["services"]["omnigent"]["environment"][
+                "OMNIGENT_BUILTIN_AGENT_DIRS"
+            ] = "/config/foreign.yaml"
+            with self.assertRaises(ValueError):
+                c.validate_effective(document, value)
+            for name in c.UI_AGENTS:
+                document = effective(value)
+                mount = next(
+                    row
+                    for row in document["services"]["omnigent"]["volumes"]
+                    if row["target"] == f"/config/{name}/config.yaml"
+                )
+                mount["read_only"] = False
+                with self.assertRaises(ValueError):
+                    c.validate_effective(document, value)
+
+    def test_edge_selection_excludes_caddy_and_retains_safe_identity(self):
+        network = {
+            "IPAM": {"Config": [{"Subnet": "172.29.0.0/16", "Gateway": "172.29.0.1"}]},
+            "Containers": {"own": {"IPv4Address": "172.29.0.2/16"}},
+        }
+        self.assertEqual(c.select_edge_ipv4(network, "own"), "172.29.0.3")
+        network["Containers"]["own"]["IPv4Address"] = "172.29.0.7/16"
+        self.assertEqual(c.select_edge_ipv4(network, "own"), "172.29.0.7")
+        network["Containers"]["peer"] = {"IPv4Address": "172.29.0.3/16"}
+        self.assertEqual(c.select_edge_ipv4(network, None), "172.29.0.4")
+
+    def test_edge_override_cannot_reintroduce_dynamic_or_caddy_address(self):
+        value = inputs()
+        for assignment in (None, {}, {"ipv4_address": "172.29.0.2"}):
+            document = effective(value)
+            document["services"]["omnigent"]["networks"]["edge"] = assignment
+            with self.assertRaises(ValueError):
+                c.validate_effective(document, value)
+
+    def test_edge_selection_respects_auxiliary_reservations_and_exhaustion(self):
+        network = {
+            "IPAM": {
+                "Config": [
+                    {
+                        "Subnet": "172.29.0.0/29",
+                        "Gateway": "172.29.0.1",
+                        "AuxiliaryAddresses": {"reserved": "172.29.0.3"},
+                    }
+                ]
+            },
+            "Containers": {},
+        }
+        self.assertEqual(c.select_edge_ipv4(network, None), "172.29.0.4")
+        network["Containers"] = {
+            str(index): {"IPv4Address": f"172.29.0.{index}/29"} for index in (4, 5, 6)
+        }
+        with self.assertRaises(ValueError):
+            c.select_edge_ipv4(network, None)
+
     def test_registry_network_mount_and_environment_contract(self):
         from copy import deepcopy
 

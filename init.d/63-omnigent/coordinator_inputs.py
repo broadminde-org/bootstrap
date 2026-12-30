@@ -552,6 +552,7 @@ def provision(
     registry = root / "mcp-registry.yaml"
     mcp_fragment = root / "mcp.compose.yaml"
     owned_files = (
+        *(root / f"{name}.yaml" for name in coordinator.UI_AGENTS),
         intent,
         receipt,
         config,
@@ -690,6 +691,17 @@ def provision(
                 (str(config), "/config/config.yaml", False),
                 (str(data), "/data", True),
             }
+            retained_env = dict(
+                item.split("=", 1) for item in existing.get("Config", {}).get("Env", [])
+            )
+            extra_agents = retained_env.get("OMNIGENT_BUILTIN_AGENT_DIRS")
+            if extra_agents is not None:
+                if extra_agents != coordinator.UI_AGENT_PATHS:
+                    raise ValueError("Unexpected retained coordinator agents")
+                retained_mounts.update(
+                    (str(root / f"{name}.yaml"), f"/config/{name}/config.yaml", False)
+                    for name in coordinator.UI_AGENTS
+                )
             if enabled:
                 retained_networks.add(playwright_service.NETWORK)
                 retained_mounts.add((str(registry), "/config/mcp-registry.yaml", False))
@@ -742,6 +754,55 @@ def provision(
     ):
         raise ValueError("Existing human admin seed inputs are required")
     content = rendered_configuration(configuration, fragments / "server-config.yaml")
+    agent_contents = {}
+    for name in coordinator.UI_AGENTS:
+        source = fragments / f"{name}.yaml"
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("Unsafe source agent template")
+        agent_contents[name] = source.read_bytes()
+        agent = yaml.safe_load(agent_contents[name])
+        executor = {"harness": name.removesuffix("-ui")}
+        if name == "claude-native-ui":
+            executor["context_window"] = 200000
+        os_env = {"type": "caller_process", "cwd": ".", "sandbox": {"type": "none"}}
+        if (
+            not isinstance(agent, dict)
+            or set(agent)
+            != {
+                "spec_version",
+                "name",
+                "prompt",
+                "executor",
+                "spawn",
+                "os_env",
+                "terminals",
+                "tools",
+            }
+            or agent["name"] != name
+            or agent["spec_version"] != 1
+            or not isinstance(agent["prompt"], str)
+            or not agent["prompt"]
+            or agent["executor"] != {"type": "omnigent", "config": executor}
+            or agent["spawn"] is not True
+            or agent["os_env"] != os_env
+            or agent["terminals"]
+            != {
+                "bash": {
+                    "command": "bash",
+                    "allow_cwd_override": True,
+                    "os_env": os_env,
+                }
+            }
+            or agent["tools"]
+            != {
+                "builtins": [
+                    {"name": "web_search", "search_provider": "duckduckgo"},
+                    {"name": "web_read", "read_provider": "jina"},
+                    {"name": "web_fetch"},
+                ]
+            }
+        ):
+            raise ValueError("Invalid native UI agent template")
     # Compose interpolates dollar signs even in quoted YAML. Preserve credential
     # bytes through its native interpolation without changing enrollment inputs.
     compose_seeds = {name: value.replace("$", "$$") for name, value in seeds.items()}
@@ -756,6 +817,12 @@ def provision(
         config,
         data,
         registry if mcp_enabled else None,
+        coordinator.select_edge_ipv4(
+            json.loads(command(["docker", "network", "inspect", "edge"]))[0],
+            existing["Id"] if existing else None,
+        )
+        if selected["integrated"]
+        else None,
     )
     files = coordinator.compose_files(inputs, fragments, infra)
     for ignored in (
@@ -802,6 +869,8 @@ def provision(
             item = Path(directory) / name
             shared_file(item, runtime_data=True)
     publish(config, content)
+    for name, agent_content in agent_contents.items():
+        publish(root / f"{name}.yaml", agent_content)
     publish(auth, auth_content)
     registry_content = b""
     mcp_content = b""
@@ -848,6 +917,7 @@ def provision(
         )
     digest = hashlib.sha256(
         content
+        + b"".join(agent_contents.values())
         + auth_content
         + registry_content
         + mcp_content

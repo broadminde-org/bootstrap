@@ -104,5 +104,9 @@ picker_out="$("$tool_python" "$step_dir/provision_picker.py" 2>&1)" || helper_fa
 picker_out="$(helper_records "$picker_out")"
 printf '%s\n' "$picker_out"
 [[ "$picker_out" == *"RESULT: changed"* ]] && changed=true
+web_out="$("$tool_python" "$step_dir/provision_native_web.py" 2>&1)" || helper_failed native-web "$?" "$web_out"
+web_out="$(helper_records "$web_out")"
+printf '%s\n' "$web_out"
+[[ "$web_out" == *"RESULT: changed"* ]] && changed=true
 printf 'OMNIGENT_TOOL_BIN=%s\nOMNIGENT_TOOL_PYTHON=%s\nOMNIGENT_NODE_BIN=%s\nOMNIGENT_CLI_PREFIX=%s\nOMNIGENT_CHANGED=%s\n' \
   "$tool_bin" "$tool_python" "$node_bin" "$cli_prefix" "$changed"

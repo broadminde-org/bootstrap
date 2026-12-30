@@ -1,0 +1,20 @@
+# v0.27.0 _materialize_claude_agent_spec, plus agent-level web tools.
+name: claude-native-ui
+spec_version: 1
+prompt: Claude Code is running in the session terminal. Web UI messages are forwarded into that Claude Code process through the native bridge.
+executor:
+  type: omnigent
+  config: {harness: claude-native, context_window: 200000}
+spawn: true
+os_env: {type: caller_process, cwd: '.', sandbox: {type: none}}
+# Host-bound runners replace declarations with the selected host's inventory.
+terminals:
+  bash:
+    command: bash
+    allow_cwd_override: true
+    os_env: {type: caller_process, cwd: '.', sandbox: {type: none}}
+tools:
+  builtins:
+    - {name: web_search, search_provider: duckduckgo}
+    - {name: web_read, read_provider: jina}
+    - {name: web_fetch}

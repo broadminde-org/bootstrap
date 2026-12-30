@@ -1,0 +1,17 @@
+# v0.27.0 _materialize_pi_agent_spec, plus agent-level web tools.
+name: pi-native-ui
+spec_version: 1
+prompt: Pi is running in the session terminal. Web UI messages are forwarded into that Pi process through the native extension bridge.
+executor: {type: omnigent, config: {harness: pi-native}}
+spawn: true
+os_env: {type: caller_process, cwd: '.', sandbox: {type: none}}
+terminals:
+  bash:
+    command: bash
+    allow_cwd_override: true
+    os_env: {type: caller_process, cwd: '.', sandbox: {type: none}}
+tools:
+  builtins:
+    - {name: web_search, search_provider: duckduckgo}
+    - {name: web_read, read_provider: jina}
+    - {name: web_fetch}

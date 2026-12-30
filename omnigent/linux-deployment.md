@@ -58,6 +58,36 @@ and group; apply migrates validated inodes without adopting foreign state,
 symlinks or hard-linked files. The native runner remains private. Project name is
 `infra`; service and integrated DNS label are `omnigent`. Admission must validate
 the effective merged service, including operator overrides, before activation.
+Integrated step 63 pins the coordinator's IPv4 address from inspected `edge`
+state, excluding Caddy's subnet-plus-two identity, the gateway, auxiliary
+reservations and other attached containers. A safe retained coordinator address
+is reused; a coordinator occupying Caddy's address is recreated with a free
+non-Caddy address. Overrides cannot restore dynamic allocation or change the
+admitted address. This does not recreate `edge`, change Caddy or reserve its
+address against unrelated dynamically addressed services. If Caddy is already
+down from a collision, restore it before the step's canonical-URL readiness
+check; step 63 deliberately never starts Caddy. Reboot acceptance remains an
+operator check.
+Step 63 publishes admitted root:admins `0660` same-name agent YAML files for
+`claude-native-ui`, `codex-native-ui` and `pi-native-ui`, mounted read-only in
+both Compose modes as each same-name directory's `config.yaml`.
+`OMNIGENT_BUILTIN_AGENT_DIRS` lists those three bundle directories;
+v0.27.0 materializes these after its native defaults and registers by directory name,
+overriding the same-name built-ins. New/default UI agents receive agent-level
+`web_search` (DuckDuckGo), `web_read` (Jina) and `web_fetch`. Existing/custom
+session bundles are not rewritten and may lack these tools; create a new session
+using a default UI agent to exercise the new bundle. Other agents are unchanged.
+The templates preserve upstream prompts, executors, spawn and caller-process
+filesystem fields; their Bash terminal uses the exact `native_shell_terminal_spec`
+shape. Host-bound runners replace that declaration with the host shell inventory.
+The mandatory server sandbox policy is unchanged. Redundant server-level tools
+remain, but are not relied on to attach tools to these agents.
+Offline template field checks and Compose admission do not prove registration or
+live tool execution: upstream skips invalid extra registrations without failing
+server startup. Health readiness alone does not qualify agent tool availability;
+operator acceptance must inspect the default agent bundles and exercise each tool.
+Recheck these v0.27.0 wrapper/schema assumptions when upgrading.
+
 No privileged container, host networking, Docker socket, unexpected mounts or
 networks are allowed. The inspected image runs as root inside the container;
 host protection and container capability restrictions are not an execution sandbox.
@@ -243,6 +273,22 @@ Step 63 also merges `web_search` (`search_provider: duckduckgo`), `web_read`
 No API keys are added. DuckDuckGo receives queries and Jina receives URLs;
 keyless services may rate-limit, and `web_fetch` may incur child-model usage.
 This verifies configuration output, not tool exposure in existing agent sessions.
+
+For 0.27.0, step 63 additionally applies the audited private runner native relay
+filter correction (`provision_native_web.py`). It exposes all three web builtins
+only when registered by the agent spec, preserving unrelated tools and excluding
+`sys_os_*`. Original and exact managed source hashes are admitted; foreign drift
+or another release refuses, with no relaxed adoption. Atomic source publication
+preserves mode; the normal runner activation receipt fingerprints the helper,
+including its patch bytes, and apply also checks reused private environments.
+No dispatch, mandatory server sandbox, provider/auth wiring or coordinator image
+is patched. The existing researcher inherits static harness/sandbox fields and
+the existing spawn/native launch path resolves session model and runner inference
+bindings; see [provider contract](provider-provisioning.md).
+Operator apply/restart is still required, followed by restarting existing native
+CLI/relay sessions or creating new sessions to rebuild their tool catalog. Offline
+schema/mocked-dispatch tests do not qualify live search/read services, child-model
+authentication, native provider compatibility or sandbox enforcement.
 
 ```yaml
 policies:

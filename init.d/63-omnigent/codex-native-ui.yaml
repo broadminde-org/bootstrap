@@ -1,0 +1,17 @@
+# v0.27.0 _materialize_codex_agent_spec(model=None), plus web tools.
+name: codex-native-ui
+spec_version: 1
+prompt: Codex is running in the session terminal. Web UI messages are forwarded into the same native Codex app-server thread.
+executor: {type: omnigent, config: {harness: codex-native}}
+spawn: true
+os_env: {type: caller_process, cwd: '.', sandbox: {type: none}}
+terminals:
+  bash:
+    command: bash
+    allow_cwd_override: true
+    os_env: {type: caller_process, cwd: '.', sandbox: {type: none}}
+tools:
+  builtins:
+    - {name: web_search, search_provider: duckduckgo}
+    - {name: web_read, read_provider: jina}
+    - {name: web_fetch}
