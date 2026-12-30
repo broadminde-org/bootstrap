@@ -15,15 +15,20 @@ then `omnigent`; 25 runs for `playwright OR omnigent`, requiring Docker whenever
 Omnigent is enabled. Caddy is conditional, not a standalone prerequisite. Disabling a
 capability skips provisioning, never uninstalls or stops existing components.
 
-`versions.omnigent` is one exact release for the coordinator and native runner
-package. With `omnigent.image` omitted, step 63 discovers the official `v<release>`
+Omitted `versions.omnigent` resolves the newest stable official release; an explicit
+exact pin is honored and recommended for reproducibility. One resolved exact release
+selects the coordinator and native runner package. With `omnigent.image` omitted,
+step 63 discovers the official `v<release>`
 index, selects exactly one matching Linux host-architecture manifest and verifies
 its existing release evidence before deploying its immutable digest. An optional
 `omnigent.image` override must name
 `ghcr.io/omnigent-ai/omnigent-server@sha256:<digest>` and pass the same checks.
 Invalid present overrides (including empty/null values) refuse rather than fall
-back. No `latest`, guessed digest, unpinned package upgrade or local build fallback
-is supported. The example leaves the override commented out.
+back. No guessed digest, independently unpinned runner upgrade or local build fallback
+is supported. The example leaves the override commented out. Resolution and
+subprocess failures must identify the failing operation with safe sanitized context,
+never secrets. Newest-stable selection does not waive compatibility or admission
+checks and must not silently fall back to a guessed or historical release.
 
 Preflight passes its admitted digest to activation, which revalidates that exact
 image rather than independently resolving another one. Without an explicit
@@ -32,7 +37,7 @@ changed release-tag evidence refuses rather than silently upgrading the image.
 New release pins resolve a new verified image. Registry SPDX remains publisher
 consistency evidence, not independently signed authenticity.
 
-The inspected official **amd64 0.27.0** manifest is
+The historically inspected official **amd64 0.27.0** manifest is
 `sha256:ef34f5d5ae11f10bb4d3f4913a8838a2e2a85b955416e4d4cfc933bb8b43271c`.
 Its publisher SPDX attestation associates it with tag `v0.27.0` and short source
 SHA `243ad3c`; the exact GitHub tag resolves independently to commit
@@ -150,6 +155,11 @@ fail. Step 15 validates and normalizes only uv's exact empty root-owned single-l
 lock, preserving its inode, and resolves minor aliases to canonical trees. Never
 repair foreign trees broadly or delete locks to force recovery.
 
+An exact Node pin may reuse a matching validated immutable installation without
+release-index access. Floating requests still resolve officially. Step 25 may
+discard validated abandoned bootstrap staging attempts, never completed runtimes;
+foreign, writable, linked or otherwise unsafe attempt state refuses recovery.
+
 Step 63 requires existing records and CPython 3.12+, installs neither runtime and
 never invokes another numbered step. Deploy-user steps 20/35, Ruff, nvm, profiles,
 projects and lockfiles stay unchanged. Runtime-only steps never restart services.
@@ -161,6 +171,35 @@ group, no supplementary groups, `0700` `/var/lib/omnigent-runner`, private
 `omnigent==<versions.omnigent>` package with explicit immutable uv/CPython, copy
 link mode, no Python downloads or force. Helpers are root-owned under
 `/usr/local/lib/bootstrap/omnigent`, with no repository/human-home dependency.
+Matching private exact-release environments must be validated and reused without
+upgrading transitive dependencies on every run. Fresh or changed selections may
+install; foreign, broken or incompatible retained environments refuse. Renderer
+change reporting uses normalized safe records, not arbitrary filenames or output.
+Reuse checks the owned exact uv receipt, copy link mode, entrypoint/internal link
+targets and an isolated CPython/package metadata probe. Before installation, the
+helper publishes service-owned `0600` `.omnigent-attempt.json`, binding the tool-root
+path/device/inode and selected Python/release. On ordinary retry, a matching marker
+admits a receipt-less partial tree only after ownership, mode, file/link and
+entrypoint checks. The tree is renamed to retained `.omnigent-interrupted-*`
+quarantine without executing its code, admitted stale entrypoint links are removed,
+and installation retries. The marker also permits reconciliation of those exact
+dangling links after interruption following quarantine. Unmarked, mismatched or
+unsafe partials refuse; a present uv receipt stays on strict completed-environment
+validation rather than the partial-recovery path. Quarantines are retained, not
+automatic cleanup targets.
+
+The attempt marker is service-owned admission evidence, not proof against
+replacement by that same service UID. Root-inode binding and tree checks do not
+establish full mount/bind-mount exclusion or atomic race protection. Completed
+release replacement/rollback retention is separate from partial recovery; do not
+infer that every prior same-runtime environment survives uv upgrade. These source
+boundaries require review and operator qualification, not stronger authenticity or
+rollback claims from fixtures.
+
+Service-phase reporting reduces `RESULT: changed ...` to `RESULT: changed`, admits
+only fixed result/harness records, and screens helper failures instead of replaying
+captured output. These source behaviors and local fixtures are not live recovery,
+unchanged-rerun or restart qualification; those remain operator-only checks.
 The native coordinator account, tooling and `omnigent.service` are obsolete and
 not part of the new launch path; retained legacy state is not automatically adopted.
 
@@ -427,8 +466,8 @@ UI access, sandbox enforcement, packet paths, idempotent rerun, reboot or rollba
 
 ## Shared Playwright
 
-Root `38-playwright` is the sole active shared owner of OS dependencies, exact
-`@playwright/test@1.66.1`, official `@playwright/mcp@0.0.88` and their matching
+Root `38-playwright` is the sole active shared owner of OS dependencies,
+`@playwright/test`, official `@playwright/mcp` and their matching
 Chromium, Firefox and WebKit revisions under `/opt/bootstrap/playwright`. The MCP
 package uses a different engine/revision set from the test CLI; do not deduplicate
 them or substitute project browsers. Root `06-playwright-deps.disabled` and user
@@ -458,7 +497,8 @@ orchestration, not real installation, browsers, kernel confinement or live calle
 
 ### Operator Opt-In And Ordering
 
-Operators, not agents, merge these exact entries into the runner-selected host
+Operators, not agents, merge the capability opt-in and optional reproducibility
+pins below into the runner-selected host
 config (`<hostname>.conf.yml` takes precedence over `bootstrap.conf.yml`), preserving
 all unrelated values and extras. Do not copy over an existing human config:
 
@@ -469,6 +509,28 @@ versions:
   playwright: "1.66.1"
   playwright_mcp: "0.0.88"
 ```
+
+Omitted version keys independently resolve the newest stable official npm release
+for each package; explicit exact pins are honored without a hardcoded pair restriction.
+The example pins are historical, not qualification of newer versions. Resolution
+and subprocess errors require contextual safe sanitized diagnostics, never secrets.
+Existing 0.27.0/offline evidence does not qualify newer releases or live behavior.
+
+Exact unchanged package selections can reuse authentic local selection/completion
+evidence without npm registry access. Local ownership, installed-content fingerprints,
+package/engine/browser identities and the matching Node/platform selection are
+still checked. Legacy completion evidence requires a registry-backed apply to
+publish the stronger receipt; consumers refuse it until migration. Legacy apply
+validates metadata without executing retained package code before registry/integrity
+admission. Fresh, changed and floating selections still resolve
+registry metadata; registry failure never authorizes adopting unknown packages.
+
+Apply reconciles bubblewrap and selected-engine OS dependencies even for completed
+releases. This apt reconciliation can require network despite npm-offline package
+reuse. Provenance-marked interrupted releases are retained in quarantine and rebuilt
+without executing partial installed code; unmarked legacy or tampered partials
+remain operator-review-only. Preserve quarantine/rollback trees for reviewed recovery;
+these changes do not make OS package mutations transactional.
 
 Omitted/false `playwright` skips provisioning, never uninstalls. It requires neither
 `dev`, Docker nor Omnigent. Root 25 runs for `playwright OR omnigent`; Omnigent still

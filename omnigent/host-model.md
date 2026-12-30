@@ -71,6 +71,13 @@ private `npm_config_prefix`. Root-owned helpers are installed at
 `/usr/local/lib/bootstrap/omnigent`. Only server input may contain admin seeds;
 runner transient `config/.bootstrap-input.json` contains provider configuration/values only.
 No service depends on the repository or human homes. Deploy-user tooling is unchanged.
+Step 63 reuses an owned exact-release uv environment only after receipt, link,
+runtime and installed-package validation; unchanged reuse does not upgrade its
+transitive dependencies. Matching service-owned bootstrap attempt provenance admits
+validated receipt-less interrupted trees to retained quarantine and ordinary retry,
+without executing partial code. Unmarked/unsafe partials or invalid completed
+environments refuse. Recovery boundaries and operator qualification are documented in
+[Linux deployment](linux-deployment.md#native-runner).
 
 Manual operator commands from repository root, after fresh/partial layout review,
 ownership/listener checks and coherent backups:
@@ -93,12 +100,13 @@ reset. Offline completion evidence is in the
 [shared-runtime plan](../.kilo/plans/1798355704094-omnigent-shared-runtime-migration.md);
 these operator requirements are not live qualification.
 
-Root `38-playwright` independently owns shared pinned CLI/MCP and browsers;
+Root `38-playwright` independently owns shared resolved CLI/MCP and browsers;
 `capabilities.playwright` requires neither `dev`, Docker nor Omnigent. With both
 consumers selected, run root `25 -> 38 -> 63`; 38 needs only an existing validated
 shared Node record and never integrates services. Project revisions and retained
 user packages/caches remain separate. See [shared Playwright rollout](linux-deployment.md#shared-playwright)
-for exact pins, synthetic non-root acceptance and accepted unsafe server-code and
+for optional exact reproducibility pins, independent newest-stable official npm
+defaults when omitted, synthetic non-root acceptance and accepted unsafe server-code and
 network exposure. With both capabilities enabled, explicit step 63 provisions the
 confined native HTTP service, dedicated internal Docker network, endpoint guard and
 read-only `playwright` registry catalog. Existing callers, human configs and agent

@@ -245,13 +245,28 @@ def boundary(command, args):
         ):
             (tool / "omnigent/interrupted").touch()
             sys.exit(1)
-        for target in (tool / "bin/omni", tool / "omnigent/bin/python"):
+        target = tool / "omnigent/bin/omni"
+        if not target.exists():
+            shutil.copyfile(Path(os.environ["TEST_BIN"]) / "python", target)
+            target.chmod(0o755)
+        for target, source in (
+            (tool / "bin/omni", tool / "omnigent/bin/omni"),
+            (tool / "omnigent/bin/python", Path(os.environ["OMNIGENT_PYTHON"])),
+        ):
             if not target.exists():
-                shutil.copyfile(Path(os.environ["TEST_BIN"]) / "python", target)
-                target.chmod(0o755)
+                target.symlink_to(source)
         receipt = tool / "omnigent/uv-receipt.toml"
+        (tool / "omnigent/pyvenv.cfg").write_text(
+            "include-system-site-packages = false\n"
+        )
         if not receipt.exists():
-            receipt.write_text('version = "0.27.0"\n')
+            receipt.write_text(
+                '[tool]\nrequirements = [{name = "omnigent", specifier = "==0.27.0"}]\n'
+                f'python = "{os.environ["OMNIGENT_PYTHON"]}"\n'
+                'entrypoints = [{name = "omni", from = "omnigent", '
+                f'install-path = "{tool / "bin/omni"}"}}]\n'
+                '[tool.options]\nlink-mode = "copy"\n'
+            )
         if not (tool / "omnigent/vendor").exists():
             shutil.copytree(
                 Path(os.environ["TEST_BIN"]) / "vendor", tool / "omnigent/vendor"
@@ -375,6 +390,26 @@ def helper_main(args):
     sys.argv = args
     module = load_helper(filename)
     log("helper", args)
+    if filename.name == "runner_environment.py":
+        # The fixture runtime is a dispatcher, not a real CPython venv.
+        probe = subprocess.CompletedProcess(
+            [],
+            0,
+            json.dumps(
+                [
+                    "0.27.0",
+                    os.environ["OMNIGENT_PYTHON"],
+                    "cpython",
+                    [3, 13, 18],
+                    str(Path(args[1]) / "omnigent"),
+                ]
+            ),
+            "",
+        )
+        with patch.object(module.subprocess, "run", return_value=probe):
+            install = module.prepare_install(Path(args[1]), Path(args[2]), args[3])
+        print("install" if install else "reuse")
+        return
     with contextlib.ExitStack() as stack:
         if filename.name == "provision_codex.py":
             assert args[1:] == [
@@ -588,7 +623,7 @@ assert sys.argv[1] in ("preflight", "apply")
 image = "ghcr.io/omnigent-ai/omnigent-server@sha256:" + "a" * 64
 expected = ["--bootstrap-conf", os.environ["BOOTSTRAP_CONFIG_FILE"]]
 if sys.argv[1] == "apply":
-    expected += ["--admitted-image", image]
+    expected += ["--admitted-image", image, "--admitted-release", "0.27.0"]
 assert sys.argv[2:] == expected
 with open(os.environ["TEST_LOG"], "a") as output:
     output.write(json.dumps({"event": "coordinator", "args": sys.argv[1:],
@@ -1031,6 +1066,16 @@ else:
         self.assertEqual(self.events("invite"), [])
         self.env.pop("INSTALL_FAIL")
         self.run_root()
+        self.assertEqual(
+            len(
+                list(
+                    (self.scratch / "omnigent-runner/tools/python-3.13.18").glob(
+                        ".omnigent-interrupted-*"
+                    )
+                )
+            ),
+            1,
+        )
         self.assertEqual(self.events("invite"), [])
         self.assertEqual(len(self.events("login")), 1)
 

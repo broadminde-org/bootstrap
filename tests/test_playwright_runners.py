@@ -165,8 +165,9 @@ class PlaywrightRunners(unittest.TestCase):
 
     def test_playwright_pins_preflight(self):
         cases = (
-            VALID.replace('"1.66.1"', '"latest"'),
-            VALID.replace('  playwright_mcp: "0.0.88"\n', ""),
+            VALID.replace('"1.66.1"', '"1.66.1-alpha"'),
+            VALID.replace('"1.66.1"', '"1.66"'),
+            VALID.replace('"1.66.1"', '"01.70.2"'),
             VALID + '  playwright: "1.66.1"\n',
         )
         for tier in ("root", "user"):
@@ -175,6 +176,20 @@ class PlaywrightRunners(unittest.TestCase):
                     self.assert_preflight_failure(
                         self.run_runner(tier, config=config), "ERROR:"
                     )
+
+    def test_missing_latest_and_exact_requests_pass_preflight(self):
+        for tier in ("root", "user"):
+            for config in (
+                "capabilities:\n  playwright: true\n",
+                VALID.replace('"1.66.1"', '"latest"'),
+                VALID.replace('  playwright_mcp: "0.0.88"\n', ""),
+                VALID.replace('"1.66.1"', '"1.70.2"'),
+            ):
+                with self.subTest(tier=tier, config=config):
+                    self.marker.write_text("")
+                    result = self.run_runner(tier, ("38",), config)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.marker.read_text(), f"{tier}:38-playwright\n")
 
     def test_playwright_only_selectors_without_python(self):
         cases = (

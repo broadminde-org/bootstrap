@@ -26,16 +26,76 @@ import release_contract
 import yaml
 
 
-def command(argv: list[str], environment: dict | None = None) -> str:
-    result = subprocess.run(
-        argv,
-        env=environment,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=True,
+class OperationError(RuntimeError):
+    """Fixed operation selector and screened subprocess failure."""
+
+    def __init__(self, operation: str, error: Exception):
+        self.operation = operation
+        self.reason = safe_reason(error)
+        super().__init__("Coordinator operation failed")
+
+
+def safe_reason(error: Exception) -> str:
+    """Only fixed reviewed reasons may cross the private diagnostic boundary."""
+    reasons = {
+        "versions.omnigent must be an exact X.Y.Z release string",
+        "Official latest release metadata is not a stable exact release",
+        "Configured release changed after preflight",
+        "Configured image changed after preflight",
+        "Registry content digest mismatch",
+        "Requested digest has no unique matching Linux platform",
+        "SPDX image release/source association mismatch",
+        "SPDX application package release mismatch",
+        "Missing or ambiguous official registry attestation",
+        "Unsafe coordinator ownership or mode",
+        "Unexpected coordinator permissions",
+        "Mode or canonical URL change requires reviewed migration",
+        "Existing human admin seed inputs are required",
+        "Coordinator did not become ready",
+        "Foreign coordinator container",
+        "Standalone port is occupied",
+        "Invalid Caddy mode",
+        "Required Caddy is unavailable",
+        "Invalid standalone port",
+    }
+    if type(error) is ValueError and str(error) in reasons:
+        return "INPUT_INVALID: " + str(error)
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "OPERATION_TIMEOUT: check daemon/helper availability before rerunning"
+    if isinstance(error, subprocess.CalledProcessError):
+        return f"OPERATION_FAILED: exit={error.returncode}; check daemon/helper availability and admitted state"
+    if isinstance(error, OSError):
+        return "IO_FAILED: check network availability, file access and installed prerequisites"
+    if isinstance(error, (ValueError, TypeError, KeyError)):
+        return "DATA_INVALID: check configuration schema and retained ownership/release evidence"
+    return (
+        "INTERNAL_FAILED: review the reported source location; private details withheld"
     )
+
+
+def command(argv: list[str], environment: dict | None = None) -> str:
+    try:
+        result = subprocess.run(
+            argv,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        # Only fixed selectors, never argv or captured Compose/helper output.
+        operation = "helper"
+        if argv[0] == "docker":
+            operation = (
+                "compose"
+                if len(argv) > 1 and argv[1] == "compose"
+                else "container-inspection"
+            )
+        elif argv[0] == "/usr/local/bin/caddy-route":
+            operation = "private-route"
+        raise OperationError(operation, error) from error
     return result.stdout
 
 
@@ -206,16 +266,25 @@ def shared_file(path: Path, *, runtime_data: bool = False) -> None:
         os.close(fd)
 
 
-def selection(configuration: dict, *, infra: Path = Path("/opt/infra")) -> dict:
+def selection(
+    configuration: dict,
+    *,
+    infra: Path = Path("/opt/infra"),
+    admitted_release: str | None = None,
+) -> dict:
     section = configuration.get("omnigent", {})
     versions = configuration.get("versions", {})
     if not isinstance(section, dict) or not isinstance(versions, dict):
         raise TypeError("Invalid coordinator configuration")
-    release, image = versions.get("omnigent"), section.get("image")
-    if not isinstance(release, str) or not re.fullmatch(
-        r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", release
-    ):
+    request, image = versions.get("omnigent"), section.get("image")
+    if "omnigent" in versions and request is None:
         raise ValueError("versions.omnigent must be an exact X.Y.Z release string")
+    if admitted_release is not None:
+        release = release_contract.resolve_release(admitted_release)
+        if request is not None and release_contract.resolve_release(request) != release:
+            raise ValueError("Configured release changed after preflight")
+    else:
+        release = release_contract.resolve_release(request)
     if "image" in section and (not isinstance(image, str) or not image):
         raise ValueError(
             "Omit omnigent.image for automatic resolution; overrides must be digest references"
@@ -457,10 +526,18 @@ def provision(
     infra: Path = Path("/opt/infra"),
     fragments: Path | None = None,
     admitted_image: str | None = None,
+    admitted_release: str | None = None,
 ) -> dict:
     fragments = fragments or Path(__file__).resolve().parent
     configuration = yaml.safe_load(bootstrap_conf.read_text())
-    selected = selection(configuration, infra=infra)
+    if (
+        apply
+        and admitted_image is not None
+        and admitted_release is None
+        and "omnigent" not in configuration.get("versions", {})
+    ):
+        raise ValueError("Configured release changed after preflight")
+    selected = selection(configuration, infra=infra, admitted_release=admitted_release)
     capabilities = configuration.get("capabilities", {})
     mcp_enabled = (
         capabilities.get("playwright") is True and capabilities.get("omnigent") is True
@@ -813,6 +890,7 @@ def main() -> None:
     parser.add_argument("action", choices=("preflight", "apply"))
     parser.add_argument("--bootstrap-conf", type=Path, required=True)
     parser.add_argument("--admitted-image")
+    parser.add_argument("--admitted-release")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.exit(
@@ -823,6 +901,7 @@ def main() -> None:
             args.bootstrap_conf,
             apply=args.action == "apply",
             admitted_image=args.admitted_image,
+            admitted_release=args.admitted_release,
         )
     except Exception as error:  # noqa: BLE001 -- screen all CLI failures.
         # Report code locations only, never exception text, locals or command output.
@@ -833,11 +912,14 @@ def main() -> None:
             if filename.parent == Path(__file__).resolve().parent:
                 locations.append(f"{filename.name}:{frame.tb_lineno}")
             frame = frame.tb_next
+        reason = safe_reason(error)
+        if type(error) is OperationError:
+            reason = f"operation={error.operation}; {error.reason}"
         parser.exit(
             1,
             "ERROR: Coordinator admission or activation failed "
             f"({type(error).__name__}; {' -> '.join(locations)}). "
-            "Exception details suppressed to protect secrets.\n",
+            f"{reason}. Exception details suppressed to protect secrets.\n",
         )
     print(json.dumps(selected, sort_keys=True))
 

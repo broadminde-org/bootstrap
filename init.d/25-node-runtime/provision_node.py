@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -208,7 +209,9 @@ def verify_install(install: Path, root: Path, version: str, arch: str) -> None:
         raise ValueError("Foreign or invalid Node installation provenance")
     for directory, dirs, files in os.walk(install, followlinks=False):
         for name in dirs + files:
-            runtime.validate_path(Path(directory) / name, root)
+            resolved = runtime.validate_path(Path(directory) / name, root)
+            if not resolved.is_relative_to(install):
+                raise ValueError("Node dependency escapes installation")
     node = install / "bin/node"
     if node.is_symlink() or not node.is_file() or not os.access(node, os.X_OK):
         raise ValueError("Invalid Node executable")
@@ -217,16 +220,155 @@ def verify_install(install: Path, root: Path, version: str, arch: str) -> None:
         runtime.validate_path(path, root)
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError("Missing Node package CLI")
-    result = subprocess.run(
-        [str(node), "--version"],
-        check=True,
-        capture_output=True,
-        text=True,
-        env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
-        timeout=30,
+    actual = runtime.actual_version(node, "node")
+    if actual != version:
+        raise ValueError(
+            f"Installed Node executable version mismatch at {node}: "
+            f"expected {version}, found {actual}"
+        )
+
+
+def mountpoints() -> set[Path]:
+    """Read kernel mount boundaries, including same-filesystem bind mounts."""
+    result = set()
+    identities = set()
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        if (
+            len(fields) < 10
+            or not fields[0].isdigit()
+            or not fields[1].isdigit()
+            or not re.fullmatch(r"[0-9]+:[0-9]+", fields[2])
+            or fields.count("-") != 1
+            or fields.index("-") < 6
+            or len(fields) != fields.index("-") + 4
+            or fields[0] in identities
+        ):
+            raise ValueError("Invalid Node cleanup mount evidence")
+        identities.add(fields[0])
+        # Field 4 is a filesystem root identity (e.g. nsfs net:[ID]), not
+        # necessarily a path. Field 5 is the canonical namespace mountpoint.
+        encoded = fields[4]
+        if re.search(r"\\(?!040|011|012|134)", encoded):
+            raise ValueError("Invalid Node cleanup mountpoint escape")
+        decoded = re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), encoded)
+        path = Path(decoded)
+        if not path.is_absolute() or str(path) != decoded or ".." in path.parts:
+            raise ValueError("Invalid Node cleanup mountpoint")
+        result.add(path)
+    if Path("/") not in result:
+        raise ValueError("Missing Node cleanup mount evidence")
+    return result
+
+
+def new_stage(store: Path) -> Path:
+    """Publish protected attempt identity before creating its staging directory."""
+    fd, name = tempfile.mkstemp(prefix=".node-attempt-", suffix=".json", dir=store)
+    receipt = Path(name)
+    stage = store / receipt.name.replace(".node-attempt-", ".node-stage-").removesuffix(
+        ".json"
     )
-    if result.stdout.strip() != f"v{version}":
-        raise ValueError("Installed Node executable version mismatch")
+    identity = os.fstat(fd)
+    stage_identity = None
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o644)
+            json.dump({"schema": 1, "stage": stage.name}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        stage.mkdir(mode=0o755)
+        stage_identity = stage.lstat()
+        stage.chmod(0o755)
+    except Exception:
+        # Only this still-owned attempt may remove an incomplete receipt;
+        # discovered malformed receipts remain inadmissible to clean_stages.
+        runtime.validate_path(store, store)
+        boundaries = mountpoints()
+        if receipt in boundaries or any(p.is_relative_to(stage) for p in boundaries):
+            raise ValueError("Mounted Node attempt creation state")
+        runtime._safe_entry(receipt, 0)
+        current = receipt.lstat()
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+            or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino)
+        ):
+            raise ValueError("Changed Node attempt creation receipt")
+        if stage_identity is not None:
+            runtime.validate_path(stage, store)
+            current_stage = stage.lstat()
+            if stage.is_symlink() or (
+                current_stage.st_dev,
+                current_stage.st_ino,
+            ) != (stage_identity.st_dev, stage_identity.st_ino):
+                raise ValueError("Changed Node attempt creation directory")
+            stage.rmdir()
+        receipt.unlink()
+        raise
+    return stage
+
+
+def clean_stages(store: Path, root: Path) -> None:
+    """Remove only validated abandoned staging trees under the install lock."""
+    runtime.validate_path(store, root)
+    stages = list(store.glob(".node-stage-*"))
+    receipts = list(store.glob(".node-attempt-*.json"))
+    admitted = set()
+    for receipt in receipts:
+        if runtime.validate_path(receipt, root) != receipt or receipt.is_symlink():
+            raise ValueError("Foreign Node attempt receipt")
+        info = receipt.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o644
+        ):
+            raise ValueError("Unsafe Node attempt receipt")
+        stage_name = receipt.name.replace(
+            ".node-attempt-", ".node-stage-"
+        ).removesuffix(".json")
+        fd = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError("Changed Node attempt receipt identity")
+            data = json.load(stream)
+        if (
+            data != {"schema": 1, "stage": stage_name}
+            or type(data.get("schema")) is not int
+        ):
+            raise ValueError("Invalid Node attempt receipt")
+        admitted.add(store / stage_name)
+    boundaries = mountpoints()
+    if any(boundary == receipt for boundary in boundaries for receipt in receipts):
+        raise ValueError("Mounted Node attempt receipt")
+    device = store.stat().st_dev
+    # Validate every entry before deleting anything; never follow staging links.
+    for stage in stages:
+        if stage not in admitted:
+            raise ValueError("Unmarked Node staging path; operator review required")
+        if any(boundary.is_relative_to(stage) for boundary in boundaries):
+            raise ValueError("Mounted Node staging tree")
+        if stage.is_symlink() or not stage.is_dir():
+            raise ValueError("Foreign Node staging path")
+        runtime.validate_path(stage, root)
+        if stage.stat().st_dev != device or stage.is_mount():
+            raise ValueError("Mounted Node staging path")
+        for directory, dirs, files in os.walk(stage, followlinks=False):
+            for name in dirs + files:
+                path = Path(directory) / name
+                runtime._safe_entry(path, 0, True)
+                info = path.lstat()
+                if info.st_dev != device or path.is_mount():
+                    raise ValueError("Mounted Node staging entry")
+                if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+                    raise ValueError("Linked Node staging file")
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("Safe Node staging cleanup is unavailable")
+    for stage in stages:
+        shutil.rmtree(stage)
+    for receipt in receipts:
+        receipt.unlink()
 
 
 def provision(request: str, root: Path = ROOT) -> dict:
@@ -264,34 +406,43 @@ def provision(request: str, root: Path = ROOT) -> dict:
         # A malformed/foreign selection must never be silently replaced.
         if (root / "node.json").exists() or (root / "node.json").is_symlink():
             runtime.validate_record(root, "node", "latest")
-        index = json.loads(download(BASE_URL + "index.json"))
-        version = select_version(index, request, arch)
         ensure_directory(root / "node")
+        exact = request != "latest" and len(runtime.version_tuple(request)) == 3
+        retained = root / "node" / f"v{request.removeprefix('v')}"
+        if exact and (retained.exists() or retained.is_symlink()):
+            version = request.removeprefix("v")
+            verify_install(retained, root, version, arch)
+        else:
+            index = json.loads(download(BASE_URL + "index.json"))
+            version = select_version(index, request, arch)
         install = root / "node" / f"v{version}"
+        clean_stages(root / "node", root)
         if not install.exists() and not install.is_symlink():
             filename = f"node-v{version}-linux-{arch}.tar.xz"
             url = BASE_URL + f"v{version}/"
             shasums = download(url + "SHASUMS256.txt")
             archive = download(url + filename)
             digest = checksum(shasums, filename, archive)
-            stage = Path(tempfile.mkdtemp(prefix=".node-stage-", dir=root / "node"))
-            stage.chmod(0o755)
-            extract(archive, stage, filename.removesuffix(".tar.xz"))
-            marker = stage / ".bootstrap-node.json"
-            marker.write_text(
-                json.dumps(
-                    {
-                        "schema": 1,
-                        "version": version,
-                        "architecture": arch,
-                        "sha256": digest,
-                    }
+            stage = new_stage(root / "node")
+            try:
+                extract(archive, stage, filename.removesuffix(".tar.xz"))
+                marker = stage / ".bootstrap-node.json"
+                marker.write_text(
+                    json.dumps(
+                        {
+                            "schema": 1,
+                            "version": version,
+                            "architecture": arch,
+                            "sha256": digest,
+                        }
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
-            marker.chmod(0o644)
-            verify_install(stage, root, version, arch)
-            stage.rename(install)
+                marker.chmod(0o644)
+                verify_install(stage, root, version, arch)
+                stage.rename(install)
+            finally:
+                clean_stages(root / "node", root)
         verify_install(install, root, version, arch)
         record = {
             "schema": 1,

@@ -1,6 +1,10 @@
 # Omnigent Declarative Provider Provisioning
 
-Disposition: active native-runner provider contract for pinned Omnigent **0.27.0**.
+Disposition: active native-runner provider contract. Retained parser/picker evidence
+is historical Omnigent **0.27.0** evidence, not qualification of newer releases.
+Omitted `versions.omnigent` resolves the newest stable official release; explicit
+exact pins are honored. One resolved release selects coordinator and runner; see
+[release admission](linux-deployment.md#release-and-ownership).
 The official coordinator container is provider-free/auth-only. All model providers,
 inference bindings and native Claude/Codex/Pi provisioning belong to
 `omnigent-runner`, not the coordinator or deploy user. Offline parsing/version
@@ -122,6 +126,16 @@ never invokes steps 15/25 or deploy-user 20/35. Only the locked native runner ow
 caches. Copy link mode, explicit managed CPython, no Python downloads and no force
 remain required. PATH selects private CLI/tool bins, immutable Node/uv, then system
 bins; `npm_config_prefix` is private. No coordinator native tools are provisioned.
+An unchanged exact-release private uv environment is reused only after owned
+receipt, copy-mode, link, runtime and installed-package validation, without
+upgrading transitive dependencies. Fresh or validated changed selections may
+install. A matching service-owned bootstrap attempt marker admits validated
+receipt-less interrupted trees to retained quarantine and ordinary retry without
+executing partial code. Unmarked/unsafe partials and invalid completed environments
+refuse. This bounded admission is not full mount/race authenticity or live recovery;
+see [Linux deployment](linux-deployment.md#native-runner).
+The service-phase caller normalizes renderer change records and allows only fixed
+result/harness output, rather than reporting arbitrary filenames or helper stdout.
 
 Codex uses Omnigent's `harness_cli_installed('openai')` and
 `try_install_harness_cli('openai')` APIs, retaining compatible private-prefix installs

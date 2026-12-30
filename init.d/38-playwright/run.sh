@@ -13,5 +13,5 @@ if ! step_requires_caps "$STEP_DIR"; then
   exit 0
 fi
 exec /usr/bin/python3 -I "$STEP_DIR/playwright.py" apply \
-  --playwright "$(get_pinned_version playwright '')" \
-  --mcp "$(get_pinned_version playwright_mcp '')"
+  --playwright "$(get_pinned_version playwright latest)" \
+  --mcp "$(get_pinned_version playwright_mcp latest)"

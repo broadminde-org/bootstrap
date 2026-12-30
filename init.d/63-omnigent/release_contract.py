@@ -27,6 +27,38 @@ LIMIT = 16 * 1024 * 1024
 Fetch = Callable[[str, dict[str, str]], bytes]
 
 
+def resolve_release(request: str | None, *, fetch: Fetch | None = None) -> str:
+    """Resolve an omitted pin from official stable metadata, without fallback."""
+    if request is not None:
+        if not isinstance(request, str) or not re.fullmatch(
+            r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", request
+        ):
+            raise ValueError("versions.omnigent must be an exact X.Y.Z release string")
+        return request
+    metadata = checked_json(
+        (fetch or http_read)(
+            GITHUB + "/releases/latest",
+            {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "bootstrap-release-admission",
+            },
+        )
+    )
+    tag = metadata.get("tag_name")
+    if (
+        metadata.get("draft") is not False
+        or metadata.get("prerelease") is not False
+        or not isinstance(tag, str)
+        or not re.fullmatch(
+            r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag
+        )
+    ):
+        raise ValueError(
+            "Official latest release metadata is not a stable exact release"
+        )
+    return tag[1:]
+
+
 def http_read(url: str, headers: dict[str, str]) -> bytes:
     """Bound an HTTPS read; never consult Docker or local credential stores."""
     request = urllib.request.Request(url, headers=headers)

@@ -101,11 +101,17 @@ class OmnigentCapabilities(unittest.TestCase):
             "capabilities:\n  playwright: true\nversions:\n"
             '  playwright: "1.66.1"\n  playwright_mcp: "0.0.88"\n'
         )
-        self.assertEqual(self.check_config(valid).returncode, 0)
-        invalid = [
+        for content in (
+            valid,
             valid.replace('"1.66.1"', "latest"),
-            valid + '  playwright: "1.66.1"\n',
             valid.replace('  playwright_mcp: "0.0.88"\n', ""),
+            "capabilities:\n  playwright: true\n",
+        ):
+            with self.subTest(content=content):
+                self.assertEqual(self.check_config(content).returncode, 0)
+        invalid = [
+            valid.replace('"1.66.1"', '"1.66"'),
+            valid + '  playwright: "1.66.1"\n',
             valid.replace("playwright: true", "playwright: yes"),
             valid.replace("playwright: true", "unknown: true"),
             valid.replace(

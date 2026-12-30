@@ -21,24 +21,13 @@ from pathlib import Path
 
 ROOT = Path("/opt/bootstrap/playwright")
 RUNTIMES = Path("/opt/bootstrap/runtimes")
-PINS = {"cli": "1.66.1", "mcp": "0.0.88"}
-ENGINES = {"cli": "1.66.1", "mcp": "1.67.0-alpha-2026-12-17"}
-REVISIONS = {
-    "cli": {
-        "chromium": "1260",
-        "chromium-headless-shell": "1260",
-        "firefox": "1589",
-        "webkit": "2413",
-        "ffmpeg": "1013",
-    },
-    "mcp": {
-        "chromium": "1259",
-        "chromium-headless-shell": "1259",
-        "firefox": "1588",
-        "webkit": "2412",
-        "ffmpeg": "1013",
-    },
-}
+PACKAGES = {"cli": "@playwright/test", "mcp": "@playwright/mcp"}
+SEMVER = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 BROWSERS = ("chromium", "firefox", "webkit")
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
@@ -112,16 +101,130 @@ def clean_env(node: Path, home: Path, browsers: Path) -> dict:
 
 
 def execute(args: list, env: dict, capture: bool = False) -> str:
-    result = subprocess.run(
-        [str(a) for a in args],
-        check=True,
-        env=env,
-        close_fds=True,
-        stdout=subprocess.PIPE if capture else sys.stderr,
-        text=True,
-        timeout=1800,
-    )
+    try:
+        result = subprocess.run(
+            [str(a) for a in args],
+            check=True,
+            env=env,
+            close_fds=True,
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        # Never report argv or caller environment; screen captured diagnostics.
+        detail = " ".join(
+            sanitized(stream)
+            for stream in (getattr(exc, "output", ""), getattr(exc, "stderr", ""))
+            if stream
+        )[:4000]
+        operation = next(
+            (str(a) for a in args if str(a) in {"view", "install", "install-deps"}),
+            "package probe",
+        )
+        raise ValueError(
+            f"{Path(str(args[0])).name} {operation} failed "
+            f"(status {getattr(exc, 'returncode', 'timeout')}): {detail}"
+        ) from exc
+    if result.stderr:
+        print(sanitized(result.stderr), file=sys.stderr)
+    if not capture and result.stdout:
+        print(sanitized(result.stdout), file=sys.stderr)
     return result.stdout if capture else ""
+
+
+def sanitized(value: str) -> str:
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    value = re.sub(
+        r"(?im)((?:proxy[-_])?authorization|(?:set[-_])?cookie|"
+        r"(?:x[-_])?api[-_]?key|token|password|secret)[^\s:=]*\s*[:=][^\r\n]*",
+        r"\1=[REDACTED]",
+        value,
+    )
+    value = re.sub(r"https?://[^\s]+", "[URL]", value)
+    value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value)
+    return " ".join(value.split())[:2000]
+
+
+def valid_version(value: str, stable: bool = False) -> bool:
+    match = SEMVER.fullmatch(value) if isinstance(value, str) else None
+    return bool(match and (not stable or match.group(4) is None))
+
+
+def registry_package(node: Path, npm: Path, env: dict, name: str, request: str) -> dict:
+    if not re.fullmatch(r"(?:@[a-z0-9._-]+/)?[a-z0-9._-]+", name):
+        raise ValueError("invalid registry package name")
+    if request != "latest" and not valid_version(request):
+        raise ValueError(f"invalid registry version request for {name}")
+    try:
+        if request == "latest":
+            versions = json.loads(
+                execute([node, npm, "view", name, "versions", "--json"], env, True)
+            )
+            if not isinstance(versions, list) or not versions:
+                raise ValueError("missing official release index")
+            stable = []
+            for version in versions:
+                if not valid_version(version):
+                    raise ValueError("malformed official release index")
+                if valid_version(version, stable=True):
+                    stable.append(version)
+            if not stable:
+                raise ValueError("no stable official package release")
+            request = max(
+                stable, key=lambda v: tuple(map(int, v.split("+")[0].split(".")))
+            )
+        data = json.loads(
+            execute([node, npm, "view", f"{name}@{request}", "--json"], env, True)
+        )
+        version = data["version"]
+        if data["name"] != name or not valid_version(version):
+            raise ValueError("invalid package identity")
+        if request != "latest" and version != request:
+            raise ValueError("registry version mismatch")
+        dist = data["dist"]
+        if not re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", dist["integrity"]):
+            raise ValueError("missing SHA512 integrity")
+        if not dist["tarball"].startswith("https://registry.npmjs.org/"):
+            raise ValueError("nonofficial tarball")
+        return data
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(
+            f"official registry {name}@{request}: {sanitized(str(exc))}"
+        ) from exc
+
+
+def verify_install(
+    release: Path, node: Path, npm: Path, env: dict, selected: dict
+) -> None:
+    lock = json.loads((release / "package-lock.json").read_text())
+    packages = lock["packages"]
+    for location, entry in packages.items():
+        if not location:
+            continue
+        if not location.startswith("node_modules/") or entry.get("link"):
+            raise ValueError("unsupported npm lock identity")
+        if not (release / location).resolve(strict=True).is_relative_to(release):
+            raise ValueError("npm lock package escaped release")
+        name = location.rsplit("node_modules/", 1)[1]
+        data = registry_package(node, npm, env, name, entry["version"])
+        if (
+            entry["version"] != data["version"]
+            or entry.get("integrity") != data["dist"]["integrity"]
+            or entry.get("resolved") != data["dist"]["tarball"]
+        ):
+            raise ValueError(f"registry integrity mismatch for {name}")
+        actual = json.loads((release / location / "package.json").read_text())
+        if actual.get("name") != name or actual.get("version") != data["version"]:
+            raise ValueError(f"installed package identity mismatch for {name}")
+        for field in ("engines", "dependencies"):
+            if actual.get(field, {}) != data.get(field, {}):
+                raise ValueError(f"installed {field} mismatch for {name}")
+        if name == selected["name"] and actual["version"] != selected["version"]:
+            raise ValueError("selected package mismatch")
+    if f"node_modules/{selected['name']}" not in packages:
+        raise ValueError("selected package missing from integrity lock")
 
 
 def host_platform() -> str:
@@ -146,26 +249,35 @@ def engine_data(release: Path, kind: str, node: Path, env: dict) -> dict:
     prefix = release / "node_modules"
     package = prefix / ("@playwright/test" if kind == "cli" else "@playwright/mcp")
     metadata = json.loads((package / "package.json").read_text())
-    if metadata["version"] != PINS[kind]:
-        raise ValueError("package version mismatch")
+    if metadata.get("name") != PACKAGES[kind] or not valid_version(
+        metadata["version"], stable=True
+    ):
+        raise ValueError("package identity/version mismatch")
     # Resolve with Node's own package algorithm; MCP and stable are never deduplicated.
     script = "console.log(require.resolve('playwright-core/package.json',{paths:[process.argv[1]]}))"
     core = Path(execute([node, "-e", script, package], env, True).strip()).parent
     if not core.is_relative_to(release):
         raise ValueError("engine escaped release")
-    if json.loads((core / "package.json").read_text())["version"] != ENGINES[kind]:
-        raise ValueError("actual engine does not match verified exact engine")
+    engine = json.loads((core / "package.json").read_text())
+    if engine.get("name") != "playwright-core" or not valid_version(engine["version"]):
+        raise ValueError("invalid engine identity")
     manifest = json.loads((core / "browsers.json").read_text())["browsers"]
     revisions = {b["name"]: b["revision"] for b in manifest}
-    for browser, revision in REVISIONS[kind].items():
-        if revisions.get(browser) != revision:
-            raise ValueError(f"unexpected {browser} revision")
+    if len(revisions) != len(manifest) or any(
+        not isinstance(r, str) or not re.fullmatch(r"[0-9]+", r)
+        for r in revisions.values()
+    ):
+        raise ValueError("invalid browser revision metadata")
+    if not set(BROWSERS).issubset(revisions):
+        raise ValueError("missing browser metadata")
     # Registry validates actual platform-specific paths, including WebKit overrides.
     script = (
         "const p=require(process.argv[1]); console.log(JSON.stringify(Object.fromEntries("
         "['chromium','firefox','webkit'].map(n=>[n,p[n].executablePath()])))));"
     )
     executables = json.loads(execute([node, "-e", script, core], env, True))
+    if set(executables) != set(BROWSERS):
+        raise ValueError("incomplete executable metadata")
     installed_revisions = {}
     for browser, executable in executables.items():
         path = Path(executable)
@@ -178,14 +290,21 @@ def engine_data(release: Path, kind: str, node: Path, env: dict) -> dict:
         match = re.fullmatch(browser + r"-([0-9]+)", directory)
         if not match:
             raise ValueError("browser executable lacks actual revision identity")
+        browser_data = next(b for b in manifest if b["name"] == browser)
+        admitted = {
+            browser_data["revision"],
+            *browser_data.get("revisionOverrides", {}).values(),
+        }
+        if match[1] not in admitted:
+            raise ValueError("installed browser differs from engine revision metadata")
         installed_revisions[browser] = match[1]
     return {
         "release": str(release),
         "package": str(package),
         "core": str(core),
         "version": metadata["version"],
-        "engine": ENGINES[kind],
-        "revisions": {b: revisions[b] for b in REVISIONS[kind]},
+        "engine": engine["version"],
+        "revisions": revisions,
         "installed_revisions": installed_revisions,
         "executables": executables,
         "entrypoint": str(package / "cli.js"),
@@ -211,7 +330,7 @@ def atomic(path: Path, content: bytes, mode: int = 0o644) -> None:
         os.close(fd)
 
 
-def validate_selection(record: dict) -> dict:
+def validate_selection(record: dict, *, for_apply: bool = False) -> dict:
     if set(record) != {"schema", "node", "platform", "cli", "mcp", "launcher"}:
         raise ValueError("invalid selection fields")
     if (
@@ -233,8 +352,19 @@ def validate_selection(record: dict) -> dict:
         ):
             raise ValueError("invalid release identity")
         check(release, tree=True)
+        evidence = completion(release)
+        if evidence is None and not for_apply:
+            raise ValueError("legacy release requires operator step 38 revalidation")
+        if evidence and evidence["identity"] != {
+            "kind": kind,
+            "version": data["version"],
+            "node": {key: record["node"][key] for key in ("version", "node_bin")},
+            "platform": record["platform"],
+        }:
+            raise ValueError("release completion provenance mismatch")
         env = clean_env(node, release / "apply-home", release / "browsers")
-        if engine_data(release, kind, node, env) != data:
+        # Apply admits legacy packages through the registry before any engine probe.
+        if not for_apply and engine_data(release, kind, node, env) != data:
             raise ValueError("selection does not match actual package/browser identity")
         check(Path(data["entrypoint"]))
     launcher = Path(record["launcher"]["root"])
@@ -253,19 +383,58 @@ def validate_selection(record: dict) -> dict:
     return record
 
 
-def selection() -> dict:
+def selection(*, for_apply: bool = False) -> dict:
     path = check(ROOT / "selection.json")
     if stat.S_IMODE(path.stat().st_mode) != 0o644:
         raise ValueError("selection must be 0644")
-    return validate_selection(json.loads(path.read_text()))
+    return validate_selection(json.loads(path.read_text()), for_apply=for_apply)
 
 
-def apply(playwright_pin: str, mcp_pin: str) -> None:
+def release_hashes(release: Path) -> dict:
+    """Fingerprint immutable installed content, not installer caches or receipts."""
+    check(release, tree=True)
+    hashes = {}
+    for path in sorted(release.rglob("*")):
+        relative = path.relative_to(release)
+        if relative.parts[0] in {"apply-home", ".complete", ".intent"}:
+            continue
+        if path.is_symlink():
+            target = path.resolve(strict=True)
+            if not target.is_relative_to(release) or target.relative_to(release).parts[
+                0
+            ] in {"apply-home", ".complete", ".intent"}:
+                raise ValueError("immutable release link targets excluded content")
+            hashes[str(relative)] = {"link": os.readlink(path)}
+        elif path.is_file():
+            hashes[str(relative)] = {
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "mode": stat.S_IMODE(path.stat().st_mode),
+            }
+    return hashes
+
+
+def completion(release: Path) -> dict | None:
+    path = check(release / ".complete")
+    content = path.read_text()
+    if content == "1\n":
+        return None  # Legacy evidence needs registry revalidation before reuse.
+    record = json.loads(content)
+    if set(record) != {"schema", "identity", "hashes"} or record["schema"] != 1:
+        raise ValueError("invalid release completion evidence")
+    if record["hashes"] != release_hashes(release):
+        raise ValueError("release completion integrity mismatch")
+    return record
+
+
+def apply(playwright_pin: str = "latest", mcp_pin: str = "latest") -> None:
     if os.geteuid() != 0:
         raise ValueError("apply requires operator root invocation")
     os.umask(0o022)
-    if (playwright_pin, mcp_pin) != (PINS["cli"], PINS["mcp"]):
-        raise ValueError("only reviewed exact pins 1.66.1/0.0.88 are admitted")
+    requests = {"cli": playwright_pin, "mcp": mcp_pin}
+    if any(
+        p != "latest" and not valid_version(p, stable=True) for p in requests.values()
+    ):
+        raise ValueError("Playwright requires latest or exact pins")
     actual_platform = host_platform()
     try:
         node_record = runtime.validate_record(RUNTIMES, "node", "latest")
@@ -288,25 +457,71 @@ def apply(playwright_pin: str, mcp_pin: str) -> None:
     ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
     check(ROOT)
     with runtime.component_lock(ROOT, "apply"):
-        previous = selection() if (ROOT / "selection.json").exists() else None
+        previous = (
+            selection(for_apply=True) if (ROOT / "selection.json").exists() else None
+        )
         for name in ("releases", "launchers"):
             (ROOT / name).mkdir(mode=0o755, exist_ok=True)
             check(ROOT / name)
         data = {}
         for kind in ("cli", "mcp"):
+            env = clean_env(node, ROOT, ROOT / "browsers")
+            retained = previous and previous[kind]
+            local = None
+            if (
+                retained
+                and requests[kind] != "latest"
+                and requests[kind] == retained["version"]
+                and previous["node"] == node_record
+                and previous["platform"] == actual_platform
+            ):
+                local = completion(Path(retained["release"]))
+            selected = (
+                {"name": PACKAGES[kind], "version": requests[kind]}
+                if local
+                else registry_package(node, npm, env, PACKAGES[kind], requests[kind])
+            )
+            if not valid_version(selected["version"], stable=True):
+                raise ValueError(
+                    f"official registry {PACKAGES[kind]}: prerelease selection refused"
+                )
             release = (
                 ROOT
                 / "releases"
-                / f"{kind}-{PINS[kind]}-node-{node_record['version']}-{actual_platform}"
+                / f"{kind}-{selected['version']}-node-{node_record['version']}-{actual_platform}"
             )
-            if release.exists():
+            identity = {
+                "kind": kind,
+                "version": selected["version"],
+                "node": {key: node_record[key] for key in ("version", "node_bin")},
+                "platform": actual_platform,
+            }
+            if local and local["identity"] != identity:
+                raise ValueError("release completion provenance mismatch")
+            if release.exists() or release.is_symlink():
                 check(release, tree=True)
                 if not (release / ".complete").is_file():
-                    raise ValueError(
-                        f"incomplete retained release; operator review required: {release}"
+                    intent = release / ".intent"
+                    if (
+                        not intent.exists()
+                        or json.loads(check(intent).read_text()) != identity
+                    ):
+                        raise ValueError(
+                            "incomplete retained release lacks authentic provenance"
+                        )
+                    # Preserve interrupted trees for review; never execute their code.
+                    quarantine = Path(
+                        tempfile.mkdtemp(prefix=".interrupted-", dir=release.parent)
                     )
-            else:
-                release.mkdir(mode=0o755)
+                    os.rename(release, quarantine / release.name)
+            fresh = not release.exists()
+            if fresh:
+                staging = Path(tempfile.mkdtemp(prefix=".prepare-", dir=release.parent))
+                staging.chmod(0o755)
+                atomic(
+                    staging / ".intent", json.dumps(identity, sort_keys=True).encode()
+                )
+                os.rename(staging, release)
                 home = release / "apply-home"
                 home.mkdir(mode=0o755)
                 (home / "tmp").mkdir(mode=0o755)
@@ -325,7 +540,8 @@ def apply(playwright_pin: str, mcp_pin: str) -> None:
                         "--no-audit",
                         "--no-fund",
                         "--save-exact",
-                        f"{package}@{PINS[kind]}",
+                        "--engine-strict",
+                        f"{package}@{selected['version']}",
                     ],
                     env,
                 )
@@ -338,12 +554,9 @@ def apply(playwright_pin: str, mcp_pin: str) -> None:
                 ).parent
                 if not core.is_relative_to(release):
                     raise ValueError("foreign engine")
-                if (
-                    json.loads((core / "package.json").read_text())["version"]
-                    != ENGINES[kind]
-                ):
-                    raise ValueError("unreviewed engine dependency")
+                verify_install(release, node, npm, env, selected)
                 check(release, tree=True)
+                release_hashes(release)
                 # No fallback platforms; upstream dependency ownership is per engine.
                 execute(["/usr/bin/apt-get", "install", "-y", "bubblewrap"], env)
                 execute([node, core / "cli.js", "install-deps", *BROWSERS], env)
@@ -352,9 +565,41 @@ def apply(playwright_pin: str, mcp_pin: str) -> None:
                     [node, core / "cli.js", "install", "--no-remove", *BROWSERS], env
                 )
                 check(release, tree=True)
-                atomic(release / ".complete", b"1\n")
             env = clean_env(node, release / "apply-home", release / "browsers")
+            if not local:
+                if (release / ".complete").exists():
+                    evidence = completion(release)
+                    if evidence and evidence["identity"] != identity:
+                        raise ValueError("release completion provenance mismatch")
+                verify_install(release, node, npm, env, selected)
+            release_hashes(release)
             data[kind] = engine_data(release, kind, node, env)
+            # Presence of a completed release does not prove host dependencies remain.
+            if not fresh:
+                execute(["/usr/bin/apt-get", "install", "-y", "bubblewrap"], env)
+                execute(
+                    [
+                        node,
+                        Path(data[kind]["core"]) / "cli.js",
+                        "install-deps",
+                        *BROWSERS,
+                    ],
+                    env,
+                )
+            atomic(
+                release / ".complete",
+                (
+                    json.dumps(
+                        {
+                            "schema": 1,
+                            "identity": identity,
+                            "hashes": release_hashes(release),
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                ).encode(),
+            )
         sources = {
             "playwright.py": HERE / "playwright.py",
             "runtime.py": HERE.parent / "lib/runtime.py",
@@ -648,7 +893,7 @@ def launch(kind: str, arguments: list[str]) -> int:
         print(json.dumps(record, indent=2, sort_keys=True))
         return 0
     if kind != "mcp-http" and arguments == ["--version"]:
-        print(PINS[kind])
+        print(record[kind]["version"])
         return 0
     if kind == "cli" and arguments and arguments[0] in {"test", "--help"}:
         # Native project tests intentionally run as the caller, not inside MCP's
@@ -740,8 +985,8 @@ def main() -> int:
             return launch(sys.argv[1], sys.argv[2:])
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("command", choices=["apply"])
-        parser.add_argument("--playwright", required=True)
-        parser.add_argument("--mcp", required=True)
+        parser.add_argument("--playwright", default="latest")
+        parser.add_argument("--mcp", default="latest")
         args = parser.parse_args()
         apply(args.playwright, args.mcp)
         return 0
@@ -752,7 +997,7 @@ def main() -> int:
         TypeError,
         subprocess.SubprocessError,
     ) as exc:
-        print(f"Shared Playwright refused: {exc}", file=sys.stderr)
+        print(f"Shared Playwright refused: {sanitized(str(exc))}", file=sys.stderr)
         return 1
 
 

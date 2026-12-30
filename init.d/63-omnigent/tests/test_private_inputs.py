@@ -23,6 +23,74 @@ import render_config as renderer
 
 
 class PrivateInputTests(unittest.TestCase):
+    def test_private_failure_reasons_are_actionable_and_screened(self):
+        self.assertIn(
+            "PRIVATE_OWNERSHIP",
+            inputs.safe_input_reason(
+                inputs.InputError(
+                    "Private input must be service-owned non-linked 0600."
+                )
+            ),
+        )
+        self.assertIn(
+            "PRIVATE_INFERENCE",
+            inputs.safe_input_reason(
+                inputs.InputError("Invalid private inference model allowlist.")
+            ),
+        )
+        for error in (
+            ValueError("synthetic-secret"),
+            OSError("synthetic-secret"),
+            inputs.InputError("synthetic-secret"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.assertNotIn("synthetic-secret", inputs.safe_input_reason(error))
+
+    def test_captured_helper_failure_emits_only_safe_operation_reason(self):
+        script = (STEP / "user-run.sh").read_text()
+        function = script.split("helper_failed() {", 1)[1].split(
+            "\nhelper_records()", 1
+        )[0]
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'die() { printf "%s\\n" "$*" >&2; exit 1; }; '
+                + "helper_failed() {"
+                + function
+                + '\nhelper_failed provider-render 42 "synthetic-secret PRIVATE_INFERENCE"',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "operation=provider-render exit=42 reason=INPUT_REVIEW", result.stderr
+        )
+        self.assertNotIn("synthetic-secret", result.stdout + result.stderr)
+
+    def test_success_helper_records_discard_both_stream_secrets(self):
+        script = (STEP / "user-run.sh").read_text()
+        function = script.split("helper_records() {", 1)[1].split("\nsafe_path()", 1)[0]
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "helper_records() {"
+                + function
+                + '\noutput="$( { printf "RESULT: changed config.yaml env .bootstrap-providers\\nstdout-secret\\nHARNESS_READY: pi\\n"; '
+                'printf "stderr-secret\\nHARNESS_READY: pi secret\\n" >&2; } 2>&1)"\n'
+                'helper_records "$output"',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "RESULT: changed\nHARNESS_READY: pi\n")
+        self.assertNotIn("secret", result.stdout + result.stderr)
+
     def setUp(self):
         scratch = Path.home() / ".tmpdir"
         self.root = Path(tempfile.mkdtemp(prefix="private-inputs-", dir=scratch))
@@ -314,8 +382,11 @@ class PrivateInputTests(unittest.TestCase):
         ]
         with (
             patch("sys.argv", argv),
-            patch.object(renderer, "load_server_policy",
-                         side_effect=AssertionError("runner loaded server fragment")),
+            patch.object(
+                renderer,
+                "load_server_policy",
+                side_effect=AssertionError("runner loaded server fragment"),
+            ),
             patch.dict(
                 os.environ,
                 {
@@ -338,17 +409,30 @@ class PrivateInputTests(unittest.TestCase):
     def test_server_snapshot_enforces_sandbox_even_without_admin_seed(self):
         self.write()
         directory = self.paths[0].parent
-        argv = ["render_config.py", "--service-input", str(self.paths[0]),
-                "--config", str(directory / "config.yaml"),
-                "--env-file", str(directory / "env"),
-                "--state", str(directory / "state"), "--no-admin-seed"]
+        argv = [
+            "render_config.py",
+            "--service-input",
+            str(self.paths[0]),
+            "--config",
+            str(directory / "config.yaml"),
+            "--env-file",
+            str(directory / "env"),
+            "--state",
+            str(directory / "state"),
+            "--no-admin-seed",
+        ]
         with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
             renderer.main()
         rendered = yaml.safe_load((directory / "config.yaml").read_text())
         self.assertEqual(
             rendered["policies"][renderer.SANDBOX_POLICY_NAME]["function"]["arguments"],
-            {"sandbox_type": "linux_bwrap", "allow_network": True,
-             "write_paths": ["."], "read_paths": [], "env_passthrough": []},
+            {
+                "sandbox_type": "linux_bwrap",
+                "allow_network": True,
+                "write_paths": ["."],
+                "read_paths": [],
+                "env_passthrough": [],
+            },
         )
         self.assertNotIn("ADMIN", (directory / "env").read_text())
 
@@ -357,22 +441,50 @@ class PrivateInputTests(unittest.TestCase):
         handoff.touch(mode=0o600)
         metadata = handoff.stat()
         inode = f"{metadata.st_dev}:{metadata.st_ino}"
-        result = subprocess.run([
-            "/usr/bin/python3", str(STEP / "project_inputs.py"), "--check",
-            "--bootstrap-conf", str(self.conf), "--enrollment-output", str(handoff),
-            "--enrollment-inode", inode,
-        ], capture_output=True, text=True, env={}, check=False)
+        result = subprocess.run(
+            [
+                "/usr/bin/python3",
+                str(STEP / "project_inputs.py"),
+                "--check",
+                "--bootstrap-conf",
+                str(self.conf),
+                "--enrollment-output",
+                str(handoff),
+                "--enrollment-inode",
+                inode,
+            ],
+            capture_output=True,
+            text=True,
+            env={},
+            check=False,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
-        self.assertEqual(json.loads(handoff.read_text()), {
-            "username": "synthetic-admin", "password": "synthetic-password",
-        })
+        self.assertEqual(
+            json.loads(handoff.read_text()),
+            {
+                "username": "synthetic-admin",
+                "password": "synthetic-password",
+            },
+        )
         original = handoff.read_bytes()
-        mismatch = subprocess.run([
-            "/usr/bin/python3", str(STEP / "project_inputs.py"), "--check",
-            "--bootstrap-conf", str(self.conf), "--enrollment-output", str(handoff),
-            "--enrollment-inode", "0:0",
-        ], capture_output=True, text=True, env={}, check=False)
+        mismatch = subprocess.run(
+            [
+                "/usr/bin/python3",
+                str(STEP / "project_inputs.py"),
+                "--check",
+                "--bootstrap-conf",
+                str(self.conf),
+                "--enrollment-output",
+                str(handoff),
+                "--enrollment-inode",
+                "0:0",
+            ],
+            capture_output=True,
+            text=True,
+            env={},
+            check=False,
+        )
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertEqual(handoff.read_bytes(), original)
         self.assertNotIn("synthetic-password", mismatch.stdout + mismatch.stderr)
@@ -380,11 +492,23 @@ class PrivateInputTests(unittest.TestCase):
         self.assertNotIn("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", runner["environment"])
         self.assertNotIn("synthetic-password", self.env_paths[1].read_text())
         handoff.chmod(0o644)
-        refused = subprocess.run([
-            "/usr/bin/python3", str(STEP / "project_inputs.py"), "--check",
-            "--bootstrap-conf", str(self.conf), "--enrollment-output", str(handoff),
-            "--enrollment-inode", inode,
-        ], capture_output=True, text=True, env={}, check=False)
+        refused = subprocess.run(
+            [
+                "/usr/bin/python3",
+                str(STEP / "project_inputs.py"),
+                "--check",
+                "--bootstrap-conf",
+                str(self.conf),
+                "--enrollment-output",
+                str(handoff),
+                "--enrollment-inode",
+                inode,
+            ],
+            capture_output=True,
+            text=True,
+            env={},
+            check=False,
+        )
         self.assertNotEqual(refused.returncode, 0)
         self.assertNotIn("synthetic-password", refused.stdout + refused.stderr)
 

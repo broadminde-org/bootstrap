@@ -245,6 +245,277 @@ class NodeRuntimeTests(unittest.TestCase):
         self.assertEqual(self.downloads, [node.BASE_URL + "index.json"])
         self.assertTrue(old.is_dir())
 
+    def test_exact_retained_install_is_offline_and_updates_request(self):
+        node.provision("latest", self.root)
+        install = self.root / "node/v22.9.1"
+        marker = (install / ".bootstrap-node.json").read_bytes()
+        inode = install.stat().st_ino
+        with patch.object(node, "download", side_effect=AssertionError("network")):
+            record = node.provision("v22.9.1", self.root)
+            self.assertEqual(record["request"], "v22.9.1")
+            selected = self.root / "node.json"
+            mtime = selected.stat().st_mtime_ns
+            node.provision("v22.9.1", self.root)
+            self.assertEqual(selected.stat().st_mtime_ns, mtime)
+        self.assertEqual(install.stat().st_ino, inode)
+        self.assertEqual((install / ".bootstrap-node.json").read_bytes(), marker)
+
+    def test_exact_tampered_provenance_refuses_without_network(self):
+        node.provision("22.9.1", self.root)
+        selected = (self.root / "node.json").read_bytes()
+        marker = self.root / "node/v22.9.1/.bootstrap-node.json"
+        marker.write_text("{}")
+        with (
+            patch.object(node, "download", side_effect=AssertionError("network")),
+            patch.object(node.subprocess, "check_output", return_value="v22.9.1\n"),
+            self.assertRaises(ValueError),
+        ):
+            node.provision("22.9.1", self.root)
+        self.assertEqual((self.root / "node.json").read_bytes(), selected)
+
+    def test_failed_attempts_clean_staging_and_retry(self):
+        node.provision("20.19.0", self.root)
+        selected = (self.root / "node.json").read_bytes()
+        original_verify = node.verify_install
+        for operation in ("extract", "verify", "rename"):
+
+            def fail_extract(data, destination, prefix):
+                (destination / "partial").write_bytes(b"partial extraction")
+                raise OSError("extraction interrupted")
+
+            def fail_verify(install, *args):
+                if install.name.startswith(".node-stage-"):
+                    raise ValueError("verification failed")
+                return original_verify(install, *args)
+
+            mock = {
+                "extract": patch.object(node, "extract", side_effect=fail_extract),
+                "verify": patch.object(node, "verify_install", side_effect=fail_verify),
+                "rename": patch.object(Path, "rename", side_effect=OSError("rename")),
+            }[operation]
+            with self.subTest(operation=operation), mock:
+                for _ in range(2):
+                    with self.assertRaises((OSError, ValueError)):
+                        node.provision("22.9.1", self.root)
+                    self.assertEqual(
+                        list((self.root / "node").glob(".node-stage-*")), []
+                    )
+                    self.assertEqual(
+                        list((self.root / "node").glob(".node-attempt-*.json")), []
+                    )
+                    self.assertEqual((self.root / "node.json").read_bytes(), selected)
+        record = node.provision("22.9.1", self.root)
+        self.assertEqual(record["version"], "22.9.1")
+
+    def test_abandoned_stage_cleanup_does_not_follow_links(self):
+        node.provision("20.19.0", self.root)
+        stage = node.new_stage(self.root / "node")
+        outside = self.scratch / "outside"
+        outside.write_bytes(b"retained")
+        (stage / "link").symlink_to(outside)
+        (stage / "dangling").symlink_to("missing")
+        node.provision("20.19.0", self.root)
+        self.assertFalse(stage.exists())
+        self.assertEqual(outside.read_bytes(), b"retained")
+
+    def test_unsafe_abandoned_stage_refuses_without_cleanup(self):
+        node.provision("20.19.0", self.root)
+        store = self.root / "node"
+        stage = node.new_stage(store)
+        unsafe = stage / "partial"
+        unsafe.write_bytes(b"preserved")
+        unsafe.chmod(0o666)
+        with self.assertRaises(ValueError):
+            node.provision("20.19.0", self.root)
+        self.assertEqual(unsafe.read_bytes(), b"preserved")
+        unsafe.chmod(0o644)
+        alias = store / ".node-stage-alias"
+        alias.symlink_to(stage)
+        with self.assertRaises(ValueError):
+            node.provision("20.19.0", self.root)
+        self.assertTrue(alias.is_symlink())
+        self.assertTrue(stage.exists())
+
+    def test_hardlinked_staging_file_refuses(self):
+        node.provision("20.19.0", self.root)
+        stage = node.new_stage(self.root / "node")
+        outside = self.scratch / "retained"
+        outside.write_bytes(b"retained")
+        os.link(outside, stage / "partial")
+        with self.assertRaises(ValueError):
+            node.provision("20.19.0", self.root)
+        self.assertTrue((stage / "partial").exists())
+        self.assertEqual(outside.read_bytes(), b"retained")
+
+    def test_unmarked_root_owned_stage_is_preserved(self):
+        node.provision("20.19.0", self.root)
+        stage = self.root / "node/.node-stage-foreign"
+        stage.mkdir(mode=0o755)
+        (stage / "foreign").write_bytes(b"preserved")
+        with self.assertRaisesRegex(ValueError, "Unmarked"):
+            node.provision("20.19.0", self.root)
+        self.assertEqual((stage / "foreign").read_bytes(), b"preserved")
+
+    def test_same_filesystem_bind_mount_refuses_before_tree_deletion(self):
+        node.provision("20.19.0", self.root)
+        stage = node.new_stage(self.root / "node")
+        bound = stage / "bound"
+        bound.mkdir(mode=0o755)
+        (bound / "source").write_bytes(b"preserved")
+        read_text = Path.read_text
+        evidence = (
+            "1 0 8:1 / / rw - ext4 /dev/test rw\n"
+            f"2 1 8:1 /source {bound} rw - ext4 /dev/test rw\n"
+        )
+
+        def read_mountinfo(path, *args, **kwargs):
+            if path == Path("/proc/self/mountinfo"):
+                return evidence
+            return read_text(path, *args, **kwargs)
+
+        with (
+            patch.object(Path, "read_text", read_mountinfo),
+            patch.object(node.shutil, "rmtree") as remove,
+            self.assertRaisesRegex(ValueError, "Mounted Node staging tree"),
+        ):
+            node.provision("20.19.0", self.root)
+        remove.assert_not_called()
+        self.assertEqual((bound / "source").read_bytes(), b"preserved")
+
+    def test_mount_evidence_unavailable_or_malformed_refuses(self):
+        for evidence in ("", "malformed", "1 0 8:1 / /bad\\999 rw - ext4 dev rw"):
+            with (
+                self.subTest(evidence=evidence),
+                patch.object(Path, "read_text", return_value=evidence),
+                self.assertRaises(ValueError),
+            ):
+                node.mountpoints()
+        with (
+            patch.object(Path, "read_text", side_effect=OSError("unavailable")),
+            self.assertRaises(OSError),
+        ):
+            node.mountpoints()
+
+    def test_mountinfo_decodes_canonical_escaped_mountpoint(self):
+        with patch.object(
+            Path,
+            "read_text",
+            return_value="1 0 8:1 / / rw - ext4 dev rw\n"
+            "2 1 8:1 /source /escaped\\040mount rw - ext4 dev rw\n"
+            "3 1 0:4 net:[123] /namespace rw - nsfs nsfs rw\n",
+        ):
+            self.assertIn(Path("/escaped mount"), node.mountpoints())
+
+    def test_symlink_attempt_receipt_refuses(self):
+        node.provision("20.19.0", self.root)
+        stage = node.new_stage(self.root / "node")
+        receipt = next((self.root / "node").glob(".node-attempt-*.json"))
+        retained = self.scratch / "foreign-receipt"
+        receipt.rename(retained)
+        receipt.symlink_to(retained)
+        with self.assertRaises(ValueError):
+            node.provision("20.19.0", self.root)
+        self.assertTrue(stage.exists())
+        self.assertTrue(receipt.is_symlink())
+
+    def test_attempt_receipt_tampering_and_links_refuse(self):
+        node.provision("20.19.0", self.root)
+        stage = node.new_stage(self.root / "node")
+        receipt = next((self.root / "node").glob(".node-attempt-*.json"))
+        original = receipt.read_bytes()
+        for data in ("{}", '{"schema":true,"stage":"wrong"}'):
+            receipt.write_text(data)
+            with self.assertRaises(ValueError):
+                node.provision("20.19.0", self.root)
+            self.assertTrue(stage.exists())
+        receipt.write_bytes(original)
+        os.link(receipt, self.scratch / "linked-receipt")
+        with self.assertRaises(ValueError):
+            node.provision("20.19.0", self.root)
+        self.assertTrue(stage.exists())
+
+    def test_stage_creation_failures_cleanup_own_state_and_retry(self):
+        node.provision("20.19.0", self.root)
+        before = (self.root / "node.json").read_bytes()
+        fdopen = os.fdopen
+        mkdir = Path.mkdir
+        chmod = Path.chmod
+
+        class FailingStream:
+            def __init__(self, stream, operation):
+                self.stream = stream
+                self.operation = operation
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def fileno(self):
+                return self.stream.fileno()
+
+            def write(self, data):
+                if self.operation == "write":
+                    self.stream.write(data[:1])
+                    raise OSError("receipt write failed")
+                return self.stream.write(data)
+
+            def flush(self):
+                if self.operation == "flush":
+                    raise OSError("receipt flush failed")
+                return self.stream.flush()
+
+        for operation in ("write", "flush", "fsync", "mkdir", "chmod"):
+            with self.subTest(operation=operation):
+
+                def open_stream(fd, mode="r", *, operation=operation, **kwargs):
+                    stream = fdopen(fd, mode, **kwargs)
+                    if mode == "w" and operation in {"write", "flush"}:
+                        return FailingStream(stream, operation)
+                    return stream
+
+                def fail_mkdir(path, *args, **kwargs):
+                    if path.name.startswith(".node-stage-"):
+                        raise OSError("stage mkdir failed")
+                    return mkdir(path, *args, **kwargs)
+
+                def fail_chmod(path, *args, **kwargs):
+                    if path.name.startswith(".node-stage-"):
+                        raise OSError("stage chmod failed")
+                    return chmod(path, *args, **kwargs)
+
+                mock = {
+                    "write": patch.object(node.os, "fdopen", side_effect=open_stream),
+                    "flush": patch.object(node.os, "fdopen", side_effect=open_stream),
+                    "fsync": patch.object(
+                        node.os, "fsync", side_effect=OSError("fsync")
+                    ),
+                    "mkdir": patch.object(Path, "mkdir", fail_mkdir),
+                    "chmod": patch.object(Path, "chmod", fail_chmod),
+                }[operation]
+                with mock, self.assertRaises(OSError):
+                    node.provision("22.9.1", self.root)
+                store = self.root / "node"
+                self.assertEqual(list(store.glob(".node-stage-*")), [])
+                self.assertEqual(list(store.glob(".node-attempt-*.json")), [])
+                self.assertEqual((self.root / "node.json").read_bytes(), before)
+                # A fresh attempt succeeds after each injected creation failure.
+                stage = node.new_stage(store)
+                self.assertTrue(stage.is_dir())
+                node.clean_stages(store, self.root)
+        self.assertEqual(node.provision("22.9.1", self.root)["version"], "22.9.1")
+
+    def test_independently_malformed_receipt_is_never_creation_cleanup(self):
+        node.provision("20.19.0", self.root)
+        receipt = self.root / "node/.node-attempt-foreign.json"
+        receipt.write_text('{"partial":')
+        receipt.chmod(0o644)
+        with self.assertRaises(ValueError):
+            node.provision("22.9.1", self.root)
+        self.assertEqual(receipt.read_text(), '{"partial":')
+
     def test_checksum_and_archive_failures_preserve_selection(self):
         node.provision("20.19.0", self.root)
         before = (self.root / "node.json").read_bytes()
@@ -427,6 +698,82 @@ class NodeRuntimeTests(unittest.TestCase):
         ):
             node.provision("latest", self.root)
         self.assertFalse(self.root.exists())
+
+    def test_probe_failure_reports_streams_and_retains_selection(self):
+        node.provision("20.19.0", self.root)
+        before = (self.root / "node.json").read_bytes()
+        provision = node.provision
+        stderr = io.StringIO()
+        failure = subprocess.CalledProcessError(
+            127,
+            ["node", "--version"],
+            output="loader startup failed\n",
+            stderr="libstdc++.so: cannot open shared object file\n",
+        )
+        with (
+            patch.object(node.subprocess, "check_output", side_effect=failure) as probe,
+            patch.object(
+                node, "provision", side_effect=lambda r: provision(r, self.root)
+            ),
+            patch.object(node.sys, "argv", ["provision_node"]),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(node.main(), 1)
+        message = stderr.getvalue()
+        self.assertIn("node version probe", message)
+        self.assertIn("exit status 127", message)
+        self.assertIn("stdout: loader startup failed", message)
+        self.assertIn("stderr: libstdc++.so", message)
+        self.assertEqual(probe.call_args.kwargs["stderr"], subprocess.PIPE)
+        self.assertEqual(
+            set(probe.call_args.kwargs["env"]),
+            {"PATH", "HOME", "PYTHONDONTWRITEBYTECODE"},
+        )
+        self.assertEqual((self.root / "node.json").read_bytes(), before)
+
+    def test_probe_timeout_screens_and_bounds_diagnostics(self):
+        record = node.provision("20.19.0", self.root)
+        executable = Path(record["node_bin"]) / "node"
+        failure = subprocess.TimeoutExpired(
+            ["node", "--version"],
+            30,
+            output=b"waiting for loader\n",
+            stderr=b"TOKEN=synthetic-private\nhttps://user:private@example.invalid\n"
+            + b"x" * 10000,
+        )
+        with (
+            patch.object(node.subprocess, "check_output", side_effect=failure),
+            self.assertRaises(ValueError) as caught,
+        ):
+            node.runtime.actual_version(executable, "node")
+        message = str(caught.exception)
+        self.assertIn("timed out after 30 seconds", message)
+        self.assertIn("waiting for loader", message)
+        self.assertIn("[sensitive diagnostic omitted]", message)
+        self.assertNotIn("synthetic-private", message)
+        self.assertNotIn("user:private", message)
+        self.assertLess(len(message), 3000)
+
+    def test_probe_start_failure_and_invalid_output_have_context(self):
+        record = node.provision("20.19.0", self.root)
+        executable = Path(record["node_bin"]) / "node"
+        for result in (OSError(8, "Exec format error"), "unexpected version\n"):
+            kwargs = (
+                {"side_effect": result}
+                if isinstance(result, OSError)
+                else {"return_value": result}
+            )
+            with (
+                self.subTest(result=result),
+                patch.object(node.subprocess, "check_output", **kwargs),
+                self.assertRaises(ValueError) as caught,
+            ):
+                node.runtime.actual_version(executable, "node")
+            self.assertIn(str(executable), str(caught.exception))
+            self.assertIn(
+                "OS error 8" if isinstance(result, OSError) else "unexpected version",
+                str(caught.exception),
+            )
 
     def test_cli_restrictive_umask_and_private_lock_refusal(self):
         provision = node.provision

@@ -81,7 +81,7 @@ host:
 #           in root 38-playwright. Independent of dev, docker and omnigent.
 #           Root 25-node-runtime runs for playwright OR omnigent; Docker remains
 #           required whenever omnigent is enabled. Retired root 06/user 39 never
-#           run. Exact package pins below are required on opted-in hosts.
+#           run. Exact package pins below are recommended for reproducibility.
 
 capabilities:
   playwright: false  # Independent shared Node + root/38-playwright; no removal on disable
@@ -95,7 +95,8 @@ capabilities:
   omnigent: false  # Requires docker; root/15-python-runtime, 25-node-runtime, 63-omnigent
 
 # ── Versions ─────────────────────────────────────────────────────────────────
-# Omnigent requires an exact release; step 63 resolves its verified image digest.
+# Omitted Omnigent resolves the newest stable official release; step 63 verifies
+# its host-architecture image digest and uses that same release for the runner.
 #
 # Selects the installed version of each tool. Four formats are accepted:
 #
@@ -125,7 +126,9 @@ capabilities:
 # bmcluster has no latest fallback: cluster: true requires its exact pin.
 #
 # Supported tools: uv, python, kilo, go, node, caddy, bmcluster, omnigent,
-# playwright, playwright_mcp (the latter two require exact versions, never latest).
+# playwright, playwright_mcp. Omitted Playwright CLI/MCP versions independently
+# resolve the newest stable releases from their respective official npm packages.
+# Explicit exact Omnigent/Playwright pins are honored; no fixed CLI/MCP pair is required.
 
 versions:
   uv: "latest"
@@ -135,8 +138,8 @@ versions:
   node: "latest"
   caddy: "2.11.7"
   bmcluster: ""  # Required only when cluster: true; set a published signed tag
-  omnigent: "0.27.0"  # Exact coordinator/native runner release, never latest
-  playwright: "1.66.1"  # Exact test CLI; required only when playwright enabled
+  omnigent: "0.27.0"  # Reproducible historical coordinator/native runner release
+  playwright: "1.66.1"  # Reproducible historical test CLI pin; omission resolves stable
   playwright_mcp: "0.0.88"  # Exact official MCP; keeps its separate engine/browser tree
 
 # Cluster release trust and host binding. All fields are required for an
@@ -185,8 +188,9 @@ ufw:
 # Official coordinator config/state is protected under /opt/infra/omnigent, with
 # read-only OMNIGENT_CONFIG mount and persistent SQLite/artifacts/accounts cookie
 # material under /data. Fresh state does not adopt old /var/lib/omnigent data.
-# One exact versions.omnigent pins both image and native runner package. No latest,
-# guessed digest, unpinned upgrade or local build fallback; verify architecture.
+# One resolved exact Omnigent release selects both image and native runner package.
+# Omission resolves newest stable; explicit exact pins are honored. No guessed
+# digest, independently unpinned runner upgrade or local build fallback; verify architecture.
 # host/port empty or omitted select the topology and port 6767. Standalone binds
 # only 127.0.0.1 and performs no registration. Legacy wildcard/LAN binds refuse.
 # caddy.mode: auto integrates only with running discovery and complete config;

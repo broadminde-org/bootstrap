@@ -79,11 +79,12 @@ root-owned helpers at `/usr/local/lib/bootstrap/omnigent` remove any service
 dependency on the repository or human homes.
 
 The coordinator is the official pinned container, not native `omnigent.service`.
-One exact `versions.omnigent` release pins both it and the runner package;
+Omitted `versions.omnigent` resolves the newest stable official release; an explicit
+exact pin is honored. One resolved exact release selects both it and the runner package;
 Step 63 resolves and verifies the official image for that release and host architecture;
 `omnigent.image` is an optional verified digest override, not a required second pin.
-No latest, guessed image, unpinned upgrade or local-build fallback. The verified
-amd64 0.27.0 digest and attestation identity are recorded in
+No guessed image, independently unpinned runner upgrade or local-build fallback.
+The historical verified amd64 0.27.0 digest and attestation identity are recorded in
 [Linux deployment](omnigent/linux-deployment.md#release-and-ownership); the tracked
 example intentionally omits the image override.
 
@@ -148,8 +149,15 @@ interrupted updates; unit reload markers retain
 daemon-reload intent. They record health-qualified desired state, not operator
 acceptance, and are not cleanup targets.
 
-The step installs the exact pinned runner PyPI package with uv, copy link mode,
+The step installs the exact resolved runner PyPI package with uv, copy link mode,
 selected managed CPython 3.12+, and no interpreter downloads or forced replacement.
+An already validated matching private environment is reused without upgrading its
+transitive dependencies; fresh or changed selections install separately.
+Reuse requires an owned exact uv receipt, copy link mode, admitted entrypoint/link
+targets and a matching CPython/package probe. A matching bootstrap attempt marker
+admits validated receipt-less interrupted trees to retained quarantine and ordinary
+retry, without executing partial code. Unmarked or unsafe partials and invalid
+completed environments refuse. See [the recovery boundaries](omnigent/linux-deployment.md#native-runner).
 Switching selected runtimes requires explicit step 63 to provision the private
 application environment and restart only affected services.
 Standalone mode binds `127.0.0.1:6767`; legacy wildcard/LAN binds are refused.
@@ -875,8 +883,9 @@ supported. This does not change the user-tier nvm installer's version policy.
 | `node` | `EE_NODE_VERSION` | User Node.js via nvm; immutable official Node for root shared runtimes |
 | `caddy` | `CADDY_VERSION` | Central Caddy builder, binary, and runtime (exact version or `"latest"`) |
 | `bmcluster` | None | YAML `versions.bmcluster`: exact signed prebuilt release tag (required only when `cluster: true`; no latest fallback) |
-| `playwright` | None | YAML `versions.playwright: "1.66.1"`: shared test CLI/browser pin, required when `playwright: true` |
-| `playwright_mcp` | None | YAML `versions.playwright_mcp: "0.0.88"`: official shared MCP/engine pin, required when `playwright: true` |
+| `omnigent` | None | YAML `versions.omnigent`: explicit exact pin or, when omitted, newest stable official release; same resolved coordinator/runner release |
+| `playwright` | None | YAML `versions.playwright`: explicit exact test CLI/browser pin or, when omitted, newest stable official npm release |
+| `playwright_mcp` | None | YAML `versions.playwright_mcp`: explicit exact official MCP/engine pin or, when omitted, its newest stable official npm release; no fixed CLI/MCP pair |
 
 ### Cluster host preparation
 
@@ -1110,7 +1119,15 @@ Every step in both tiers is designed to be safe to re-run:
 - `36-kilo` — resolves `@kilocode/cli@latest` through npm, removes legacy native and nvm-local Kilo installs, and verifies the installed package version.
 - `37-kilo-settings` — deploys canonical agents, commands, rules, default skills and explicitly selected optional skills, preserving destination-only extras. Managed destination edits are overwritten on an approved deployment. Deselected installed optionals are reported and retained without refresh, not uninstalled. Per-file deployment receipts live outside loaded context at `~/.local/state/bootstrap/kilo-context/` (directory `0700`, files `0600`), advancing after each successful write/comparison. Roots, paths, manifests, selections and receipts are preflighted before deployment. Explicit retired files are deleted only when authentic deployment receipts identify unchanged content; modified files, unknown legacy ownership and nested extras are preserved. The step does not provision scratch directories or timers. Existing `kilo.json` and bootstrap `.kilocodeignore` remain user-maintained, with filename-only manual-merge notices, never raw diffs. Recognized JSONC receives managed instructions and ordered Bash/named seeded-MCP denials through offline structural checks only; the step never invokes the client, and effective-configuration validation is a separate operator action. Tool permissions, visibility and server connections are distinct; no startup or sandbox guarantee follows. Rollout is nontransactional: earlier file writes/receipts/retirement survive a later JSONC failure. Source edits are not live until separately approved rollout and operator-chosen reload; review the complete destination/receipt recovery set and verify fresh-session discovery.
 
-- Root `38-playwright` is the sole shared owner: exact `versions.playwright: "1.66.1"` and `versions.playwright_mcp: "0.0.88"`, matching browsers and OS dependencies. `capabilities.playwright` is independent of `dev`, Docker and Omnigent; disabled/omitted skips provisioning without uninstalling. Root 25 supplies Node; 38 never installs runtimes or activates services. Retired root 06/user 39 selectors error; prior user installs remain. `bootstrap-playwright` and `bootstrap-playwright-mcp` do not override project-owned revisions or user `playwright`. Shared browsers are not restored by user-cache maintenance. With both Playwright and Omnigent enabled, explicit step 63 provisions the confined native HTTP service, dedicated internal Docker network, ingress guard and selectable `playwright` registry catalog; existing callers are unchanged. See [operator rollout and smoke](omnigent/linux-deployment.md#shared-playwright) for opt-in, `25 -> 38 -> 63`, rollback limits, accepted unsafe server-code/network exposure and recommended agent restrictions. Continuity/isolation remain operator tests after deployment, not demonstrated capability.
+- Root `38-playwright` is the sole shared owner: independently resolved newest stable official npm CLI/MCP releases when version keys are omitted, or honored explicit exact pins, matching browsers and OS dependencies. Exact pins are recommended for reproducibility; the historical `1.66.1`/`0.0.88` pair is not mandatory. `capabilities.playwright` is independent of `dev`, Docker and Omnigent; disabled/omitted skips provisioning without uninstalling. Root 25 supplies Node; 38 never installs runtimes or activates services. Retired root 06/user 39 selectors error; prior user installs remain. `bootstrap-playwright` and `bootstrap-playwright-mcp` do not override project-owned revisions or user `playwright`. Shared browsers are not restored by user-cache maintenance. With both Playwright and Omnigent enabled, explicit step 63 provisions the confined native HTTP service, dedicated internal Docker network, ingress guard and selectable `playwright` registry catalog; existing callers are unchanged. See [operator rollout and smoke](omnigent/linux-deployment.md#shared-playwright) for opt-in, `25 -> 38 -> 63`, rollback limits, accepted unsafe server-code/network exposure and recommended agent restrictions. Continuity/isolation remain operator tests after deployment, not demonstrated capability.
+
+Exact unchanged Node/Playwright selections can reuse validated retained local state
+without release-index/npm-registry access. Playwright still reconciles OS dependencies,
+which can require apt network access. Node retries only validated attempt-receipt/
+staging state; Playwright quarantines matching provenance-marked partial releases
+and rebuilds without executing their partial code. Foreign, tampered or unmarked
+legacy partial state requires operator review. Recovery is distinct from unchanged
+reuse; Omnigent has its own attempt-marker recovery path described above.
 
 Shared `bootstrap-playwright test [args]` and `--help` run the exact selected native
 test CLI with scrubbed environment/private HOME/tmp scratch and caller project

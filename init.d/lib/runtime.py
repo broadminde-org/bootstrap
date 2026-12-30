@@ -76,17 +76,51 @@ def _tree(path: Path, root: Path) -> None:
                 raise ValueError("runtime dependency escapes component tree")
 
 
+def _probe_output(output: str | bytes | None) -> str:
+    """Bound probe diagnostics and omit credential-like lines and terminal controls."""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    lines = []
+    for line in (output or "")[:4096].splitlines():
+        if re.search(
+            r"password|passwd|token|secret|authorization|cookie|bearer|://",
+            line,
+            re.IGNORECASE,
+        ):
+            lines.append("[sensitive diagnostic omitted]")
+        else:
+            lines.append("".join(c for c in line if c.isprintable()))
+    return " | ".join(lines)[:2048] or "(empty)"
+
+
 def actual_version(executable: Path, component: str) -> str:
     """Probe only a previously validated executable with a scrubbed environment."""
     if not executable.is_file() or executable.stat().st_mode & 0o111 != 0o111:
         raise ValueError("runtime executable is not service-executable")
-    output = subprocess.check_output(
-        [str(executable), "--version"],
-        text=True,
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-        env={"PATH": "/usr/bin:/bin", "HOME": "/", "PYTHONDONTWRITEBYTECODE": "1"},
-    ).strip()
+    try:
+        output = subprocess.check_output(
+            [str(executable), "--version"],
+            text=True,
+            errors="replace",
+            stderr=subprocess.PIPE,
+            timeout=30,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/", "PYTHONDONTWRITEBYTECODE": "1"},
+        ).strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        reason = (
+            f"exit status {exc.returncode}"
+            if isinstance(exc, subprocess.CalledProcessError)
+            else "timed out after 30 seconds"
+        )
+        raise ValueError(
+            f"{component} version probe at {executable} failed ({reason}); "
+            f"stdout: {_probe_output(exc.output)}; stderr: {_probe_output(exc.stderr)}"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(
+            f"{component} version probe at {executable} could not start "
+            f"(OS error {exc.errno})"
+        ) from exc
     pattern = {
         "python": r"Python ([0-9]+\.[0-9]+\.[0-9]+)",
         "uv": r"uv ([0-9]+\.[0-9]+\.[0-9]+)(?: .*)?",
@@ -94,7 +128,10 @@ def actual_version(executable: Path, component: str) -> str:
     }[component]
     found = re.fullmatch(pattern, output)
     if not found:
-        raise ValueError(f"invalid {component} executable version")
+        raise ValueError(
+            f"invalid {component} executable version at {executable}; "
+            f"stdout: {_probe_output(output)}"
+        )
     return found[1]
 
 

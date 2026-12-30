@@ -17,6 +17,41 @@ COMMIT = "243ad3ceda26e43f6de6c960dba7e2333c029199"
 
 
 class ReleaseAdmission(unittest.TestCase):
+    def test_missing_pin_resolves_official_stable(self):
+        calls = []
+
+        def fetch(url, headers):
+            calls.append(url)
+            return b'{"tag_name":"v0.27.0","draft":false,"prerelease":false}'
+
+        self.assertEqual(r.resolve_release(None, fetch=fetch), "0.27.0")
+        self.assertEqual(calls, [r.GITHUB + "/releases/latest"])
+
+    def test_stable_resolution_refuses_invalid_metadata_and_network(self):
+        for payload in (
+            b"[]",
+            b"broken",
+            b"{}",
+            b'{"tag_name":"v0.28.0rc1","draft":false,"prerelease":false}',
+            b'{"tag_name":"v0.28.0","draft":false,"prerelease":true}',
+            b'{"tag_name":"v0.28.0","draft":true,"prerelease":false}',
+        ):
+            with (
+                self.subTest(payload=payload),
+                self.assertRaises((ValueError, TypeError)),
+            ):
+                r.resolve_release(None, fetch=lambda *_, value=payload: value)
+        with self.assertRaises(OSError):
+            r.resolve_release(None, fetch=lambda *_: (_ for _ in ()).throw(OSError()))
+
+    def test_explicit_pin_does_not_discover(self):
+        self.assertEqual(
+            r.resolve_release("0.26.0", fetch=lambda *_: self.fail("fetch")), "0.26.0"
+        )
+        for value in ("latest", "", "0.27", "0.28.0rc1", 27):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                r.resolve_release(value, fetch=lambda *_: self.fail("fetch"))
+
     def fixture(
         self,
         *,

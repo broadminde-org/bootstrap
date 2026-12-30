@@ -223,7 +223,7 @@ for part in "${helper_parts[@]}"; do
   [[ -e "$current" ]] || install -d -m 0755 "$current"
   [[ "$test_mode" == 1 ]] || (( (8#$(stat -c %a "$current") & 0001) != 0 )) || die 'Helper ancestor is not service-accessible.'
 done
-for helper in user-run.sh render_config.py project_inputs.py server-config.yaml provision_codex.py provision_optional.py provision_picker.py enroll_host.py; do
+for helper in user-run.sh runner_environment.py render_config.py project_inputs.py server-config.yaml provision_codex.py provision_optional.py provision_picker.py enroll_host.py; do
   destination="$helper_dir/$helper"
   [[ ! -L "$destination" && ( ! -e "$destination" || -f "$destination" ) ]] || die 'Unsafe installed helper.'
   [[ "$test_mode" == 1 || ! -e "$destination" || "$(stat -c %u:%a:%h "$destination")" == 0:644:1 ]] || die 'Foreign installed helper.'
@@ -256,14 +256,23 @@ run_as_runner() {
     "OMNIGENT_PYTHON_INSTALL_DIR=$OMNIGENT_PYTHON_INSTALL_DIR" "OMNIGENT_CONFIG_HOME=$runner_home/config" \
     "OMNIGENT_DATA_DIR=$runner_home/data" "TMPDIR=$runner_home/.tmpdir" "${service_extra[@]}" "$@"
 }
-runner_install="$(run_as_runner OMNIGENT_SERVICE_ROLE=runner bash "$helper_dir/user-run.sh" install)" || die 'Runner tool/provider provisioning failed.'
+runner_install="$(run_as_runner OMNIGENT_SERVICE_ROLE=runner bash "$helper_dir/user-run.sh" install 2>&1)" || {
+  runner_status=$?
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^ERROR:\ SAFE_HELPER:\ operation=(package-install|codex|provider-render|optional-harness|picker)\ exit=[0-9]+\ reason=(HELPER_FAILED|OWNERSHIP_REVIEW|INPUT_REVIEW|API_COMPATIBILITY|NETWORK_OR_REGISTRY)\;\ check\ admitted\ inputs,\ private\ ownership\ and\ pinned\ API\ compatibility\.$ ]]; then
+      printf '%s\n' "$line" >&2
+    fi
+  done <<< "$runner_install"
+  die "Runner tool/provider provisioning failed (SAFE_RUNNER: exit=$runner_status); inspect helper operation code, prerequisites and private ownership."
+}
 while IFS= read -r line; do
   case "$line" in
     OMNIGENT_TOOL_BIN=*|OMNIGENT_TOOL_PYTHON=*|OMNIGENT_NODE_BIN=*|OMNIGENT_CLI_PREFIX=*|OMNIGENT_CHANGED=*)
       key="${line%%=*}"; value="${line#*=}"
       [[ "$value" =~ ^[a-zA-Z0-9_./:-]+$ ]] || die 'Unsafe install metadata.'
       printf -v "RUNNER_$key" '%s' "$value" ;;
-    *) printf '%s\n' "$line" ;;
+    'RESULT: changed'|'RESULT: unchanged') printf '%s\n' "$line" ;;
+    *) : ;; # Unknown helper records may contain private stdout/stderr.
   esac
 done <<< "$runner_install"
 for name in TOOL_BIN TOOL_PYTHON NODE_BIN CLI_PREFIX CHANGED; do
@@ -308,7 +317,7 @@ if [[ -f "$pending" ]]; then systemctl daemon-reload; rm -f -- "$pending"; fi
 rm -f "$scratch"; rmdir "$staging"
 systemctl enable omnigent-host.service
 # Enrollment mutates host config, so qualify and fingerprint only after it.
-/usr/bin/python3 "$step_dir/coordinator_inputs.py" apply --bootstrap-conf "$BOOTSTRAP_CONFIG_FILE" --admitted-image "$coordinator_image" || die 'Coordinator activation or readiness failed.'
+/usr/bin/python3 "$step_dir/coordinator_inputs.py" apply --bootstrap-conf "$BOOTSTRAP_CONFIG_FILE" --admitted-image "$coordinator_image" --admitted-release "$OMNIGENT_VERSION" || die 'Coordinator activation or readiness failed.'
 run_as_runner "$RUNNER_OMNIGENT_TOOL_PYTHON" "$helper_dir/enroll_host.py" wait --server "$server_url" || die 'Coordinator health check failed.'
 enrollment_username="$(/usr/bin/python3 "$helper_dir/project_inputs.py" --bootstrap-conf "$BOOTSTRAP_CONFIG_FILE" --check --enrollment-username)" || die 'Configured human enrollment credentials required.'
 set +e
@@ -360,7 +369,7 @@ for name in ("config.yaml", "env", ".bootstrap-providers", ".bootstrap-providers
         include(path, "config/" + name)
 include(unit, "unit")
 include(environment, "system-environment")
-for name in ("user-run.sh", "render_config.py", "project_inputs.py", "provision_codex.py",
+for name in ("user-run.sh", "runner_environment.py", "render_config.py", "project_inputs.py", "provision_codex.py",
              "provision_optional.py", "provision_picker.py", "enroll_host.py"):
     include(os.path.join(helpers, name), "helper/" + name)
 print(digest.hexdigest())

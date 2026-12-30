@@ -78,8 +78,25 @@ Capabilities are parsed by `init.d/lib/conf.sh`. A capability is enabled only
 when listed and set to `true` — unlisted capabilities are disabled. Both runners
 fail preflight if the config file or `capabilities:` block is missing. Omitted
 user-tool and Caddy version pins default to `latest`; bmcluster instead requires
-an exact signed-release tag whenever `cluster` is enabled. Playwright requires
-exact `playwright` and `playwright_mcp` pins when enabled.
+an exact signed-release tag whenever `cluster` is enabled. Omitted Omnigent selects
+the newest stable official release; omitted Playwright CLI/MCP versions independently
+select their newest stable official npm releases. Explicit exact pins are honored;
+there is no hardcoded CLI/MCP pair restriction. Root shared Node omission retains
+newest stable official LTS selection. Version resolution and subprocess failures
+require contextual safe sanitized diagnostics; stable defaults never waive verified
+release/architecture identity, immutable ownership or compatibility checks.
+Exact unchanged Node/Playwright selections may reuse authentic validated local
+state without index/npm access; floating selections still resolve officially.
+Step 25 cleans only admitted attempt receipts/staging trees under its install lock;
+unsafe or unmarked attempts refuse. Step 38 reconciles OS dependencies on apply and
+quarantines matching provenance-marked interrupted releases before rebuilding.
+Step 63 reuses a validated matching private runner environment without incidental
+transitive upgrades. Its matching service-owned attempt marker admits validated
+receipt-less interrupted trees to retained quarantine and ordinary retry without
+executing partial code; unmarked/unsafe partials and invalid completed environments
+refuse. This does not establish full mount/race authenticity or live recovery.
+Its service-phase reporting filters helper output and normalizes renderer change
+records. Retained rollback trees and fail-closed foreign-state checks remain.
 
 | Capability | Gated steps |
 |---|---|
@@ -101,7 +118,7 @@ name, or a nonexistent user is a hard error.
 
 The example configuration also contains `versions:` pins for `uv`, `python`,
 `kilo`, `go`, `node`, `caddy`, exact signed-release `bmcluster`, and exact-release
-`omnigent`, exact `playwright: "1.66.1"` and `playwright_mcp: "0.0.88"`;
+`omnigent`, historical reproducibility pins `playwright: "1.66.1"` and `playwright_mcp: "0.0.88"`;
 `skills.agents` for explicit `npx skills` targets;
 and `caddy.base_domain` plus `caddy.wildcards` for wildcard zone rendering.
 Optional `caddy.host_wildcard: true` includes `<host.hostname>.<base_domain>`
@@ -147,7 +164,7 @@ selection/dispatcher/wrappers while retaining Node/release/launcher trees.
 | `59-gh-cli` | Installs GitHub CLI from the official signed Debian repository; authentication remains a separate per-user operation. |
 | `60-caddy` | Requires `docker` and `caddy`; owns the root:admins host project `infra` at `/opt/infra/compose.yaml`, Caddy files, assets and `/usr/local/bin/caddy-route`. Consumes edge from 50 and preserves Caddy's subnet-plus-two reservation. Never starts stopped Caddy; private-state recovery remains operator-only. |
 | `62-firewall-rule` | Always installs root-owned app policy tooling. With running central Caddy or an existing registry, derives/preserves caller identity, initializes only a fresh complete-absent registry, reconciles the dedicated inet nftables app table, enables the reconciliation timer/status socket and verifies convergence. Exact known NetBird `wt0` external-chain ACCEPTs are compatible under the operator-accepted NetBird-ACL trust model (including the broad INPUT bypass); other foreign drift refuses. Fresh non-Caddy hosts defer activation; existing identities and incomplete state refuse. Never owns Docker/UFW/NetBird tables. Convergence is not backend activation or packet-path proof. |
-| `63-omnigent` | Requires `docker`, then `omnigent` and existing immutable runtime selections (CPython 3.12+); never installs runtimes or invokes numbered steps. One exact `versions.omnigent` pins official coordinator image and native runner package; automatically resolves a verified host-architecture digest, with optional verified `omnigent.image` override. Preflight carries the admitted digest into apply; automatic same-release reruns revalidate retained identity. Owns protected `/opt/infra/omnigent` read-only config and persistent SQLite/artifacts/cookie state, not old `/var/lib/omnigent`. Coordinator receives server/auth/policy inputs only. Creates/validates only locked native `omnigent-runner` and hardened `omnigent-host.service`, private tools/CLI/cache/config/data and root-owned helpers. Providers/inference/harnesses remain runner-only; protected human login handoff retains approved JWT/refresh grant and stable host ID, with cross-owner/inaccessible state refused. Integrated uses shared `edge`, no backend publication, private `edge_tcp` route to `omnigent:8000`; edge-peer exposure is accepted, not Caddy-only isolation. No native Omnigent INPUT/UFW/root prestart gates. Standalone is loopback-only on its own project network, no Caddy base or registration. Targeted Compose activation/health receipts preserve interrupted intent and unchanged reruns. Existing native upstream migration requires separate operator `caddy-route rebind-private`; step 63 never rebinds. See `omnigent/linux-deployment.md`; live UI/sandbox/rerun/reboot remain unproven. |
+| `63-omnigent` | Requires `docker`, then `omnigent` and existing immutable runtime selections (CPython 3.12+); never installs runtimes or invokes numbered steps. Omitted `versions.omnigent` resolves newest stable official release; explicit exact pins are honored. One resolved release selects official coordinator image and native runner package; automatically resolves a verified host-architecture digest, with optional verified `omnigent.image` override. Preflight carries the admitted digest into apply; automatic same-release reruns revalidate retained identity. Owns protected `/opt/infra/omnigent` read-only config and persistent SQLite/artifacts/cookie state, not old `/var/lib/omnigent`. Coordinator receives server/auth/policy inputs only. Creates/validates only locked native `omnigent-runner` and hardened `omnigent-host.service`, private tools/CLI/cache/config/data and root-owned helpers. Providers/inference/harnesses remain runner-only; protected human login handoff retains approved JWT/refresh grant and stable host ID, with cross-owner/inaccessible state refused. Integrated uses shared `edge`, no backend publication, private `edge_tcp` route to `omnigent:8000`; edge-peer exposure is accepted, not Caddy-only isolation. No native Omnigent INPUT/UFW/root prestart gates. Standalone is loopback-only on its own project network, no Caddy base or registration. Targeted Compose activation/health receipts preserve interrupted intent and unchanged reruns. Existing native upstream migration requires separate operator `caddy-route rebind-private`; step 63 never rebinds. See `omnigent/linux-deployment.md`; live UI/sandbox/rerun/reboot remain unproven. |
 | `65-bmcluster` | Requires `cluster`; verifies a pinned amd64/arm64 prebuilt binary with an out-of-band Ed25519 key, signed manifest and SHA-256 checksum before preparing a locked account, private state parent, root-owned binary, disabled systemd service and operator socket, denied SSH command, and UFW deny. Never creates membership or activates admission. See `docs/cluster.md`. |
 
 Steps 53 and 54 also expose operator-only `--ban-policy-only` modes. Step 53

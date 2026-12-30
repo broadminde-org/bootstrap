@@ -179,7 +179,7 @@ validate_node_consumers() {
   fi
 }
 
-# Validate exact Playwright pins before the general reader can normalize them.
+# Validate Playwright requests before the general reader can normalize them.
 # Other tools retain their existing version policies.
 validate_playwright_versions() {
   cap_enabled playwright || return 0
@@ -196,14 +196,11 @@ validate_playwright_versions() {
       line=$0; sub(/^[[:space:]]*/, "", line)
       key=line; sub(/[[:space:]]*:.*/, "", key)
       if (seen[key]++) { print "ERROR: duplicate versions." key > "/dev/stderr"; bad=1 }
-      if ($0 !~ /^  playwright(_mcp)?:[[:space:]]*("[0-9]+\.[0-9]+\.[0-9]+"|[0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*(#.*)?$/) {
-        print "ERROR: versions." key " requires an exact numeric release" > "/dev/stderr"; bad=1
+      if ($0 !~ /^  playwright(_mcp)?:[[:space:]]*("latest"|latest|"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"|(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))[[:space:]]*(#.*)?$/) {
+        print "ERROR: versions." key " requires latest or an exact numeric release" > "/dev/stderr"; bad=1
       }
     }
     END {
-      if (!seen["playwright"] || !seen["playwright_mcp"]) {
-        print "ERROR: playwright requires versions.playwright and versions.playwright_mcp exact pins" > "/dev/stderr"; bad=1
-      }
       exit bad
     }
   ' "${1:-$_DEFAULT_CONF}"

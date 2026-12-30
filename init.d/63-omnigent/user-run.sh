@@ -6,7 +6,28 @@ role="${OMNIGENT_SERVICE_ROLE:-runner}"
 [[ "$role" == runner ]] || { echo 'ERROR: only native runner provisioning is supported.' >&2; exit 1; }
 step_dir="$(cd "$(dirname "$0")" && pwd)"
 die() { echo "ERROR: $*" >&2; exit 1; }
-safe_path() { [[ "$1" =~ ^/[a-zA-Z0-9_./-]+$ ]] || die "Unsupported unsafe path: $1"; }
+helper_failed() {
+  local operation="$1" status="$2" output="$3" reason=HELPER_FAILED
+  # Inspect only markers; never replay helper output, argv or private inputs.
+  case "$output" in
+    *PRIVATE_OWNERSHIP*|*ownership*|*owned*|*Foreign*) reason=OWNERSHIP_REVIEW ;;
+    *PRIVATE_INFERENCE*|*PRIVATE_SCHEMA*|*PRIVATE_VALIDATION*) reason=INPUT_REVIEW ;;
+    *compatibility*|*API*) reason=API_COMPATIBILITY ;;
+    *network*|*download*|*registry*) reason=NETWORK_OR_REGISTRY ;;
+  esac
+  die "SAFE_HELPER: operation=$operation exit=$status reason=$reason; check admitted inputs, private ownership and pinned API compatibility."
+}
+helper_records() {
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" == 'RESULT: changed' || "$line" == 'RESULT: changed '* ]]; then
+      printf '%s\n' 'RESULT: changed'
+    elif [[ "$line" == 'RESULT: unchanged' || "$line" =~ ^HARNESS_READY:(\ (pi|claude-native))*$ ]]; then
+      printf '%s\n' "$line"
+    fi
+  done <<< "$1"
+}
+safe_path() { [[ "$1" =~ ^/[a-zA-Z0-9_./-]+$ ]] || die 'Unsupported unsafe path.'; }
 uv="${OMNIGENT_UV:?Validated shared uv required}"
 python_bin="${OMNIGENT_PYTHON:?Validated shared CPython required}"
 node_bin="${OMNIGENT_NODE_BIN:?Validated shared Node required}"
@@ -38,27 +59,34 @@ PATH="$cli_prefix/bin:$tool_bin:$node_bin:$(dirname "$uv"):/usr/local/bin:/usr/b
 export PATH
 tool_python="$tool_root/omnigent/bin/python"
 fingerprint() {
-  "$uv" tool list --no-config || return 1
   if [[ -d "$tool_root/omnigent" ]]; then
     find "$tool_root/omnigent" -printf '%P %y %s %T@ %l\n' | LC_ALL=C sort
     [[ ! -f "$tool_root/omnigent/uv-receipt.toml" ]] || sha256sum "$tool_root/omnigent/uv-receipt.toml"
   fi
 }
+environment_out="$("$python_bin" "$step_dir/runner_environment.py" "$tool_root" "$python_bin" "$release" 2>&1)" || helper_failed package-install "$?" "$environment_out"
+[[ "$environment_out" == install || "$environment_out" == reuse ]] || die 'Invalid runner environment decision.'
 before="$(fingerprint)" || die 'Cannot fingerprint existing uv tools.'
-"$uv" tool install --no-config --upgrade --link-mode copy --managed-python --no-python-downloads --python "$python_bin" "omnigent==$release"
+if [[ "$environment_out" == install ]]; then
+  install_out="$("$uv" tool install --no-config --upgrade --link-mode copy --managed-python --no-python-downloads --python "$python_bin" "omnigent==$release" 2>&1)" || helper_failed package-install "$?" "$install_out"
+  environment_out="$("$python_bin" "$step_dir/runner_environment.py" "$tool_root" "$python_bin" "$release" 2>&1)" || helper_failed package-install "$?" "$environment_out"
+  [[ "$environment_out" == reuse ]] || die 'Installed runner environment does not match selection.'
+fi
 after="$(fingerprint)" || die 'Cannot fingerprint installed uv tools.'
 [[ -x "$tool_bin/omni" && -x "$tool_python" ]] || die 'uv installation did not provide Omnigent.'
 "$tool_python" -I -c 'import importlib.metadata,sys; sys.exit(importlib.metadata.version("omnigent") != sys.argv[1])' "$release" || die 'Installed Omnigent metadata does not match the exact release.'
 changed=false
 [[ "$before" == "$after" ]] || changed=true
-codex_out="$("$tool_python" "$step_dir/provision_codex.py" --node-bin "$node_bin" --cli-prefix "$cli_prefix")" || die 'Native Codex provisioning failed for runner.'
+codex_out="$("$tool_python" "$step_dir/provision_codex.py" --node-bin "$node_bin" --cli-prefix "$cli_prefix" 2>&1)" || helper_failed codex "$?" "$codex_out"
+codex_out="$(helper_records "$codex_out")"
 printf '%s\n' "$codex_out"
 [[ "$codex_out" == *"RESULT: changed"* ]] && changed=true
 service_input="$HOME/config/.bootstrap-input.json"
 [[ -f "$service_input" && ! -L "$service_input" && -O "$service_input" && "$(stat -c %a "$service_input")" == 600 ]] || die 'Protected runner input is absent or unsafe.'
 render_out="$("$tool_python" "$step_dir/render_config.py" --config "$HOME/config/config.yaml" \
   --env-file "$HOME/config/env" --state "$HOME/config/.bootstrap-providers" \
-  --service-input "$service_input" --no-admin-seed)" || die 'Provider rendering failed for runner.'
+  --service-input "$service_input" --no-admin-seed 2>&1)" || helper_failed provider-render "$?" "$render_out"
+render_out="$(helper_records "$render_out")"
 printf '%s\n' "$render_out"
 [[ "$render_out" == *"RESULT: changed"* ]] && changed=true
 while IFS= read -r line; do
@@ -66,12 +94,14 @@ while IFS= read -r line; do
   read -r -a ready_harnesses <<< "${line#HARNESS_READY:}"
   for harness in "${ready_harnesses[@]}"; do
     [[ "$harness" == pi || "$harness" == claude-native ]] || die 'Invalid renderer harness decision.'
-    harness_out="$("$tool_python" "$step_dir/provision_optional.py" --node-bin "$node_bin" --cli-prefix "$cli_prefix" --harness "$harness")" || die 'Optional harness provisioning failed.'
+    harness_out="$("$tool_python" "$step_dir/provision_optional.py" --node-bin "$node_bin" --cli-prefix "$cli_prefix" --harness "$harness" 2>&1)" || helper_failed optional-harness "$?" "$harness_out"
+    harness_out="$(helper_records "$harness_out")"
     printf '%s\n' "$harness_out"
     [[ "$harness_out" == *"RESULT: changed"* ]] && changed=true
   done
 done <<< "$render_out"
-picker_out="$("$tool_python" "$step_dir/provision_picker.py")" || die 'Native picker correction refused.'
+picker_out="$("$tool_python" "$step_dir/provision_picker.py" 2>&1)" || helper_failed picker "$?" "$picker_out"
+picker_out="$(helper_records "$picker_out")"
 printf '%s\n' "$picker_out"
 [[ "$picker_out" == *"RESULT: changed"* ]] && changed=true
 printf 'OMNIGENT_TOOL_BIN=%s\nOMNIGENT_TOOL_PYTHON=%s\nOMNIGENT_NODE_BIN=%s\nOMNIGENT_CLI_PREFIX=%s\nOMNIGENT_CHANGED=%s\n' \

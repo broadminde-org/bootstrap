@@ -110,7 +110,9 @@ config files to match the new name before the next run, or use `bootstrap.conf.y
 
 The conf file also has `versions:` (toolchain pins: uv, python, kilo, go,
 node, caddy — `"latest"` or exact versions; partial versions for python/go/node;
-bmcluster requires an exact release tag and omnigent an exact release), `skills:` (npx skills
+bmcluster requires an exact release tag; omitted omnigent/playwright/playwright_mcp
+versions resolve their newest stable official releases, while explicit exact pins
+are honored), `skills:` (npx skills
 agent targets), `caddy:` (wildcard zone config + `acme_email` for the ACME
 account, rendered into the Caddyfile by root/60-caddy), `ufw:` (required
 `mgmt_ssh_cidr` for step 52), `github:` (host credential
@@ -260,6 +262,13 @@ Runtime-only changes leave active services untouched until explicit step 63.
 Keep old runtimes, private environments and CLI trees for reviewed rollback;
 no automatic cleanup, account reset, database move or route deregistration.
 
+Node exact-pin reruns may reuse an already validated matching immutable installation
+without querying the release index. Floating requests still resolve officially.
+Failed staging recovery is limited to validated bootstrap-owned attempt receipts
+and staging trees under the install lock; unmarked, malformed, linked or mounted
+attempt state refuses cleanup. Never remove retained completed runtimes or adopt
+foreign partial trees.
+
 ### Shared Playwright Ownership
 
 Root `38-playwright` is the sole active owner of shared Playwright OS dependencies,
@@ -269,9 +278,17 @@ test CLI/MCP packages and matching Chromium/Firefox/WebKit browsers under
 user caches/packages are retained; project-local packages and browsers remain
 project-owned. User cache maintenance must never touch shared trees.
 
-Explicit operator opt-in uses `capabilities.playwright: true`,
-`versions.playwright: "1.66.1"` and `versions.playwright_mcp: "0.0.88"` in the
-selected host config. Agents never edit human configs to enable this feature.
+Explicit operator opt-in uses `capabilities.playwright: true` in the selected host
+config. Omitted `versions.playwright` and `versions.playwright_mcp` independently
+resolve the newest stable official npm releases. Explicit exact pins are honored;
+the historical `1.66.1`/`0.0.88` pair is not mandatory. Exact pins are recommended
+for reproducibility. Agents never edit human configs to enable this feature.
+Exact unchanged package reruns may reuse authentic retained local selection and
+completion evidence without registry access, while still validating ownership,
+package/engine metadata and browser identities. OS dependencies are reconciled
+on apply, including completed releases. Interrupted bootstrap-owned installs must
+have a safe retry path; foreign or tampered partial state still refuses. Neither
+recovery nor dependency repair permits launcher-time installation.
 Order root `25 -> 38 -> 63` when both consumers are selected; independent 38 needs
 the existing validated shared Node record, not Python, Docker or Omnigent, and
 never installs a runtime or activates services. Disabling skips provisioning,
@@ -306,15 +323,18 @@ No upstream patch, custom lifecycle bridge or built-in browser enablement is inc
 ## Omnigent Service Policy
 
 Root `63-omnigent` requires `docker`, then `omnigent`, and uses the official
-coordinator-only container plus native `omnigent-runner`. One exact
-`versions.omnigent` release pins both image and runner package. Resolve the official
+coordinator-only container plus native `omnigent-runner`. Omitted
+`versions.omnigent` resolves the newest stable official release; an explicit exact
+pin is honored. One resolved exact release selects both image and runner package.
+Resolve the official
 release index to a verified host-architecture manifest and deploy its immutable
 digest; `omnigent.image` is an optional official digest override, verified against
 the same release and architecture. Invalid present overrides refuse. Carry the
 preflight digest into apply; same-release automatic reruns revalidate the retained
-digest rather than silently replacing it. No latest, guessed digest, unpinned
-upgrade or local-build fallback.
-The verified amd64 0.27.0 manifest/attestation identity is recorded in
+digest rather than silently replacing it. No guessed digest, independently
+unpinned runner upgrade or local-build fallback. Resolution and subprocess errors
+must identify the failing operation with safe sanitized context, never secrets.
+The historical verified amd64 0.27.0 manifest/attestation identity is recorded in
 `omnigent/linux-deployment.md`; other architectures need matching evidence.
 
 Step 60 owns the unchanged Caddy base at `/opt/infra/compose.yaml`. Step 63 owns
@@ -345,9 +365,19 @@ contain secrets and must not be logged. Compose success is not readiness.
 Only native `omnigent-runner` is created/validated: locked nologin account, private
 primary group/no supplementary groups, `0700` `/var/lib/omnigent-runner`, private
 `tools/python-FULL`, `cli/node-vFULL`, uv/npm caches and protected config/data.
-Use immutable runtime selections, exact pinned Omnigent package, copy link mode,
+Use immutable runtime selections, the exact resolved Omnigent package, copy link mode,
 no Python downloads or force. Helpers are root-owned under
 `/usr/local/lib/bootstrap/omnigent`; no repository/human-home dependency.
+Validate and reuse a matching private exact-release environment instead of upgrading
+its transitive dependencies on every rerun. Fresh or changed selections may install;
+foreign, broken or incompatible retained environments refuse rather than receive
+silent adoption. A matching service-owned bootstrap attempt marker admits validated
+receipt-less interrupted trees to retained quarantine and ordinary retry without
+executing partial code; unmarked or unsafe partials refuse. Completed uv receipts
+remain on the strict validation path. This is bounded recovery, not full mount/race
+authenticity or live qualification; see `omnigent/linux-deployment.md`.
+Service-phase helper reporting normalizes renderer change records and filters
+successful output; it never replays arbitrary filenames or captured helper output.
 `omnigent-host.service` uses explicit HOME/TMPDIR/private PATH, `ProtectHome=true`,
 `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `UMask=0077`
 and own-path-only `ReadWritePaths=`. No native `omnigent.service` provisioning,

@@ -26,6 +26,47 @@ SPEC.loader.exec_module(MODULE)
 
 
 class CoordinatorInputsTests(unittest.TestCase):
+    def test_missing_pin_resolves_once_and_apply_carries_release(self):
+        config = json.loads(json.dumps(self.configuration))
+        config.pop("versions")
+        with patch.object(
+            MODULE.release_contract,
+            "http_read",
+            return_value=b'{"tag_name":"v0.27.0","draft":false,"prerelease":false}',
+        ) as fetch:
+            selected = MODULE.selection(config, infra=self.scratch)
+            self.assertEqual(selected["version"], "0.27.0")
+            fetch.assert_called_once()
+        with patch.object(
+            MODULE.release_contract,
+            "http_read",
+            side_effect=AssertionError("rediscovery"),
+        ):
+            self.assertEqual(
+                MODULE.selection(config, infra=self.scratch, admitted_release="0.27.0"),
+                selected,
+            )
+        config["versions"] = {"omnigent": "0.26.0"}
+        with self.assertRaisesRegex(ValueError, "changed after preflight"):
+            MODULE.selection(config, infra=self.scratch, admitted_release="0.27.0")
+
+    def test_operation_failure_has_safe_selector_and_no_captured_secrets(self):
+        error = subprocess.CalledProcessError(
+            42, ["SECRET"], output="SECRET", stderr="SECRET"
+        )
+        with (
+            patch.object(MODULE.subprocess, "run", side_effect=error),
+            self.assertRaises(MODULE.OperationError) as caught,
+        ):
+            MODULE.command(["docker", "compose", "SECRET"])
+        self.assertEqual(caught.exception.operation, "compose")
+        self.assertIn("exit=42", caught.exception.reason)
+        self.assertNotIn("SECRET", caught.exception.reason)
+        self.assertIn("DATA_INVALID", MODULE.safe_reason(ValueError("SECRET")))
+        self.assertIn(
+            "INPUT_INVALID", MODULE.safe_reason(ValueError("Invalid Caddy mode"))
+        )
+
     def test_cli_failure_reports_location_without_secret_details(self):
         for error in (
             ValueError("synthetic-secret"),

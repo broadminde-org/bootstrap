@@ -21,6 +21,11 @@ SPEC = importlib.util.spec_from_file_location(
 )
 pw = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pw)
+PINS = {"cli": "1.66.1", "mcp": "0.0.88"}
+ENGINES = {"cli": "1.66.1", "mcp": "1.67.0-alpha-2026-12-17"}
+REVISIONS = {
+    kind: {name: str(100 + i) for i, name in enumerate(pw.BROWSERS)} for kind in PINS
+}
 
 
 class PlaywrightTests(unittest.TestCase):
@@ -65,6 +70,17 @@ class PlaywrightTests(unittest.TestCase):
                 pw.runtime, "component_lock", return_value=contextlib.nullcontext()
             ),
             mock.patch.object(pw, "execute", side_effect=self.execute),
+            mock.patch.object(
+                pw,
+                "registry_package",
+                side_effect=lambda _node, _npm, _env, name, request: {
+                    "name": name,
+                    "version": PINS["cli" if name == "@playwright/test" else "mcp"]
+                    if request == "latest"
+                    else request,
+                },
+            ),
+            mock.patch.object(pw, "verify_install"),
         ]
         self.actual_atomic = pw.atomic
         self.patches.append(mock.patch.object(pw, "atomic", side_effect=self.atomic))
@@ -92,20 +108,22 @@ class PlaywrightTests(unittest.TestCase):
             )
             package.mkdir(parents=True)
             (package / "package.json").write_text(
-                json.dumps({"version": pw.PINS[kind]})
+                json.dumps(
+                    {"name": pw.PACKAGES[kind], "version": args[-1].rsplit("@", 1)[1]}
+                )
             )
             (package / "cli.js").write_text("synthetic entrypoint")
             core = release / "node_modules/playwright-core"
             core.mkdir()
             (core / "package.json").write_text(
-                json.dumps({"version": pw.ENGINES[kind]})
+                json.dumps({"name": "playwright-core", "version": ENGINES[kind]})
             )
             (core / "browsers.json").write_text(
                 json.dumps(
                     {
                         "browsers": [
                             {"name": name, "revision": version}
-                            for name, version in pw.REVISIONS[kind].items()
+                            for name, version in REVISIONS[kind].items()
                         ]
                     }
                 )
@@ -115,7 +133,7 @@ class PlaywrightTests(unittest.TestCase):
                 binary = (
                     release
                     / "browsers"
-                    / f"{name}-{pw.REVISIONS[kind][name]}"
+                    / f"{name}-{REVISIONS[kind][name]}"
                     / "executable"
                 )
                 binary.parent.mkdir()
@@ -136,7 +154,7 @@ class PlaywrightTests(unittest.TestCase):
                     name: str(
                         release
                         / "browsers"
-                        / f"{name}-{pw.REVISIONS[kind][name]}"
+                        / f"{name}-{REVISIONS[kind][name]}"
                         / "executable"
                     )
                     for name in pw.BROWSERS
@@ -160,9 +178,9 @@ class PlaywrightTests(unittest.TestCase):
         self.assertEqual(self.apply(), record)
         self.assertEqual(selection.stat().st_ino, identity)
         later = self.commands[count:]
-        self.assertFalse(
-            any("install" in args or "install-deps" in args for args, _ in later)
-        )
+        self.assertFalse(any("--prefix" in args for args, _ in later))
+        self.assertEqual(sum("install-deps" in args for args, _ in later), 2)
+        self.assertEqual(sum("bubblewrap" in args for args, _ in later), 2)
         self.assertTrue((self.root / "bootstrap-playwright-mcp").is_file())
         wrapper = self.root / "bootstrap-playwright-mcp-http"
         self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o755)
@@ -203,7 +221,14 @@ class PlaywrightTests(unittest.TestCase):
         self.assertFalse(self.commands)
 
     def test_invalid_pins_refuse(self):
-        for pins in [("latest", "0.0.88"), ("1.66", "0.0.88"), ("1.66.1", "0.0.89")]:
+        for pins in [
+            ("1.66.1-alpha", "0.0.88"),
+            ("1.66", "0.0.88"),
+            ("", "0.0.89"),
+            ("01.70.2", "0.0.88"),
+            ("1.71.0-alpha..1", "0.0.88"),
+            ("1.71.0-01", "0.0.88"),
+        ]:
             with (
                 self.subTest(pins=pins),
                 self.assertRaisesRegex(ValueError, "exact pins"),
@@ -211,13 +236,203 @@ class PlaywrightTests(unittest.TestCase):
                 pw.apply(*pins)
         self.assertFalse(self.commands)
 
+    def test_missing_and_latest_pins_resolve_stable(self):
+        pw.apply()
+        record = pw.selection()
+        self.assertEqual(record["cli"]["version"], PINS["cli"])
+        self.assertEqual(record["mcp"]["version"], PINS["mcp"])
+        self.assertTrue(
+            any(
+                call.args[-1] == "latest" for call in pw.registry_package.call_args_list
+            )
+        )
+
+    def test_other_exact_pins_are_honored(self):
+        pw.apply("1.70.2", "0.0.99")
+        record = pw.selection()
+        self.assertEqual(record["cli"]["version"], "1.70.2")
+        self.assertEqual(record["mcp"]["version"], "0.0.99")
+
+    def test_prerelease_latest_and_registry_failure_never_install(self):
+        for value in (
+            {"name": "@playwright/test", "version": "1.70.0-alpha"},
+            ValueError("registry unavailable"),
+        ):
+            pw.registry_package.side_effect = (
+                value if isinstance(value, Exception) else None
+            )
+            pw.registry_package.return_value = value
+            with self.assertRaises(ValueError):
+                pw.apply()
+            self.assertFalse(self.commands)
+            self.assertFalse((self.root / "selection.json").exists())
+
     def test_install_failure_never_publishes(self):
         self.failure_token = "--no-remove"
         with self.assertRaises(subprocess.CalledProcessError):
             self.apply()
         self.assertFalse((self.root / "selection.json").exists())
-        with self.assertRaisesRegex(ValueError, "incomplete retained release"):
+        self.failure_token = None
+        self.apply()
+        self.assertEqual(len(list((self.root / "releases").glob(".interrupted-*"))), 1)
+
+    def test_completion_publication_interruption_rebuilds(self):
+        actual = self.atomic
+
+        def interrupted(path, content, mode=0o644):
+            if path.name == ".complete":
+                raise OSError("completion publication interrupted")
+            return actual(path, content, mode)
+
+        with (
+            mock.patch.object(pw, "atomic", side_effect=interrupted),
+            self.assertRaisesRegex(OSError, "publication interrupted"),
+        ):
             self.apply()
+        self.assertFalse((self.root / "selection.json").exists())
+        self.apply()
+        self.assertEqual(len(list((self.root / "releases").glob(".interrupted-*"))), 1)
+
+    def test_exact_unchanged_reuse_never_queries_registry(self):
+        original = self.apply()
+        pw.registry_package.reset_mock()
+        pw.registry_package.side_effect = ValueError("offline registry")
+        self.assertEqual(self.apply(), original)
+        pw.registry_package.assert_not_called()
+
+    def test_legacy_completion_and_floating_still_require_registry(self):
+        original = self.apply()
+        for kind in ("cli", "mcp"):
+            (Path(original[kind]["release"]) / ".complete").write_text("1\n")
+        pw.registry_package.side_effect = ValueError("offline registry")
+        with self.assertRaisesRegex(ValueError, "offline registry"):
+            self.apply()
+        with self.assertRaisesRegex(ValueError, "offline registry"):
+            pw.apply()
+
+    def test_tampered_legacy_offline_never_executes_installed_code(self):
+        original = self.apply()
+        release = Path(original["cli"]["release"])
+        (release / ".complete").write_text("1\n")
+        (Path(original["cli"]["core"]) / "index.js").write_text("tampered JS")
+        self.commands.clear()
+        pw.registry_package.side_effect = ValueError("offline registry")
+        with self.assertRaisesRegex(ValueError, "legacy release"):
+            pw.selection()
+        self.assertFalse(self.commands)
+        with self.assertRaisesRegex(ValueError, "offline registry"):
+            self.apply()
+        self.assertFalse(self.commands)
+
+    def test_legacy_registry_integrity_failure_precedes_engine_probe(self):
+        original = self.apply()
+        (Path(original["cli"]["release"]) / ".complete").write_text("1\n")
+        self.commands.clear()
+        pw.verify_install.side_effect = ValueError("registry integrity mismatch")
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+            self.apply()
+        self.assertFalse(self.commands)
+
+    def test_legacy_apply_migrates_only_after_registry_verification(self):
+        original = self.apply()
+        release = Path(original["cli"]["release"])
+        (release / ".complete").write_text("1\n")
+        self.commands.clear()
+
+        def verified(*_args):
+            self.assertFalse(self.commands)
+
+        pw.verify_install.side_effect = verified
+        self.assertEqual(self.apply(), original)
+        self.assertIsNotNone(pw.completion(release))
+        self.assertEqual(pw.selection(), original)
+
+    def test_immutable_link_into_apply_home_refuses_before_code(self):
+        original = self.apply()
+        release = Path(original["cli"]["release"])
+        target = release / "apply-home/module.js"
+        target.write_text("synthetic JS")
+        link = Path(original["cli"]["core"]) / "module.js"
+        link.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "excluded content"):
+            pw.release_hashes(release)
+        target.write_text("changed JS")
+        self.commands.clear()
+        with self.assertRaisesRegex(ValueError, "excluded content"):
+            self.apply()
+        self.assertFalse(self.commands)
+
+    def test_valid_internal_link_fingerprints_target_and_reuses(self):
+        original = self.apply()
+        release = Path(original["cli"]["release"])
+        core = Path(original["cli"]["core"])
+        (core / "internal.js").symlink_to("cli.js")
+        receipt = json.loads((release / ".complete").read_text())
+        receipt["hashes"] = pw.release_hashes(release)
+        (release / ".complete").write_text(json.dumps(receipt))
+        pw.registry_package.side_effect = ValueError("offline registry")
+        self.assertEqual(self.apply(), original)
+        (core / "cli.js").write_text("changed target")
+        self.commands.clear()
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+            self.apply()
+        self.assertFalse(self.commands)
+
+    def test_rerun_dependency_failure_preserves_selection(self):
+        self.apply()
+        old = (self.root / "selection.json").read_bytes()
+        self.failure_token = "install-deps"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply()
+        self.assertEqual((self.root / "selection.json").read_bytes(), old)
+        self.failure_token = None
+        self.apply()
+
+    def test_foreign_partial_metadata_refuses_before_execution(self):
+        self.failure_token = "--no-remove"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply()
+        self.commands.clear()
+        release = next((self.root / "releases").glob("cli-*"))
+        original_check = pw.check.side_effect
+
+        def refuse(path, **kwargs):
+            if path == release:
+                raise ValueError("foreign, linked or writable path")
+            return original_check(path, **kwargs)
+
+        pw.check.side_effect = refuse
+        with self.assertRaisesRegex(ValueError, "foreign, linked or writable"):
+            self.apply()
+        self.assertFalse(self.commands)
+
+    def test_completion_tamper_refuses_before_any_code(self):
+        original = self.apply()
+        (
+            Path(original["cli"]["release"]) / "node_modules/playwright-core/cli.js"
+        ).write_text("tamper")
+        self.commands.clear()
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+            self.apply()
+        self.assertFalse(self.commands)
+
+    def test_unmarked_partial_refuses_without_execution(self):
+        release = self.root / "releases/cli-1.66.1-node-22.1.0-ubuntu24.04-x64"
+        release.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "authentic provenance"):
+            self.apply()
+        self.assertFalse(self.commands)
+
+    def test_partial_wrong_identity_refuses(self):
+        self.failure_token = "--no-remove"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply()
+        release = next((self.root / "releases").glob("cli-*"))
+        (release / ".intent").write_text("{}")
+        self.commands.clear()
+        with self.assertRaisesRegex(ValueError, "authentic provenance"):
+            self.apply()
+        self.assertFalse(self.commands)
 
     def test_failed_new_node_install_retains_selection(self):
         original = self.apply()
@@ -233,12 +448,16 @@ class PlaywrightTests(unittest.TestCase):
             self.apply()
         self.assertEqual((self.root / "selection.json").read_bytes(), old)
         self.assertTrue(Path(original["cli"]["release"]).exists())
+        self.failure_token = None
+        recovered = self.apply()
+        self.assertEqual(recovered["node"], self.record)
+        self.assertTrue(Path(original["cli"]["release"]).exists())
 
     def test_package_engine_revision_tampering_refuses(self):
         record = self.apply()
         core = Path(record["mcp"]["core"])
         (core / "package.json").write_text('{"version":"1.66.1"}')
-        with self.assertRaisesRegex(ValueError, "engine"):
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
             pw.selection()
 
     def test_retained_node_does_not_follow_new_record(self):
@@ -500,7 +719,7 @@ class PlaywrightTests(unittest.TestCase):
         ):
             for kind in ("cli", "mcp"):
                 self.assertEqual(pw.launch(kind, ["--version"]), 0)
-                output.assert_called_with(pw.PINS[kind])
+                output.assert_called_with(record[kind]["version"])
         with (
             mock.patch.object(
                 pw.sys, "argv", ["playwright.py", "mcp-http", "10.0.0.1", "8931"]
@@ -597,7 +816,7 @@ class PlaywrightTests(unittest.TestCase):
             else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("Skipping shared Playwright", result.stdout)
-        for pin in ('"latest"', '"1.66"'):
+        for pin in ('"1.66.1-alpha"', '"1.66"'):
             config.write_text(
                 "capabilities:\n  playwright: true\nversions:\n  playwright: "
                 + pin
@@ -615,6 +834,200 @@ class PlaywrightTests(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_strict_semver_identities(self):
+        for version in (
+            "01.70.2",
+            "1.071.0",
+            "1.71.00",
+            "1.71.0-alpha..1",
+            "1.71.0-01",
+            "1.71.0-",
+            "1.71.0+",
+            "1.71.0+build..1",
+        ):
+            with self.subTest(version=version):
+                self.assertFalse(pw.valid_version(version))
+        for version in (
+            "1.71.0",
+            "0.0.88",
+            "1.67.0-alpha-2026-12-17",
+            "1.71.0-alpha.0",
+            "1.71.0+build.01",
+        ):
+            with self.subTest(version=version):
+                self.assertTrue(pw.valid_version(version))
+        self.assertFalse(pw.valid_version("1.67.0-alpha-2026-12-17", stable=True))
+
+    def test_both_success_and_failure_streams_are_screened(self):
+        stdout = "installed successfully\nAuthorization: Bearer synthetic-auth\nCookie: session=synthetic-cookie; other=hidden\n"
+        stderr = "useful diagnostic\nProxy-Authorization: Basic synthetic-proxy\nSet-Cookie: session=synthetic-set-cookie\nX-Api-Key: synthetic-api\n"
+        for capture in (False, True):
+            with (
+                mock.patch.object(
+                    pw.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(stdout=stdout, stderr=stderr),
+                ) as run,
+                mock.patch("builtins.print") as output,
+            ):
+                result = pw.execute(["/node", "install"], {}, capture)
+                self.assertTrue(run.call_args.kwargs["capture_output"])
+                rendered = " ".join(str(call.args[0]) for call in output.call_args_list)
+                self.assertIn("useful diagnostic", rendered)
+                if not capture:
+                    self.assertIn("installed successfully", rendered)
+                    self.assertEqual(result, "")
+                else:
+                    self.assertEqual(result, stdout)
+                self.assertNotIn("synthetic-", rendered)
+            error = subprocess.CalledProcessError(
+                42, ["/node"], output=stdout, stderr=stderr
+            )
+            with (
+                mock.patch.object(pw.subprocess, "run", side_effect=error),
+                self.assertRaises(ValueError) as raised,
+            ):
+                pw.execute(["/node", "install"], {}, capture)
+            self.assertIn("installed successfully", str(raised.exception))
+            self.assertIn("useful diagnostic", str(raised.exception))
+            self.assertNotIn("synthetic-", str(raised.exception))
+
+    def test_registry_index_errors_and_prerelease_only_refuse(self):
+        for versions in (
+            [],
+            ["1.71.0-alpha"],
+            ["garbage"],
+            {},
+            ["1.70.2", None],
+            ["01.70.2"],
+            ["1.71.0-alpha..1"],
+            ["1.71.0-01"],
+        ):
+            with (
+                mock.patch.object(pw, "execute", return_value=json.dumps(versions)),
+                self.assertRaisesRegex(ValueError, "official registry"),
+            ):
+                pw.registry_package(
+                    Path("/node"), Path("/npm"), {}, "@playwright/test", "latest"
+                )
+        with (
+            mock.patch.object(
+                pw, "execute", side_effect=ValueError("registry unavailable")
+            ),
+            self.assertRaisesRegex(
+                ValueError, "official registry.*registry unavailable"
+            ),
+        ):
+            pw.registry_package(
+                Path("/node"), Path("/npm"), {}, "@playwright/test", "latest"
+            )
+
+    def test_production_integrity_lock_validation(self):
+        release = Path(
+            tempfile.mkdtemp(
+                prefix="playwright-integrity-", dir=Path.home() / ".tmpdir"
+            )
+        )
+        package = release / "node_modules/@playwright/test"
+        package.mkdir(parents=True)
+        data = {
+            "name": "@playwright/test",
+            "version": "1.70.2",
+            "engines": {"node": ">=20"},
+            "dist": {
+                "integrity": "sha512-" + "A" * 86 + "==",
+                "tarball": "https://registry.npmjs.org/test.tgz",
+            },
+        }
+        (package / "package.json").write_text(json.dumps(data))
+        entry = {
+            "version": data["version"],
+            "integrity": data["dist"]["integrity"],
+            "resolved": data["dist"]["tarball"],
+        }
+        lock = release / "package-lock.json"
+        lock.write_text(
+            json.dumps({"packages": {"": {}, "node_modules/@playwright/test": entry}})
+        )
+        with mock.patch.object(pw, "registry_package", return_value=data):
+            pw.verify_install(release, Path("/node"), Path("/npm"), {}, data)
+            for field in ("integrity", "resolved", "version"):
+                lock.write_text(
+                    json.dumps(
+                        {
+                            "packages": {
+                                "node_modules/@playwright/test": entry
+                                | {field: "foreign"}
+                            }
+                        }
+                    )
+                )
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    pw.verify_install(release, Path("/node"), Path("/npm"), {}, data)
+
+    def test_official_registry_identity_integrity_and_stable_tag(self):
+        data = {
+            "name": "@playwright/test",
+            "version": "1.70.2",
+            "dist": {
+                "integrity": "sha512-" + "A" * 86 + "==",
+                "tarball": "https://registry.npmjs.org/@playwright/test/-/test-1.70.2.tgz",
+            },
+        }
+        with mock.patch.object(
+            pw,
+            "execute",
+            side_effect=[
+                json.dumps(["1.69.0", "1.71.0-alpha", "1.70.2"]),
+                json.dumps(data),
+            ],
+        ) as execute:
+            self.assertEqual(
+                pw.registry_package(
+                    Path("/node"), Path("/npm"), {}, data["name"], "latest"
+                ),
+                data,
+            )
+            self.assertIn("@playwright/test@1.70.2", execute.call_args.args[0])
+        for change in (
+            {"name": "foreign"},
+            {"version": "garbage"},
+            {"dist": {}},
+            {
+                "dist": {
+                    "integrity": "sha512-bad",
+                    "tarball": "https://registry.npmjs.org/file",
+                }
+            },
+        ):
+            with (
+                mock.patch.object(
+                    pw,
+                    "execute",
+                    side_effect=[json.dumps(["1.70.2"]), json.dumps(data | change)],
+                ),
+                self.assertRaisesRegex(ValueError, "official registry"),
+            ):
+                pw.registry_package(
+                    Path("/node"), Path("/npm"), {}, data["name"], "latest"
+                )
+
+    def test_captured_failure_is_contextual_and_sanitized(self):
+        error = subprocess.CalledProcessError(
+            42,
+            ["/node"],
+            stderr="registry unavailable token=synthetic-secret https://user:pass@example.net/x",
+        )
+        with (
+            mock.patch.object(pw.subprocess, "run", side_effect=error),
+            self.assertRaises(ValueError) as raised,
+        ):
+            pw.execute(["/node"], {}, True)
+        self.assertIn("status 42", str(raised.exception))
+        self.assertIn("registry unavailable", str(raised.exception))
+        self.assertNotIn("synthetic-secret", str(raised.exception))
+        self.assertNotIn("user:pass", str(raised.exception))
+
     def test_system_mounts_bind_only_resolved_dns_file(self):
         directory = Path("/run/systemd/resolve")
         for name in ("resolv.conf", "stub-resolv.conf"):

@@ -22,6 +22,27 @@ class InputError(ValueError):
     """A screened private-input validation failure."""
 
 
+def safe_input_reason(error: BaseException) -> str:
+    """Report fixed remediation without exposing private values or parser text."""
+    if isinstance(error, OSError):
+        return "PRIVATE_IO: check file existence, no-follow access, ownership and permissions"
+    if isinstance(error, json.JSONDecodeError):
+        return "PRIVATE_JSON: repair malformed private JSON using protected projection"
+    if type(error) is InputError:
+        return {
+            "Existing human account credentials are required.": "PRIVATE_ENROLLMENT: supply both existing human account credentials",
+            "Enrollment handoff inode changed.": "PRIVATE_HANDOFF: stop and review changed enrollment handoff inode",
+            "Invalid private inference binding.": "PRIVATE_INFERENCE: use only provider, default_model and model_allowlist bindings",
+            "Invalid private inference model allowlist.": "PRIVATE_INFERENCE: default model must belong to a nonempty-string model allowlist",
+            "Private input must be service-owned non-linked 0600.": "PRIVATE_OWNERSHIP: require service-owned single-link regular file mode 0600",
+            "Private input directory must be service-owned 0700.": "PRIVATE_OWNERSHIP: require service-owned directory mode 0700",
+        }.get(
+            str(error),
+            "PRIVATE_SCHEMA: check private envelope, role, provider and inference schema",
+        )
+    return "PRIVATE_VALIDATION: check provider references, paired credentials and selected configuration schema"
+
+
 def configuration_section(configuration: object) -> dict:
     if not isinstance(configuration, dict) or set(configuration) != {"omnigent"}:
         raise InputError("Invalid private configuration envelope.")
@@ -188,7 +209,7 @@ def load_service_input(path: str, *, role: str | None = None) -> dict:
                 snapshot = json.load(handle, object_pairs_hook=unique_mapping)
             return validate_snapshot(snapshot, role)
     except (OSError, ValueError, TypeError, SystemExit) as exc:
-        raise InputError("Cannot validate protected private service input.") from exc
+        raise InputError(safe_input_reason(exc)) from exc
 
 
 def project(bootstrap_conf: str) -> tuple[dict, dict]:
@@ -493,10 +514,13 @@ def main() -> None:
                     )
                 else:
                     write_runner(runner, args.runner_output, args.runner_env_output)
-    except Exception:  # noqa: BLE001 -- screen private YAML/JSON/filesystem diagnostics.
-        parser.exit(1, "ERROR: Private service input projection failed validation.\n")
-    except SystemExit:
-        parser.exit(1, "ERROR: Private service input projection failed validation.\n")
+    except (Exception, SystemExit) as error:  # noqa: BLE001 -- private CLI boundary.
+        parser.exit(
+            1,
+            "ERROR: Private service input projection failed validation. "
+            + safe_input_reason(error)
+            + ".\n",
+        )
     if args.enrollment_username:
         print(username)
 
